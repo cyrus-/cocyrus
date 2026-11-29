@@ -2824,12 +2824,17 @@ button {
   display: none;
 }
 
-@media (max-width: 768px), (pointer: coarse) {
+@media (max-width: 768px), (pointer: coarse), (hover: none) {
   button,
   .todo-checkbox,
   .block-bullet-btn,
   .block-collapse {
     touch-action: manipulation;
+  }
+
+  .main-pane-scroll,
+  .right-pane-scroll {
+    padding-bottom: 58px;
   }
 
   .mobile-kbd-toolbar {

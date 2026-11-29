@@ -2329,6 +2329,19 @@ let position_floating_menu (menu : Dom_html.divElement Js.t) ~x ~top_y ~bottom_y
     menu##.style##.top := Js.string (Printf.sprintf "%.0fpx" top);
     menu##.style##.maxHeight := Js.string (Printf.sprintf "%.0fpx" max_h))
 
+let is_touch_or_narrow () =
+  try
+    if win##.innerWidth <= 768 then true
+    else
+      let matches_mq q =
+        let mm =
+          Js.Unsafe.meth_call win "matchMedia" [| Js.Unsafe.inject (Js.string q) |]
+        in
+        Js.to_bool (Js.Unsafe.get mm (Js.string "matches"))
+      in
+      matches_mq "(pointer: coarse)" || matches_mq "(hover: none)"
+  with _ -> false
+
 let render_floating_popups (st : State.t) dispatch =
   let layer = div ~cls:"floating-popups" () in
   (match st.slash_menu with
@@ -2431,19 +2444,8 @@ let render_floating_popups (st : State.t) dispatch =
         append layer menu)
   | None -> ());
   (* Mobile / touch keyboard accessory toolbar — only construct DOM on narrow or
-     coarse-pointer touch devices so desktop ArrowUp/ArrowDown does ZERO floating DOM churn! *)
-  let is_touch_or_narrow =
-    try
-      win##.innerWidth <= 768
-      ||
-      let mm =
-        Js.Unsafe.meth_call win "matchMedia"
-          [| Js.Unsafe.inject (Js.string "(pointer: coarse)") |]
-      in
-      Js.to_bool (Js.Unsafe.get mm (Js.string "matches"))
-    with _ -> false
-  in
-  (match (is_touch_or_narrow, st.focused, st.selection) with
+     coarse-pointer / touch devices so desktop ArrowUp/ArrowDown does ZERO floating DOM churn! *)
+  (match (is_touch_or_narrow (), st.focused, st.selection) with
   | true, Some f, None ->
       let active_zoom =
         match (f.pane, st.main_view) with

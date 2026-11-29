@@ -590,7 +590,9 @@ let boot () =
           if touched_pane State.Main_pane then render_main_slot ();
           if st.right_open && touched_pane State.Right_pane then
             render_right_slot ());
-        if Option.is_some st.slash_menu || Option.is_some st.link_menu || win##.innerWidth <= 768
+        if
+          Option.is_some st.slash_menu || Option.is_some st.link_menu
+          || Outliner_view.is_touch_or_narrow ()
         then render_floating ()
         else if floating_slot##.childNodes##.length > 0 then
           clear_children floating_slot;
