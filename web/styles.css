@@ -2846,3 +2846,78 @@ button {
 .block-display.is-hr:hover .block-hr {
   border-top-color: var(--text-muted);
 }
+
+/* Initial Automerge sync loading screen (replaces flashing demo todos) */
+.boot-loading-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+}
+
+.boot-loading-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 24px 28px;
+}
+
+.boot-loading-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.boot-loading-logo {
+  width: 22px;
+  height: 22px;
+  color: var(--accent);
+}
+
+.boot-loading-title {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+}
+
+.boot-loading-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.boot-loading-status.is-error {
+  color: var(--danger);
+  font-weight: 500;
+}
+
+.boot-loading-detail {
+  font-size: 11.5px;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+  max-width: 360px;
+  text-align: center;
+}
+
+.boot-spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid var(--border);
+  border-top-color: var(--accent);
+  animation: boot-spin 0.75s linear infinite;
+}
+
+@keyframes boot-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}

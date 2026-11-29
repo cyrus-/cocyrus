@@ -296,17 +296,11 @@ let sync_pomo_duration_if_changed (st : State.t) ~block_id ~old_content
 
 let boot () =
   let today = today_date () in
-  let now = now_ms () in
   let prefs = Storage.load_prefs () in
-  let initial_doc =
-    match Storage.load_doc () with
-    | Some d when not (Doc.StringMap.is_empty d.pages) -> d
-    | _ ->
-        let seeded = Seed.create_initial_doc ~today ~now in
-        Storage.save_doc seeded;
-        seeded
-  in
-  let st = State.init ~doc:initial_doc ~prefs ~today in
+  (* Start in a clean loading state until /api/config resolves:
+     - Daily-driver Prod mode hydrates directly from Automerge (never flashing demo todos!)
+     - Dev sandbox mode (:8765) falls back immediately to localStorage / demo seed. *)
+  let st = State.init ~loading:true ~doc:Doc.empty ~prefs ~today in
   apply_theme st.theme;
 
   let app_root =
@@ -327,8 +321,46 @@ let boot () =
   append_all body_slot [ left_slot; main_slot; right_slot ];
   let floating_slot = div ~cls:"floating-slot" () in
   let modal_slot = div ~cls:"modal-slot" () in
+  let loading_slot = div ~cls:"boot-loading-overlay" () in
   append_all shell [ topbar_slot; body_slot ];
-  append_all app_root [ shell; floating_slot; modal_slot ];
+  append_all app_root [ shell; floating_slot; modal_slot; loading_slot ];
+
+  let render_loading_slot () =
+    clear_children loading_slot;
+    if not st.is_loading then
+      loading_slot##.style##.display := Js.string "none"
+    else (
+      loading_slot##.style##.display := Js.string "flex";
+      let card = div ~cls:"boot-loading-card" () in
+      let brand = div ~cls:"boot-loading-brand" () in
+      let logo = div ~cls:"boot-loading-logo" () in
+      logo##.innerHTML :=
+        Js.string
+          {|<svg viewBox="0 0 24 24" fill="none"><circle cx="9" cy="12" r="5.5" stroke="currentColor" stroke-width="2.2"/><circle cx="15.5" cy="12" r="5.5" stroke="var(--accent)" stroke-width="2.2"/></svg>|};
+      append brand logo;
+      append brand (span ~cls:"boot-loading-title" ~txt:"cocyrus" ());
+      append card brand;
+      (match st.sync_status with
+      | Storage.Prod_offline err ->
+          append card
+            (div ~cls:"boot-loading-status is-error"
+               ~children:[ text "Unable to connect to local sync daemon" ]
+               ());
+          append card
+            (div ~cls:"boot-loading-detail" ~children:[ text err ] ());
+          let retry =
+            btn ~cls:"primary-btn" ~txt:"Retry"
+              ~on_click:(fun _ -> Dom_html.window##.location##reload)
+              ()
+          in
+          append card retry
+      | _ ->
+          let row = div ~cls:"boot-loading-status" () in
+          append row (span ~cls:"boot-spinner" ());
+          append row (span ~txt:"Syncing workspace…" ());
+          append card row);
+      append loading_slot card)
+  in
 
   let rec render_floating () =
     clear_children floating_slot;
@@ -390,15 +422,17 @@ let boot () =
       ~finally:(fun () -> st.is_rendering <- false)
       (fun () ->
         apply_theme st.theme;
-        render_topbar ();
-        render_left_slot ();
-        render_main_slot ();
-        render_right_slot ();
-        render_floating ();
-        render_modals ();
-        Outliner_view.restore_focus st;
-        if Option.is_none st.focused && not st.cmd_palette_open then
-          restore_aux_input_focus aux)
+        render_loading_slot ();
+        if not st.is_loading then (
+          render_topbar ();
+          render_left_slot ();
+          render_main_slot ();
+          render_right_slot ();
+          render_floating ();
+          render_modals ();
+          Outliner_view.restore_focus st;
+          if Option.is_none st.focused && not st.cmd_palette_open then
+            restore_aux_input_focus aux))
 
   and show_toast msg =
     st.toast <- Some msg;
@@ -1568,11 +1602,51 @@ let boot () =
           st.right_active_tab <- todos_id;
         st.focused <- preserved_focus;
         st.needs_undo_checkpoint <- true;
+        if st.is_loading then (
+          st.is_loading <- false;
+          Storage.clear_local_doc_cache ());
         if created_today then Storage.save_doc st.doc;
         render_all ()
     | State.Sync_status_changed mode ->
         st.sync_status <- mode;
-        render_topbar ()
+        if st.is_loading then (
+          match mode with
+          | Storage.Dev_local ->
+              let now = now_ms () in
+              let dev_doc =
+                match Storage.load_doc () with
+                | Some d when not (Doc.StringMap.is_empty d.pages) -> d
+                | _ ->
+                    let seeded =
+                      Seed.create_initial_doc ~today:st.today ~now
+                    in
+                    Storage.save_doc seeded;
+                    seeded
+              in
+              let dev_doc, today_page =
+                Ops.ensure_daily_page ~now dev_doc st.today
+              in
+              let todos_id = dev_doc.settings.backlog_page_id in
+              let dev_doc =
+                if Option.is_some (Doc.get_page dev_doc todos_id) then dev_doc
+                else
+                  let d, _ =
+                    Ops.ensure_page ~now ~pinned:true dev_doc
+                      Doc.default_backlog_title
+                  in
+                  d
+              in
+              st.doc <- dev_doc;
+              st.main_view <-
+                State.Page_view { page_id = today_page.id; zoom_block_id = None };
+              st.right_tabs <- [ todos_id ];
+              st.right_active_tab <- todos_id;
+              st.is_loading <- false;
+              render_all ()
+          | _ -> render_loading_slot ())
+        else (
+          render_topbar ();
+          render_left_slot ())
     | State.Trigger_backup ->
         show_toast "Backing up…";
         Storage.trigger_backup_now (function

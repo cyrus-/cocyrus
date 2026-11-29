@@ -234,6 +234,11 @@ let trigger_backup_now (cb : (string, string) result -> unit) =
             with _ -> cb (Ok "Backed up to ~/cocyrus-data"))
         | Ok (code, _) -> cb (Error (Printf.sprintf "Backup HTTP %d" code)))
 
+let clear_local_doc_cache () =
+  match get_storage () with
+  | None -> ()
+  | Some ls -> ( try ls##removeItem (Js.string doc_key) with _ -> ())
+
 let save_prefs (p : ui_prefs) =
   match get_storage () with
   | None -> ()

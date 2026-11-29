@@ -99,6 +99,7 @@ type t = {
   mutable last_edit_block_id : Doc.block_id option;
   mutable last_edit_ts : float;
   mutable is_rendering : bool;
+  mutable is_loading : bool;
   mutable sync_status : Storage.sync_mode;
   pomo : pomo_runtime;
 }
@@ -280,17 +281,23 @@ type action =
 
 let current_today_page_id st = Id.daily_page_id (Date.to_iso st.today)
 
-let init ~doc ~prefs ~today =
+let init ?(loading = false) ~doc ~prefs ~today =
   let now = Dom_util.now_ms () in
-  let doc, today_page = Ops.ensure_daily_page ~now doc today in
-  let todos_id = doc.settings.backlog_page_id in
-  let doc =
-    if Option.is_some (Doc.get_page doc todos_id) then doc
+  let doc, today_pid, todos_id =
+    if loading then
+      (doc, Id.daily_page_id (Date.to_iso today), doc.settings.backlog_page_id)
     else
-      let d, _ =
-        Ops.ensure_page ~now ~pinned:true doc Doc.default_backlog_title
+      let doc, today_page = Ops.ensure_daily_page ~now doc today in
+      let todos_id = doc.settings.backlog_page_id in
+      let doc =
+        if Option.is_some (Doc.get_page doc todos_id) then doc
+        else
+          let d, _ =
+            Ops.ensure_page ~now ~pinned:true doc Doc.default_backlog_title
+          in
+          d
       in
-      d
+      (doc, today_page.id, todos_id)
   in
   let pomo =
     {
@@ -311,7 +318,7 @@ let init ~doc ~prefs ~today =
     today;
     cal_year = today.Date.year;
     cal_month = today.Date.month;
-    main_view = Page_view { page_id = today_page.id; zoom_block_id = None };
+    main_view = Page_view { page_id = today_pid; zoom_block_id = None };
     focused = None;
     selection = None;
     left_open = prefs.Storage.left_open;
@@ -332,7 +339,9 @@ let init ~doc ~prefs ~today =
     last_edit_block_id = None;
     last_edit_ts = 0.0;
     is_rendering = false;
-    sync_status = Storage.Dev_local;
+    is_loading = loading;
+    sync_status =
+      (if loading then Storage.Prod_connecting else Storage.Dev_local);
     pomo;
   }
 
