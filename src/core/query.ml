@@ -214,56 +214,78 @@ let matches_clause ~context_date (page : page) (ancestor_labels : string list)
            (Syntax.extract_page_links blk.content)
   | Text needle -> Doc.contains_ci ~needle blk.content
 
+(* Memoized per-doc query evaluation cache (keyed by physical equality on [doc])
+   so repeated evaluations from nav slots, page stats, and query embeds are O(1). *)
+let eval_cache_doc : Doc.t option ref = ref None
+let eval_cache_tbl : (string, result list) Hashtbl.t = Hashtbl.create 16
+
 (* Evaluate a query across all non-template pages in deterministic page/outline order *)
 let eval doc ~context_date ~self_block_id (q : t) : result list =
-  let from_filters =
-    List.filter_map (function From_page p -> Some p | _ -> None) q.clauses
+  (match !eval_cache_doc with
+  | Some d when d == doc -> ()
+  | _ ->
+      Hashtbl.clear eval_cache_tbl;
+      eval_cache_doc := Some doc);
+  let cache_key =
+    Date.to_iso context_date ^ "|" ^ self_block_id ^ "|" ^ q.raw_expr
   in
-  let page_matches_from (p : page) =
-    List.for_all
-      (fun target ->
-        String.lowercase_ascii (String.trim p.title)
-        = String.lowercase_ascii (String.trim target)
-        || Doc.contains_ci ~needle:target p.title)
-      from_filters
-  in
-  let pages =
-    Doc.all_pages doc
-    |> List.filter (fun (p : page) -> p.kind <> Template && page_matches_from p)
-  in
-  let acc = ref [] in
-  List.iter
-    (fun (page : page) ->
-      let rec walk visited anc_labels ids =
-        List.iter
-          (fun bid ->
-            if not (StringSet.mem bid visited) then
-              let visited = StringSet.add bid visited in
-              match get_block doc bid with
-              | None -> ()
-              | Some blk ->
-                  if
-                    bid <> self_block_id
-                    && not (is_query_block blk.content)
-                    && List.for_all
-                         (matches_clause ~context_date page anc_labels blk)
-                         q.clauses
-                  then
-                    acc :=
-                      { block = blk; source_page = page; ancestor_labels = anc_labels }
-                      :: !acc;
-                  if blk.children <> [] then
-                    let lbl = Syntax.plain_label blk.content in
-                    let next_anc =
-                      if lbl = "Untitled task" then anc_labels
-                      else anc_labels @ [ lbl ]
-                    in
-                    walk visited next_anc blk.children)
-          ids
+  match Hashtbl.find_opt eval_cache_tbl cache_key with
+  | Some cached -> cached
+  | None ->
+      let from_filters =
+        List.filter_map (function From_page p -> Some p | _ -> None) q.clauses
       in
-      walk StringSet.empty [] page.children)
-    pages;
-  List.rev !acc
+      let page_matches_from (p : page) =
+        List.for_all
+          (fun target ->
+            String.lowercase_ascii (String.trim p.title)
+            = String.lowercase_ascii (String.trim target)
+            || Doc.contains_ci ~needle:target p.title)
+          from_filters
+      in
+      let pages =
+        Doc.all_pages doc
+        |> List.filter (fun (p : page) -> p.kind <> Template && page_matches_from p)
+      in
+      let acc = ref [] in
+      List.iter
+        (fun (page : page) ->
+          let rec walk visited anc_labels ids =
+            List.iter
+              (fun bid ->
+                if not (StringSet.mem bid visited) then
+                  let visited = StringSet.add bid visited in
+                  match get_block doc bid with
+                  | None -> ()
+                  | Some blk ->
+                      if
+                        bid <> self_block_id
+                        && not (is_query_block blk.content)
+                        && List.for_all
+                             (matches_clause ~context_date page anc_labels blk)
+                             q.clauses
+                      then
+                        acc :=
+                          {
+                            block = blk;
+                            source_page = page;
+                            ancestor_labels = anc_labels;
+                          }
+                          :: !acc;
+                      if blk.children <> [] then
+                        let lbl = Syntax.plain_label blk.content in
+                        let next_anc =
+                          if lbl = "Untitled task" then anc_labels
+                          else anc_labels @ [ lbl ]
+                        in
+                        walk visited next_anc blk.children)
+              ids
+          in
+          walk StringSet.empty [] page.children)
+        pages;
+      let res = List.rev !acc in
+      Hashtbl.replace eval_cache_tbl cache_key res;
+      res
 
 (* Page stats that also count open/done todos inside any live {{query: ...}} embeds on the page *)
 let page_stats doc ~today page_id : Doc.page_stats =

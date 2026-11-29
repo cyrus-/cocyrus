@@ -161,29 +161,31 @@ type parent_ref =
   | Page_root of page_id
   | Block_parent of block_id
 
+(* Memoized O(1) child -> parent lookup table keyed by physical equality on [doc].
+   Avoids scanning all 20k+ blocks in [find_parent] / [find_lineage] / [find_page_of_block]. *)
+let parent_index_cache : (t * (block_id, parent_ref) Hashtbl.t) option ref =
+  ref None
+
+let parent_index_of doc =
+  match !parent_index_cache with
+  | Some (d, tbl) when d == doc -> tbl
+  | _ ->
+      let tbl = Hashtbl.create (max 64 (StringMap.cardinal doc.blocks)) in
+      StringMap.iter
+        (fun bid (block : block) ->
+          List.iter
+            (fun cid -> Hashtbl.replace tbl cid (Block_parent bid))
+            block.children)
+        doc.blocks;
+      StringMap.iter
+        (fun pid page ->
+          List.iter (fun cid -> Hashtbl.replace tbl cid (Page_root pid)) page.children)
+        doc.pages;
+      parent_index_cache := Some (doc, tbl);
+      tbl
+
 let find_parent doc target_id =
-  (* Check pages first *)
-  let from_pages =
-    StringMap.fold
-      (fun pid page acc ->
-        match acc with
-        | Some _ -> acc
-        | None ->
-            if List.mem target_id page.children then Some (Page_root pid)
-            else None)
-      doc.pages None
-  in
-  match from_pages with
-  | Some _ -> from_pages
-  | None ->
-      StringMap.fold
-        (fun bid (block : block) acc ->
-          match acc with
-          | Some _ -> acc
-          | None ->
-              if List.mem target_id block.children then Some (Block_parent bid)
-              else None)
-        doc.blocks None
+  Hashtbl.find_opt (parent_index_of doc) target_id
 
 (* Returns (page_id, ancestor_block_ids_top_down) for a block *)
 let find_lineage doc block_id =

@@ -557,13 +557,16 @@ let boot () =
         let try_patch_focus = function
           | None -> true
           | Some (f : State.focus_state) -> (
-              if Option.is_some f.embed_host then false
-              else
-                match pane_opts_for f.pane with
-                | None -> false
-                | Some opts ->
-                    Outliner_view.patch_block_row_in_place st dispatch opts
-                      ~block_id:f.block_id)
+              match pane_opts_for f.pane with
+              | None -> false
+              | Some opts -> (
+                  match f.embed_host with
+                  | None ->
+                      Outliner_view.patch_block_row_in_place st dispatch opts
+                        ~block_id:f.block_id
+                  | Some query_blk_id ->
+                      Outliner_view.patch_embedded_row_in_place st dispatch opts
+                        ~query_blk_id ~block_id:f.block_id))
         in
         let same_target =
           match (prev_focus, st.focused) with
