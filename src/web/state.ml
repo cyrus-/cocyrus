@@ -281,7 +281,7 @@ type action =
 
 let current_today_page_id st = Id.daily_page_id (Date.to_iso st.today)
 
-let init ?(loading = false) ~doc ~prefs ~today =
+let init ?(loading = false) ~(doc : Doc.t) ~prefs ~today =
   let now = Dom_util.now_ms () in
   let doc, today_pid, todos_id =
     if loading then
