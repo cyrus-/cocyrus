@@ -239,47 +239,86 @@ let render_left_rail (st : State.t) dispatch =
     append rail footer;
     rail)
 
-(* Draggable split-pane resize handle *)
+(* Draggable split-pane resize handle (supports mouse, touch finger, and stylus via Pointer Events) *)
 let attach_resize_handler (handle : Dom_html.divElement Js.t)
     (pane : Dom_html.divElement Js.t) (st : State.t) dispatch =
-  handle##.onmousedown :=
-    Dom_html.handler (fun ev ->
-        Dom.preventDefault ev;
-        let start_x = int_of_float (Js.float_of_number ev##.clientX) in
-        let start_w = st.right_width in
-        let latest_w = ref start_w in
-        let body = doc##.body in
-        set_attr body "data-resizing" "true";
-        let move_id = ref None in
-        let up_id = ref None in
-        move_id :=
-          Some
-            (Dom_html.addEventListener doc Dom_html.Event.mousemove
-               (Dom_html.handler (fun mev ->
-                    let dx =
-                      start_x - int_of_float (Js.float_of_number mev##.clientX)
-                    in
-                    let max_w = max 360 (Dom_html.window##.innerWidth - 260) in
-                    let w = max 210 (min max_w (start_w + dx)) in
-                    latest_w := w;
-                    pane##.style##.width := Js.string (Printf.sprintf "%dpx" w);
-                    Js._true))
-               Js._false);
-        up_id :=
-          Some
-            (Dom_html.addEventListener doc Dom_html.Event.mouseup
-               (Dom_html.handler (fun _ ->
-                    body##removeAttribute (Js.string "data-resizing");
-                    (match !move_id with
-                    | Some id -> Dom_html.removeEventListener id
-                    | None -> ());
-                    (match !up_id with
-                    | Some id -> Dom_html.removeEventListener id
-                    | None -> ());
-                    dispatch (State.Set_right_width !latest_w);
-                    Js._true))
-               Js._false);
-        Js._false)
+  ignore
+    (Dom_html.addEventListener handle (Dom.Event.make "pointerdown")
+       (Dom_html.handler (fun ev ->
+            Dom.preventDefault ev;
+            Dom_html.stopPropagation ev;
+            let pid : int = Js.Unsafe.get ev (Js.string "pointerId") in
+            (try
+               ignore
+                 (Js.Unsafe.meth_call handle "setPointerCapture"
+                    [| Js.Unsafe.inject pid |])
+             with _ -> ());
+            let client_x e =
+              int_of_float
+                (Js.float_of_number (Js.Unsafe.get e (Js.string "clientX")))
+            in
+            let start_x = client_x ev in
+            let rendered_w = pane##.offsetWidth in
+            let start_w = if rendered_w > 0 then rendered_w else st.right_width in
+            let latest_w = ref start_w in
+            let body = doc##.body in
+            set_attr body "data-resizing" "true";
+            handle##.classList##add (Js.string "is-dragging");
+            let move_id = ref None in
+            let up_id = ref None in
+            let cancel_id = ref None in
+            let cleanup () =
+              body##removeAttribute (Js.string "data-resizing");
+              handle##.classList##remove (Js.string "is-dragging");
+              (try
+                 ignore
+                   (Js.Unsafe.meth_call handle "releasePointerCapture"
+                      [| Js.Unsafe.inject pid |])
+               with _ -> ());
+              (match !move_id with
+              | Some id -> Dom_html.removeEventListener id
+              | None -> ());
+              (match !up_id with
+              | Some id -> Dom_html.removeEventListener id
+              | None -> ());
+              (match !cancel_id with
+              | Some id -> Dom_html.removeEventListener id
+              | None -> ());
+              move_id := None;
+              up_id := None;
+              cancel_id := None
+            in
+            let on_end _ =
+              cleanup ();
+              dispatch (State.Set_right_width !latest_w);
+              Js._true
+            in
+            move_id :=
+              Some
+                (Dom_html.addEventListener win (Dom.Event.make "pointermove")
+                   (Dom_html.handler (fun mev ->
+                        Dom.preventDefault mev;
+                        let dx = start_x - client_x mev in
+                        let max_w =
+                          max 240 (Dom_html.window##.innerWidth - 220)
+                        in
+                        let w = max 180 (min max_w (start_w + dx)) in
+                        latest_w := w;
+                        pane##.style##.width :=
+                          Js.string (Printf.sprintf "%dpx" w);
+                        Js._false))
+                   Js._false);
+            up_id :=
+              Some
+                (Dom_html.addEventListener win (Dom.Event.make "pointerup")
+                   (Dom_html.handler on_end) Js._false);
+            cancel_id :=
+              Some
+                (Dom_html.addEventListener win
+                   (Dom.Event.make "pointercancel") (Dom_html.handler on_end)
+                   Js._false);
+            Js._false))
+       Js._false)
 
 let render_right_pane (st : State.t) dispatch =
   let wrap =

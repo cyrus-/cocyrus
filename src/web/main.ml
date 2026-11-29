@@ -764,8 +764,8 @@ let boot () =
         State.persist_prefs st;
         render_all ()
     | State.Set_right_width w ->
-        let max_w = max 360 (Dom_html.window##.innerWidth - 260) in
-        st.right_width <- max 210 (min max_w w);
+        let max_w = max 240 (Dom_html.window##.innerWidth - 220) in
+        st.right_width <- max 180 (min max_w w);
         State.persist_prefs st
     | State.Select_right_tab pid ->
         if not (List.mem pid st.right_tabs) then

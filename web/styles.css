@@ -2052,8 +2052,8 @@ button {
   display: flex;
   background: var(--bg-rail);
   border-left: 1px solid var(--border);
-  min-width: 210px;
-  max-width: calc(100vw - 260px);
+  min-width: 180px;
+  max-width: calc(100vw - 220px);
 }
 
 .right-pane.is-collapsed {
@@ -2062,18 +2062,49 @@ button {
 
 .split-resize-handle {
   position: absolute;
-  left: -3px;
+  left: -4px;
   top: 0;
   bottom: 0;
-  width: 6px;
+  width: 8px;
   cursor: col-resize;
+  touch-action: none;
   z-index: 10;
   transition: background 0.12s;
 }
 
-.split-resize-handle:hover {
+.split-resize-handle:hover,
+.split-resize-handle.is-dragging {
   background: var(--accent);
   opacity: 0.45;
+}
+
+@media (pointer: coarse), (hover: none) {
+  .split-resize-handle {
+    left: -12px;
+    width: 24px;
+    background: transparent !important;
+    opacity: 1 !important;
+  }
+
+  .split-resize-handle::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    width: 4px;
+    height: 36px;
+    border-radius: 99px;
+    background: var(--border-strong, var(--border));
+    opacity: 0.8;
+    transition: background 0.12s, height 0.12s, opacity 0.12s;
+  }
+
+  .split-resize-handle.is-dragging::after {
+    background: var(--accent);
+    height: 64px;
+    opacity: 1;
+  }
 }
 
 .right-pane-inner {
