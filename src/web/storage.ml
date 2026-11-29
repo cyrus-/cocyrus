@@ -420,6 +420,37 @@ let clear_local_doc_cache () =
   | None -> ()
   | Some ls -> ( try ls##removeItem (Js.string doc_key) with _ -> ())
 
+(* Dev-sandbox helper: if a local gitignored web/.dev-snapshot.json file exists
+   and hasn't been loaded into this browser yet (tracked by its byte length),
+   load it into localStorage so localhost:8765 can mirror your real graph safely. *)
+let load_dev_snapshot_if_needed (cb : Doc.t option -> unit) =
+  fetch_text ".dev-snapshot.json" (function
+    | Ok (200, body) when String.length body > 20 ->
+        let sig_key = "cocyrus:dev-snapshot-sig:v1" in
+        let sig_val = Printf.sprintf "%d:%s" (String.length body) (String.sub body 0 20) in
+        let already =
+          match get_storage () with
+          | Some ls -> (
+              match Js.Opt.to_option (ls##getItem (Js.string sig_key)) with
+              | Some s -> Js.to_string s = sig_val
+              | None -> false)
+          | None -> false
+        in
+        if already then cb None
+        else (
+          match Codec.of_string body with
+          | Ok doc ->
+              (match get_storage () with
+              | Some ls -> (
+                  try
+                    ls##setItem (Js.string doc_key) (Js.string (Codec.to_string doc));
+                    ls##setItem (Js.string sig_key) (Js.string sig_val)
+                  with _ -> ())
+              | None -> ());
+              cb (Some doc)
+          | Error _ -> cb None)
+    | _ -> cb None)
+
 let save_prefs (p : ui_prefs) =
   match get_storage () with
   | None -> ()

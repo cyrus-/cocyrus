@@ -2,6 +2,7 @@ _build/
 web/cocyrus.js
 web/automerge_vendor.js
 web/automerge.wasm
+web/.dev-snapshot.json
 sync/node_modules/
 sync/daemon.bc.js
 .DS_Store

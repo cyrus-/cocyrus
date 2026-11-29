@@ -267,37 +267,52 @@ type page_stats = {
   total_blocks : int;
 }
 
+let page_stats_cache_doc : t option ref = ref None
+let page_stats_cache_tbl : (page_id, page_stats) Hashtbl.t = Hashtbl.create 32
+
 let page_stats doc page_id =
-  match get_page doc page_id with
-  | None -> { todos_open = 0; todos_done = 0; pomos_done = 0; total_blocks = 0 }
-  | Some page ->
-      let ids = subtree_ids doc page.children in
-      List.fold_left
-        (fun st bid ->
-          match get_block doc bid with
-          | None -> st
-          | Some blk ->
-              let effective_content =
-                match resolved_ref_block doc blk with
-                | Some target -> target.content
-                | None -> blk.content
-              in
-              let meta = Syntax.parse_block_meta effective_content in
-              let todos_open, todos_done =
-                match meta.todo with
-                | Some (Syntax.Todo, _) | Some (Syntax.Doing, _) ->
-                    (st.todos_open + 1, st.todos_done)
-                | Some (Syntax.Done, _) -> (st.todos_open, st.todos_done + 1)
-                | None -> (st.todos_open, st.todos_done)
-              in
-              {
-                todos_open;
-                todos_done;
-                pomos_done = st.pomos_done + blk.pomo_done;
-                total_blocks = st.total_blocks + 1;
-              })
-        { todos_open = 0; todos_done = 0; pomos_done = 0; total_blocks = 0 }
-        ids
+  (match !page_stats_cache_doc with
+  | Some d when d == doc -> ()
+  | _ ->
+      Hashtbl.clear page_stats_cache_tbl;
+      page_stats_cache_doc := Some doc);
+  match Hashtbl.find_opt page_stats_cache_tbl page_id with
+  | Some st -> st
+  | None ->
+      let st =
+        match get_page doc page_id with
+        | None -> { todos_open = 0; todos_done = 0; pomos_done = 0; total_blocks = 0 }
+        | Some page ->
+            let ids = subtree_ids doc page.children in
+            List.fold_left
+              (fun st bid ->
+                match get_block doc bid with
+                | None -> st
+                | Some blk ->
+                    let effective_content =
+                      match resolved_ref_block doc blk with
+                      | Some target -> target.content
+                      | None -> blk.content
+                    in
+                    let meta = Syntax.parse_block_meta effective_content in
+                    let todos_open, todos_done =
+                      match meta.todo with
+                      | Some (Syntax.Todo, _) | Some (Syntax.Doing, _) ->
+                          (st.todos_open + 1, st.todos_done)
+                      | Some (Syntax.Done, _) -> (st.todos_open, st.todos_done + 1)
+                      | None -> (st.todos_open, st.todos_done)
+                    in
+                    {
+                      todos_open;
+                      todos_done;
+                      pomos_done = st.pomos_done + blk.pomo_done;
+                      total_blocks = st.total_blocks + 1;
+                    })
+              { todos_open = 0; todos_done = 0; pomos_done = 0; total_blocks = 0 }
+              ids
+      in
+      Hashtbl.replace page_stats_cache_tbl page_id st;
+      st
 
 (* Backlinks: all blocks on OTHER pages that reference [[page.title]] or #page.title *)
 type backlink = {

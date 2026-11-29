@@ -991,9 +991,10 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
         let meta_or_ctrl = Js.to_bool ev##.metaKey || Js.to_bool ev##.ctrlKey in
         let shift = Js.to_bool ev##.shiftKey in
         let alt = Js.to_bool ev##.altKey in
-        let caret_off, sel_len, total_len, at_first, at_last =
-          get_editable_caret_info ed
-        in
+        (* Lazy caret measurement: avoids forcing getBoundingClientRect() layout
+           reflow on normal character typing or Left/Right arrow movement! *)
+        let caret_info = lazy (get_editable_caret_info ed) in
+        let get_ci () = Lazy.force caret_info in
 
         (* 1. Slash Menu navigation *)
         match st.slash_menu with
@@ -1107,6 +1108,7 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
                     Js._false
                 | "Enter" when not shift ->
                     Dom.preventDefault ev;
+                    let caret_off, sel_len, _, _, _ = get_ci () in
                     let before_body, after_body =
                       match clone_editable_split ed with
                       | Some (b_frag, a_frag) ->
@@ -1133,6 +1135,7 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
                     Js._false
                 | "Tab" when shift ->
                     Dom.preventDefault ev;
+                    let caret_off, _, _, _, _ = get_ci () in
                     dispatch
                       (State.Outdent_block
                          {
@@ -1145,6 +1148,7 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
                     Js._false
                 | "Tab" ->
                     Dom.preventDefault ev;
+                    let caret_off, _, _, _, _ = get_ci () in
                     dispatch
                       (State.Indent_block
                          {
@@ -1154,54 +1158,62 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
                            caret_pos = caret_off;
                          });
                     Js._false
-                | "Backspace" when caret_off = 0 && sel_len = 0 ->
-                    Dom.preventDefault ev;
-                    let body = Render_inline.serialize_editable_node ed in
-                    if parts.heading > 0 then
-                      let unwrapped =
-                        Syntax.recompose_wysiwyg { parts with heading = 0; body }
-                      in
-                      dispatch
-                        (State.Promote_wysiwyg_block
-                           {
-                             pane = opts.pane;
-                             embed_host;
-                             block_id = blk.id;
-                             content = unwrapped;
-                             caret = `Start;
-                           })
-                    else if Option.is_some parts.todo && (total_len > 0 || Option.is_none embed_host)
-                    then
-                      let unwrapped =
-                        Syntax.recompose_wysiwyg { parts with todo = None; body }
-                      in
-                      dispatch
-                        (State.Promote_wysiwyg_block
-                           {
-                             pane = opts.pane;
-                             embed_host;
-                             block_id = blk.id;
-                             content = unwrapped;
-                             caret = `Start;
-                           })
-                    else (
-                      if Option.is_some parts.todo && total_len = 0 && blk.children = []
-                      then
+                | "Backspace" ->
+                    let caret_off, sel_len, total_len, _, _ = get_ci () in
+                    if caret_off = 0 && sel_len = 0 then (
+                      Dom.preventDefault ev;
+                      let body = Render_inline.serialize_editable_node ed in
+                      if parts.heading > 0 then
+                        let unwrapped =
+                          Syntax.recompose_wysiwyg { parts with heading = 0; body }
+                        in
                         dispatch
-                          (State.Edit_block_live
-                             { pane = opts.pane; block_id = blk.id; content = "" });
-                      dispatch
-                        (State.Backspace_start
-                           {
-                             pane = opts.pane;
-                             embed_host;
-                             page_id = nav_page_id;
-                             zoom = opts.zoom_block_id;
-                             block_id = blk.id;
-                           }));
-                    Js._false
+                          (State.Promote_wysiwyg_block
+                             {
+                               pane = opts.pane;
+                               embed_host;
+                               block_id = blk.id;
+                               content = unwrapped;
+                               caret = `Start;
+                             })
+                      else if
+                        Option.is_some parts.todo
+                        && (total_len > 0 || Option.is_none embed_host)
+                      then
+                        let unwrapped =
+                          Syntax.recompose_wysiwyg { parts with todo = None; body }
+                        in
+                        dispatch
+                          (State.Promote_wysiwyg_block
+                             {
+                               pane = opts.pane;
+                               embed_host;
+                               block_id = blk.id;
+                               content = unwrapped;
+                               caret = `Start;
+                             })
+                      else (
+                        if
+                          Option.is_some parts.todo && total_len = 0
+                          && blk.children = []
+                        then
+                          dispatch
+                            (State.Edit_block_live
+                               { pane = opts.pane; block_id = blk.id; content = "" });
+                        dispatch
+                          (State.Backspace_start
+                             {
+                               pane = opts.pane;
+                               embed_host;
+                               page_id = nav_page_id;
+                               zoom = opts.zoom_block_id;
+                               block_id = blk.id;
+                             }));
+                      Js._false)
+                    else Js._true
                 | "ArrowUp" when alt ->
                     Dom.preventDefault ev;
+                    let caret_off, _, _, _, _ = get_ci () in
                     dispatch
                       (State.Move_block
                          {
@@ -1214,6 +1226,7 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
                     Js._false
                 | "ArrowDown" when alt ->
                     Dom.preventDefault ev;
+                    let caret_off, _, _, _, _ = get_ci () in
                     dispatch
                       (State.Move_block
                          {
@@ -1225,6 +1238,7 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
                          });
                     Js._false
                 | "ArrowUp" when shift ->
+                    let caret_off, _, _, _, _ = get_ci () in
                     if caret_off = 0 then (
                       Dom.preventDefault ev;
                       Dom_html.stopPropagation ev;
@@ -1241,6 +1255,7 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
                       Js._false)
                     else Js._true
                 | "ArrowDown" when shift ->
+                    let caret_off, sel_len, total_len, _, _ = get_ci () in
                     if caret_off + sel_len >= total_len then (
                       Dom.preventDefault ev;
                       Dom_html.stopPropagation ev;
@@ -1256,32 +1271,38 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
                            });
                       Js._false)
                     else Js._true
-                | "ArrowUp" when not shift && at_first ->
-                    Dom.preventDefault ev;
-                    dispatch
-                      (State.Move_focus_vertical
-                         {
-                           pane = opts.pane;
-                           embed_host;
-                           page_id = nav_page_id;
-                           zoom = opts.zoom_block_id;
-                           block_id = blk.id;
-                           delta = -1;
-                         });
-                    Js._false
-                | "ArrowDown" when not shift && at_last ->
-                    Dom.preventDefault ev;
-                    dispatch
-                      (State.Move_focus_vertical
-                         {
-                           pane = opts.pane;
-                           embed_host;
-                           page_id = nav_page_id;
-                           zoom = opts.zoom_block_id;
-                           block_id = blk.id;
-                           delta = 1;
-                         });
-                    Js._false
+                | "ArrowUp" when not shift ->
+                    let _, _, _, at_first, _ = get_ci () in
+                    if at_first then (
+                      Dom.preventDefault ev;
+                      dispatch
+                        (State.Move_focus_vertical
+                           {
+                             pane = opts.pane;
+                             embed_host;
+                             page_id = nav_page_id;
+                             zoom = opts.zoom_block_id;
+                             block_id = blk.id;
+                             delta = -1;
+                           });
+                      Js._false)
+                    else Js._true
+                | "ArrowDown" when not shift ->
+                    let _, _, _, _, at_last = get_ci () in
+                    if at_last then (
+                      Dom.preventDefault ev;
+                      dispatch
+                        (State.Move_focus_vertical
+                           {
+                             pane = opts.pane;
+                             embed_host;
+                             page_id = nav_page_id;
+                             zoom = opts.zoom_block_id;
+                             block_id = blk.id;
+                             delta = 1;
+                           });
+                      Js._false)
+                    else Js._true
                 | "." when meta_or_ctrl ->
                     Dom.preventDefault ev;
                     dispatch (State.Toggle_collapse blk.id);
@@ -1923,8 +1944,8 @@ let render_hover_actions (st : State.t) dispatch (opts : pane_opts)
 
   tray
 
-let rec render_block_node (st : State.t) dispatch (opts : pane_opts) ~depth
-    (blk : Doc.block) =
+let build_block_row (st : State.t) dispatch (opts : pane_opts) ~depth
+    ~(node_el : Dom_html.divElement Js.t) (blk : Doc.block) =
   let has_children = blk.children <> [] in
   let edit_mode =
     match st.focused with
@@ -1942,19 +1963,17 @@ let rec render_block_node (st : State.t) dispatch (opts : pane_opts) ~depth
     && is_block_selected st ~pane:opts.pane ~embed_host:None blk.id
   in
   let meta = Syntax.parse_block_meta blk.content in
-  let node_el =
-    div
-      ~cls:
-        (Printf.sprintf "block-node%s%s%s%s%s%s"
-           (if is_editing then " is-editing" else "")
-           (if is_raw_editing then " is-raw-editing" else "")
-           (if is_pomo_active then " is-pomo-active" else "")
-           (if meta.heading > 0 && depth = 0 then " is-section-root" else "")
-           (if is_query then " is-query-node" else "")
-           (if is_sel then " is-selected" else ""))
-      ()
-  in
+  set_classes node_el
+    (Printf.sprintf "block-node%s%s%s%s%s%s"
+       (if is_editing then " is-editing" else "")
+       (if is_raw_editing then " is-raw-editing" else "")
+       (if is_pomo_active then " is-pomo-active" else "")
+       (if meta.heading > 0 && depth = 0 then " is-section-root" else "")
+       (if is_query then " is-query-node" else "")
+       (if is_sel then " is-selected" else ""));
   set_attr node_el "data-block-id" blk.id;
+  set_attr node_el "data-node-pane" (pane_attr opts.pane);
+  set_attr node_el "data-node-depth" (string_of_int depth);
 
   let row = div ~cls:"block-row" () in
   if not is_query then
@@ -2102,6 +2121,13 @@ let rec render_block_node (st : State.t) dispatch (opts : pane_opts) ~depth
 
   if is_raw_editing then append row (make_raw_badge dispatch);
   append row (render_hover_actions st dispatch opts blk);
+  row
+
+let rec render_block_node (st : State.t) dispatch (opts : pane_opts) ~depth
+    (blk : Doc.block) =
+  let has_children = blk.children <> [] in
+  let node_el = div ~cls:"block-node" () in
+  let row = build_block_row st dispatch opts ~depth ~node_el blk in
   append node_el row;
 
   if has_children && not blk.collapsed then (
@@ -2117,6 +2143,46 @@ let rec render_block_node (st : State.t) dispatch (opts : pane_opts) ~depth
     append node_el children_wrap);
 
   node_el
+
+(* O(1) in-place row swap for focus/caret movement: replaces ONLY the single
+   block's .block-row in place while leaving .block-children and all 200+
+   sibling blocks completely untouched! Returns false if fallback render needed. *)
+let patch_block_row_in_place (st : State.t) dispatch (opts : pane_opts)
+    ~(block_id : Doc.block_id) : bool =
+  match Doc.get_block st.doc block_id with
+  | None -> false
+  | Some blk ->
+      if Query.is_query_block blk.content then false
+      else
+        let selector =
+          Printf.sprintf {|[data-node-pane="%s"][data-block-id="%s"]|}
+            (pane_attr opts.pane) block_id
+        in
+        match Js.Opt.to_option (doc##querySelector (Js.string selector)) with
+        | None -> false
+        | Some el -> (
+            match Js.Opt.to_option (Dom_html.CoerceTo.div el) with
+            | None -> false
+            | Some node_el -> (
+                match Js.Opt.to_option node_el##.firstChild with
+                | None -> false
+                | Some old_row ->
+                    let depth =
+                      Js.Opt.case
+                        (node_el##getAttribute (Js.string "data-node-depth"))
+                        (fun () -> 0)
+                        (fun s ->
+                          Option.value (int_of_string_opt (Js.to_string s))
+                            ~default:0)
+                    in
+                    let new_row =
+                      build_block_row st dispatch opts ~depth ~node_el blk
+                    in
+                    ignore
+                      (node_el##replaceChild
+                         (new_row :> Dom.node Js.t)
+                         old_row);
+                    true))
 
 let render_tree (st : State.t) dispatch (opts : pane_opts) root_ids =
   let container = div ~cls:"outliner-tree" () in
