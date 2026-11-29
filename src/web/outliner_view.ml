@@ -2508,11 +2508,14 @@ let render_floating_popups (st : State.t) dispatch =
                     block_id = f.block_id;
                     caret_pos = current_caret ();
                   })));
-      append bar
-        (mk_btn
-           ~cls:(if is_todo then "mkbd-btn is-active" else "mkbd-btn")
-           ~label:"☑" ~title:"Toggle TODO / DONE" (fun () ->
-             dispatch (State.Toggle_todo f.block_id)));
+      let todo_btn =
+        mk_btn
+          ~cls:(if is_todo then "mkbd-btn is-active" else "mkbd-btn")
+          ~label:"" ~title:"Toggle TODO / DONE" (fun () ->
+            dispatch (State.Toggle_todo f.block_id))
+      in
+      append todo_btn (svg_icon ~cls:"icon-sm" Icons.check_square);
+      append bar todo_btn;
       if f.mode = State.Wysiwyg then
         append bar
           (mk_btn ~label:"^^" ~title:"Highlight selection" (fun () ->

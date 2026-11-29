@@ -2872,7 +2872,13 @@ button {
 
   .mkbd-btn.is-active {
     background: var(--accent-soft);
-    border-color: var(--accent-border);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  [data-theme="dark"] .mkbd-btn.is-active {
+    background: #163834;
+    border-color: var(--accent);
     color: var(--accent);
   }
 

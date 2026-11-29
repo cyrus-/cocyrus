@@ -110,6 +110,10 @@ module Icons = struct
 
   let check = mk {|<polyline points="20 6 9 17 4 12"/>|}
 
+  let check_square =
+    mk
+      {|<rect x="3" y="3" width="18" height="18" rx="3"/><polyline points="8 12.5 11 15.5 16.5 9"/>|}
+
   let timer =
     mk
       {|<circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 1.5"/><path d="M9 2h6"/><path d="M12 2v3"/>|}
