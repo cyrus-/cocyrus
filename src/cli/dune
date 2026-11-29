@@ -1,0 +1,5 @@
+(executable
+ (name roam_import)
+ (public_name cocyrus-roam-import)
+ (package cocyrus)
+ (libraries cocyrus.core yojson unix))

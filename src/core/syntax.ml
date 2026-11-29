@@ -33,6 +33,7 @@ type token =
   | Pomo of int (* minutes *)
   | Bold of string
   | Italic of string
+  | Highlight of string
   | Code of string
   | Strike of string
   | Ext_link of { label : string; url : string }
@@ -266,7 +267,16 @@ let parse_inline s =
           else (
             Buffer.add_char text_buf c;
             loop (i + 1))
-      (* 6. Bold: **...** *)
+      (* 6. Highlight: ^^...^^ (Roam style) *)
+      else if c = '^' && i + 1 < len && s.[i + 1] = '^' then
+        match find_substring ~needle:"^^" s (i + 2) with
+        | Some close when close > i + 2 ->
+            push (Highlight (String.sub s (i + 2) (close - (i + 2))));
+            loop (close + 2)
+        | _ ->
+            Buffer.add_char text_buf c;
+            loop (i + 1)
+      (* 7. Bold: **...** *)
       else if c = '*' && i + 1 < len && s.[i + 1] = '*' then
         match find_substring ~needle:"**" s (i + 2) with
         | Some close when close > i + 2 ->
@@ -275,7 +285,16 @@ let parse_inline s =
         | _ ->
             Buffer.add_char text_buf c;
             loop (i + 1)
-      (* 7. Strike: ~~...~~ *)
+      (* 7b. Roam Italic: __...__ *)
+      else if c = '_' && i + 1 < len && s.[i + 1] = '_' then
+        match find_substring ~needle:"__" s (i + 2) with
+        | Some close when close > i + 2 ->
+            push (Italic (String.sub s (i + 2) (close - (i + 2))));
+            loop (close + 2)
+        | _ ->
+            Buffer.add_char text_buf c;
+            loop (i + 1)
+      (* 8. Strike: ~~...~~ *)
       else if c = '~' && i + 1 < len && s.[i + 1] = '~' then
         match find_substring ~needle:"~~" s (i + 2) with
         | Some close when close > i + 2 ->
@@ -337,34 +356,42 @@ let ensure_pomo ~minutes raw =
 
 let extract_page_links raw =
   let meta = parse_block_meta raw in
-  let tokens = parse_inline meta.body in
   let seen = Hashtbl.create 8 in
   let out = ref [] in
-  List.iter
-    (function
-      | Page_link p | Tag p ->
-          let key = String.lowercase_ascii p in
-          if not (Hashtbl.mem seen key) then (
-            Hashtbl.add seen key ();
-            out := p :: !out)
-      | _ -> ())
-    tokens;
+  let rec visit depth toks =
+    if depth <= 3 then
+      List.iter
+        (function
+          | Page_link p | Tag p ->
+              let key = String.lowercase_ascii p in
+              if not (Hashtbl.mem seen key) then (
+                Hashtbl.add seen key ();
+                out := p :: !out)
+          | Bold s | Highlight s | Italic s -> visit (depth + 1) (parse_inline s)
+          | _ -> ())
+        toks
+  in
+  visit 0 (parse_inline meta.body);
   List.rev !out
 
 let extract_tags raw =
   let meta = parse_block_meta raw in
-  let tokens = parse_inline meta.body in
   let seen = Hashtbl.create 8 in
   let out = ref [] in
-  List.iter
-    (function
-      | Tag t ->
-          let key = String.lowercase_ascii t in
-          if not (Hashtbl.mem seen key) then (
-            Hashtbl.add seen key ();
-            out := t :: !out)
-      | _ -> ())
-    tokens;
+  let rec visit depth toks =
+    if depth <= 3 then
+      List.iter
+        (function
+          | Tag t ->
+              let key = String.lowercase_ascii t in
+              if not (Hashtbl.mem seen key) then (
+                Hashtbl.add seen key ();
+                out := t :: !out)
+          | Bold s | Highlight s | Italic s -> visit (depth + 1) (parse_inline s)
+          | _ -> ())
+        toks
+  in
+  visit 0 (parse_inline meta.body);
   List.rev !out
 
 let has_tag ~tag raw =
@@ -536,20 +563,24 @@ let extract_block_refs raw =
 
 let plain_label raw =
   let meta = parse_block_meta raw in
-  let tokens = parse_inline meta.body in
   let buf = Buffer.create 32 in
-  List.iter
-    (function
-      | Text s | Bold s | Italic s | Code s | Strike s -> Buffer.add_string buf s
-      | Page_link p -> Buffer.add_string buf p
-      | Tag t ->
-          if String.lowercase_ascii t <> "today" then (
-            Buffer.add_char buf '#';
-            Buffer.add_string buf t)
-      | Block_ref _ -> ()
-      | Pomo _ -> ()
-      | Ext_link { label; _ } -> Buffer.add_string buf label)
-    tokens;
+  let rec emit depth toks =
+    if depth <= 3 then
+      List.iter
+        (function
+          | Text s | Code s | Strike s -> Buffer.add_string buf s
+          | Bold s | Italic s | Highlight s -> emit (depth + 1) (parse_inline s)
+          | Page_link p -> Buffer.add_string buf p
+          | Tag t ->
+              if String.lowercase_ascii t <> "today" then (
+                Buffer.add_char buf '#';
+                Buffer.add_string buf t)
+          | Block_ref _ -> ()
+          | Pomo _ -> ()
+          | Ext_link { label; _ } -> Buffer.add_string buf label)
+        toks
+  in
+  emit 0 (parse_inline meta.body);
   (* Collapse multiple spaces *)
   let s = String.trim (Buffer.contents buf) in
   let out = Buffer.create (String.length s) in

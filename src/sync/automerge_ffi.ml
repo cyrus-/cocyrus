@@ -234,65 +234,79 @@ let commit_doc_diff ~(prev : Doc.t) ~(next : Doc.t) (h : doc_handle) =
                 (json_parse
                    (Yojson.Safe.to_string (Codec.json_of_settings next.settings)));
 
-            (* 2. Pages diff *)
-            Doc.StringMap.iter
-              (fun pid _ ->
-                if not (Doc.StringMap.mem pid next.pages) then
-                  Js.Unsafe.delete pages_js (Js.string pid))
-              prev.pages;
-            Doc.StringMap.iter
-              (fun pid (np : Doc.page) ->
-                let existing_js = Js.Unsafe.get pages_js (Js.string pid) in
-                match Doc.StringMap.find_opt pid prev.pages with
-                | Some pp when Js.Optdef.test existing_js ->
-                    if pp.title <> np.title then
-                      update_text_path am d [| "pages"; pid; "title" |] np.title;
-                    if pp.pinned <> np.pinned then
-                      Js.Unsafe.set existing_js (Js.string "pinned")
-                        (Js.Unsafe.inject (Js.bool np.pinned));
-                    if pp.kind <> np.kind then
-                      Js.Unsafe.set existing_js (Js.string "kind")
+            (* 2. Pages diff — short-circuit unchanged bindings before touching JS Proxy *)
+            if prev.pages != next.pages then (
+              Doc.StringMap.iter
+                (fun pid _ ->
+                  if not (Doc.StringMap.mem pid next.pages) then
+                    Js.Unsafe.delete pages_js (Js.string pid))
+                prev.pages;
+              Doc.StringMap.iter
+                (fun pid (np : Doc.page) ->
+                  match Doc.StringMap.find_opt pid prev.pages with
+                  | Some pp when pp == np -> ()
+                  | Some pp ->
+                      let existing_js = Js.Unsafe.get pages_js (Js.string pid) in
+                      if Js.Optdef.test existing_js then (
+                        if pp.title <> np.title then
+                          update_text_path am d [| "pages"; pid; "title" |] np.title;
+                        if pp.pinned <> np.pinned then
+                          Js.Unsafe.set existing_js (Js.string "pinned")
+                            (Js.Unsafe.inject (Js.bool np.pinned));
+                        if pp.kind <> np.kind then
+                          Js.Unsafe.set existing_js (Js.string "kind")
+                            (json_parse
+                               (Yojson.Safe.to_string (Codec.json_of_page_kind np.kind)));
+                        if pp.children <> np.children then
+                          let ch_js = Js.Unsafe.get existing_js (Js.string "children") in
+                          splice_string_list ch_js np.children)
+                      else
+                        Js.Unsafe.set pages_js (Js.string pid)
+                          (json_parse
+                             (Yojson.Safe.to_string (Codec.json_of_page np)))
+                  | None ->
+                      Js.Unsafe.set pages_js (Js.string pid)
                         (json_parse
-                           (Yojson.Safe.to_string (Codec.json_of_page_kind np.kind)));
-                    if pp.children <> np.children then
-                      let ch_js = Js.Unsafe.get existing_js (Js.string "children") in
-                      splice_string_list ch_js np.children
-                | _ ->
-                    Js.Unsafe.set pages_js (Js.string pid)
-                      (json_parse
-                         (Yojson.Safe.to_string (Codec.json_of_page np))))
-              next.pages;
+                           (Yojson.Safe.to_string (Codec.json_of_page np))))
+                next.pages);
 
-            (* 3. Blocks diff *)
-            Doc.StringMap.iter
-              (fun bid _ ->
-                if not (Doc.StringMap.mem bid next.blocks) then
-                  Js.Unsafe.delete blocks_js (Js.string bid))
-              prev.blocks;
-            Doc.StringMap.iter
-              (fun bid (nb : Doc.block) ->
-                let existing_js = Js.Unsafe.get blocks_js (Js.string bid) in
-                match Doc.StringMap.find_opt bid prev.blocks with
-                | Some pb when Js.Optdef.test existing_js ->
-                    if pb.content <> nb.content then
-                      update_text_path am d [| "blocks"; bid; "content" |]
-                        nb.content;
-                    if pb.children <> nb.children then (
-                      let ch_js = Js.Unsafe.get existing_js (Js.string "children") in
-                      splice_string_list ch_js nb.children);
-                    if pb.collapsed <> nb.collapsed then
-                      Js.Unsafe.set existing_js (Js.string "collapsed")
-                        (Js.Unsafe.inject (Js.bool nb.collapsed));
-                    if pb.pomo_done <> nb.pomo_done then
-                      Js.Unsafe.set existing_js (Js.string "pomo_done")
-                        (Js.Unsafe.inject nb.pomo_done);
-                    if pb.updated_at <> nb.updated_at then
-                      Js.Unsafe.set existing_js (Js.string "updated_at")
-                        (Js.Unsafe.inject nb.updated_at)
-                | _ ->
-                    Js.Unsafe.set blocks_js (Js.string bid)
-                      (json_parse
-                         (Yojson.Safe.to_string (Codec.json_of_block nb))))
-              next.blocks))
+            (* 3. Blocks diff — short-circuit unchanged bindings before touching JS Proxy *)
+            if prev.blocks != next.blocks then (
+              Doc.StringMap.iter
+                (fun bid _ ->
+                  if not (Doc.StringMap.mem bid next.blocks) then
+                    Js.Unsafe.delete blocks_js (Js.string bid))
+                prev.blocks;
+              Doc.StringMap.iter
+                (fun bid (nb : Doc.block) ->
+                  match Doc.StringMap.find_opt bid prev.blocks with
+                  | Some pb when pb == nb -> ()
+                  | Some pb ->
+                      let existing_js = Js.Unsafe.get blocks_js (Js.string bid) in
+                      if Js.Optdef.test existing_js then (
+                        if pb.content <> nb.content then
+                          update_text_path am d [| "blocks"; bid; "content" |]
+                            nb.content;
+                        if pb.children <> nb.children then (
+                          let ch_js = Js.Unsafe.get existing_js (Js.string "children") in
+                          splice_string_list ch_js nb.children);
+                        if pb.collapsed <> nb.collapsed then
+                          Js.Unsafe.set existing_js (Js.string "collapsed")
+                            (Js.Unsafe.inject (Js.bool nb.collapsed));
+                        if pb.pomo_done <> nb.pomo_done then
+                          Js.Unsafe.set existing_js (Js.string "pomo_done")
+                            (Js.Unsafe.inject nb.pomo_done);
+                        if pb.updated_at <> nb.updated_at then
+                          Js.Unsafe.set existing_js (Js.string "updated_at")
+                            (Js.Unsafe.inject nb.updated_at))
+                      else
+                        Js.Unsafe.set blocks_js (Js.string bid)
+                          (json_parse
+                             (Yojson.Safe.to_string (Codec.json_of_block nb)))
+                  | None ->
+                      Js.Unsafe.set blocks_js (Js.string bid)
+                        (json_parse
+                           (Yojson.Safe.to_string (Codec.json_of_block nb))))
+                next.blocks)))
     in
     ignore (Js.Unsafe.meth_call h "change" [| Js.Unsafe.inject cb |])

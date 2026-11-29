@@ -376,11 +376,16 @@ let render_all_pages_view (st : State.t) dispatch =
     |> List.filter (fun (p : Doc.page) ->
            q = "" || Doc.contains_ci ~needle:q p.title)
   in
+  let bl_counts = Doc.all_backlink_counts st.doc in
   let table = div ~cls:"pages-table" () in
   List.iter
     (fun (p : Doc.page) ->
       let stats = Doc.page_stats st.doc p.id in
-      let bl_count = Doc.backlink_count st.doc p.id in
+      let bl_count =
+        Option.value
+          (Hashtbl.find_opt bl_counts (String.lowercase_ascii (String.trim p.title)))
+          ~default:0
+      in
       let row = div ~cls:"pages-row" () in
       row##.onclick :=
         Dom_html.handler (fun ev ->

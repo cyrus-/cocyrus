@@ -13,7 +13,7 @@ else
 DUNE := opam exec -- dune
 endif
 
-.PHONY: sync-install vendor build release test serve daemon deploy-local install-service uninstall-service backup-now import-snapshot clean
+.PHONY: sync-install vendor build release test serve daemon deploy-local install-service uninstall-service backup-now import-snapshot import-roam clean
 
 sync-install:
 	cd sync && npm install
@@ -78,6 +78,31 @@ import-snapshot:
 	@if [ -z "$(FILE)" ]; then echo "Usage: make import-snapshot FILE=/path/to/cocyrus.json"; exit 1; fi
 	@curl -sf -X POST -H "Content-Type: application/json" --data-binary "@$(FILE)" \
 		"http://127.0.0.1:$(DAEMON_PORT)/api/import" && echo ""
+
+# Convert a Roam Research JSON export (natively in OCaml, handles 300MB+ exports fast)
+# and import it into the running daemon (or write to OUT=... if specified).
+# Example:
+#   make import-roam FILE=~/cocyrus-data/roam-export.json SINCE=2026-05-01 DAILY_TEMPLATE="daily routine" TODOS_PAGE="popcorn"
+import-roam:
+	@if [ -z "$(FILE)" ]; then \
+	  echo "Usage: make import-roam FILE=/path/to/roam.json [SINCE=YYYY-MM-DD] [DAILY_TEMPLATE='daily routine'] [TODOS_PAGE='popcorn'] [TODOS_TITLE='Long-Term Todos']"; \
+	  exit 1; \
+	fi
+	$(DUNE) build src/cli/roam_import.exe
+	@TMP_OUT="$${OUT:-$$(mktemp /tmp/cocyrus-roam-XXXXXX.json)}"; \
+	ARGS="--out $$TMP_OUT"; \
+	if [ -n "$(SINCE)" ]; then ARGS="$$ARGS --since $(SINCE)"; fi; \
+	if [ -n "$(DAILY_TEMPLATE)" ]; then ARGS="$$ARGS --daily-template '$(DAILY_TEMPLATE)'"; fi; \
+	if [ -n "$(TODOS_PAGE)" ]; then ARGS="$$ARGS --todos-page '$(TODOS_PAGE)'"; fi; \
+	if [ -n "$(TODOS_TITLE)" ]; then ARGS="$$ARGS --todos-title '$(TODOS_TITLE)'"; fi; \
+	if [ -n "$(COLLAPSE_ABOVE)" ]; then ARGS="$$ARGS --collapse-above $(COLLAPSE_ABOVE)"; fi; \
+	eval "_build/default/src/cli/roam_import.exe '$(FILE)' $$ARGS"; \
+	if [ -z "$(OUT)" ]; then \
+	  echo "Uploading converted snapshot to http://127.0.0.1:$(DAEMON_PORT)/api/import ..."; \
+	  curl -sf -X POST -H "Content-Type: application/json" --data-binary "@$$TMP_OUT" \
+	    "http://127.0.0.1:$(DAEMON_PORT)/api/import" && echo ""; \
+	  rm -f "$$TMP_OUT"; \
+	fi
 
 clean:
 	$(DUNE) clean

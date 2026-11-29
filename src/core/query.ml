@@ -216,8 +216,20 @@ let matches_clause ~context_date (page : page) (ancestor_labels : string list)
 
 (* Evaluate a query across all non-template pages in deterministic page/outline order *)
 let eval doc ~context_date ~self_block_id (q : t) : result list =
+  let from_filters =
+    List.filter_map (function From_page p -> Some p | _ -> None) q.clauses
+  in
+  let page_matches_from (p : page) =
+    List.for_all
+      (fun target ->
+        String.lowercase_ascii (String.trim p.title)
+        = String.lowercase_ascii (String.trim target)
+        || Doc.contains_ci ~needle:target p.title)
+      from_filters
+  in
   let pages =
-    Doc.all_pages doc |> List.filter (fun (p : page) -> p.kind <> Template)
+    Doc.all_pages doc
+    |> List.filter (fun (p : page) -> p.kind <> Template && page_matches_from p)
   in
   let acc = ref [] in
   List.iter
@@ -240,12 +252,13 @@ let eval doc ~context_date ~self_block_id (q : t) : result list =
                     acc :=
                       { block = blk; source_page = page; ancestor_labels = anc_labels }
                       :: !acc;
-                  let lbl = Syntax.plain_label blk.content in
-                  let next_anc =
-                    if lbl = "Untitled task" then anc_labels
-                    else anc_labels @ [ lbl ]
-                  in
-                  walk visited next_anc blk.children)
+                  if blk.children <> [] then
+                    let lbl = Syntax.plain_label blk.content in
+                    let next_anc =
+                      if lbl = "Untitled task" then anc_labels
+                      else anc_labels @ [ lbl ]
+                    in
+                    walk visited next_anc blk.children)
           ids
       in
       walk StringSet.empty [] page.children)

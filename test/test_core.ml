@@ -375,6 +375,112 @@ let test_markdown_sync () =
   Alcotest.(check bool) "new daily markdown creates Daily page" true
     (match dec_page with Some { kind = Doc.Daily "2026-12-01"; _ } -> true | _ -> false)
 
+let test_roam_import () =
+  (* Verify Roam daily title parsing *)
+  Alcotest.(check (option string)) "May 1st, 2026" (Some "2026-05-01")
+    (Option.map Date.to_iso (Date.of_roam_title "May 1st, 2026"));
+  Alcotest.(check (option string)) "November 29th, 2026" (Some "2026-11-29")
+    (Option.map Date.to_iso (Date.of_roam_title "November 29th, 2026"));
+  Alcotest.(check (option string)) "non-daily" None
+    (Option.map Date.to_iso (Date.of_roam_title "daily routine"));
+
+  (* Verify ^^highlight^^ and nested ^^**#tag**^^ syntax *)
+  let hl_tags = Syntax.extract_tags "TODO ^^**#lift / #hike**^^ {{pomo:30}}" in
+  Alcotest.(check bool) "extracts #lift inside ^^**...**^^" true
+    (List.mem "lift" hl_tags && List.mem "hike" hl_tags);
+
+  let sample_roam =
+    {|[
+      {"title": "April 30th, 2026", "uid": "04-30-2026", "children": [
+        {"uid": "old1", "string": "{{[[TODO]]}} Old april item"}
+      ]},
+      {"title": "May 1st, 2026", "uid": "05-01-2026", "children": [
+        {"uid": "d1", "string": "#morning routine", "heading": 2, "children": [
+          {"uid": "d2", "string": "{{[[DONE]]}} ^^**brush**^^ {{[[POMO]]: 5}}", "props": {"POMO": 1700000000000}}
+        ]},
+        {"uid": "d_tasks", "string": "tasks", "children": [
+          {"uid": "d_emb", "string": "{{embed-children: ((ROOT_TODO))}}"}
+        ]}
+      ]},
+      {"title": "daily routine", "uid": "rt1", "children": [
+        {"uid": "rt_wrap", "string": "DailyRoutine #roam/templates", "children": [
+          {"uid": "rt_h", "string": "#morning routine", "heading": 2, "children": [
+            {"uid": "rt_b1", "string": "{{[[TODO]]}} **triage** {{[[POMO]]: 10}}"}
+          ]},
+          {"uid": "rt_t", "string": "tasks", "children": [
+            {"uid": "rt_e", "string": "{{embed-children: ((ROOT_TODO))}}"}
+          ]}
+        ]}
+      ]},
+      {"title": "popcorn", "uid": "pop1", "children": [
+        {"uid": "ROOT_TODO", "string": "tasks", "children": [
+          {"uid": "cat1", "string": "**professional popcorn**", "children": [
+            {"uid": "t1", "string": "{{[[TODO]]}} Reply to email"},
+            {"uid": "t2", "string": "{{{[[DONE]]}}} Finished typo task"}
+          ]}
+        ]}
+      ]},
+      {"title": "movies", "uid": "m1", "children": [{"uid": "mb1", "string": "Arrival"}]},
+      {"title": "Movies", "uid": "m2", "children": [{"uid": "mb2", "string": "Dune"}]},
+      {"title": "TODO", "uid": "stub1"}
+    ]|}
+  in
+  Alcotest.(check bool) "detects Roam JSON array" true
+    (Roam.is_roam_json_string sample_roam);
+  let cfg : Roam.config =
+    {
+      Roam.default_config with
+      since_date = Date.of_iso "2026-05-01";
+      daily_template_title = Some "daily routine";
+      todos_page_title = Some "popcorn";
+    }
+  in
+  let doc, stats =
+    match Roam.of_string ~config:cfg sample_roam with
+    | Ok r -> r
+    | Error e -> Alcotest.fail ("Roam import failed: " ^ e)
+  in
+  Alcotest.(check int) "skipped April 30th" 1 stats.skipped_old_dailies;
+  Alcotest.(check int) "skipped empty stub TODO" 1 stats.skipped_empty_pages;
+  Alcotest.(check int) "merged movies + Movies" 1 stats.merged_duplicate_pages;
+  Alcotest.(check int) "imported 1 daily page" 1 stats.imported_daily_pages;
+
+  (* Daily Template unwrapped #roam/templates and stripped tasks embed *)
+  let tmpl = Option.get (Doc.get_page doc doc.settings.daily_template_id) in
+  Alcotest.(check int) "Daily Template has 1 root (#morning routine)" 1
+    (List.length tmpl.children);
+  let tmpl_h = Option.get (Doc.get_block doc (List.hd tmpl.children)) in
+  Alcotest.(check string) "heading field converted to ##" "## #morning routine"
+    tmpl_h.content;
+  let tmpl_b1 = Option.get (Doc.get_block doc (List.hd tmpl_h.children)) in
+  Alcotest.(check string) "TODO and POMO normalized"
+    "TODO **triage** {{pomo:10}}" tmpl_b1.content;
+
+  (* Main todos unwrapped single root 'tasks' and fixed typo {{{[[DONE]]}}} *)
+  let todos = Option.get (Doc.get_page doc doc.settings.backlog_page_id) in
+  Alcotest.(check string) "todos title" "Long-Term Todos" todos.title;
+  Alcotest.(check bool) "todos pinned" true todos.pinned;
+  let t2 = Option.get (Doc.get_block doc "t2") in
+  Alcotest.(check string) "triple-brace DONE normalized" "DONE Finished typo task"
+    t2.content;
+
+  (* May 1st daily page preserved UID d2, converted heading + pomo + pomo_done, and stripped redundant tasks embed *)
+  let may1 = Option.get (Doc.get_page doc (Id.daily_page_id "2026-05-01")) in
+  Alcotest.(check int) "May 1 stripped redundant tasks embed" 1
+    (List.length may1.children);
+  let d2 = Option.get (Doc.get_block doc "d2") in
+  Alcotest.(check string) "d2 content" "DONE ^^**brush**^^ {{pomo:5}}" d2.content;
+  Alcotest.(check int) "d2 pomo_done from props.POMO" 1 d2.pomo_done;
+
+  (* Case-insensitive merge preserved capitalized title and both children *)
+  let movies = Option.get (Doc.find_page_by_title doc "movies") in
+  Alcotest.(check string) "prefers capitalized Movies" "Movies" movies.title;
+  Alcotest.(check int) "merged both children" 2 (List.length movies.children);
+
+  (* Roam daily title link resolution *)
+  Alcotest.(check bool) "resolves May 1st, 2026 via find_page_by_title" true
+    (Option.is_some (Doc.find_page_by_title doc "May 1st, 2026"))
+
 let () =
   Alcotest.run "cocyrus_core"
     [
@@ -384,4 +490,5 @@ let () =
       ("queries", [ Alcotest.test_case "general live query embeds" `Quick test_queries ]);
       ("codec", [ Alcotest.test_case "json roundtrip" `Quick test_codec_roundtrip ]);
       ("markdown", [ Alcotest.test_case "bidirectional markdown sync" `Quick test_markdown_sync ]);
+      ("roam", [ Alcotest.test_case "roam json importer" `Quick test_roam_import ]);
     ]

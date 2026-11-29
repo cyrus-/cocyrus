@@ -90,18 +90,35 @@ let clean_display_tokens tokens =
   in
   trim_tail merged
 
-let rec render_tokens (st : State.t) dispatch ~(pane : State.pane_id)
+let rec render_tokens ?(depth = 0) (st : State.t) dispatch ~(pane : State.pane_id)
     (blk : Doc.block) tokens container =
   List.iter
     (function
       | Syntax.Text s -> append container (text s)
       | Syntax.Bold s ->
           let el = Dom_html.createStrong doc in
-          el##.textContent := Js.some (Js.string s);
+          if depth < 2 then
+            render_tokens ~depth:(depth + 1) st dispatch ~pane blk
+              (clean_display_tokens (Syntax.parse_inline s))
+              el
+          else el##.textContent := Js.some (Js.string s);
           append container el
       | Syntax.Italic s ->
           let el = Dom_html.createEm doc in
-          el##.textContent := Js.some (Js.string s);
+          if depth < 2 then
+            render_tokens ~depth:(depth + 1) st dispatch ~pane blk
+              (clean_display_tokens (Syntax.parse_inline s))
+              el
+          else el##.textContent := Js.some (Js.string s);
+          append container el
+      | Syntax.Highlight s ->
+          let el = Dom_html.document##createElement (Js.string "mark") in
+          set_classes el "inline-hl";
+          if depth < 2 then
+            render_tokens ~depth:(depth + 1) st dispatch ~pane blk
+              (clean_display_tokens (Syntax.parse_inline s))
+              el
+          else el##.textContent := Js.some (Js.string s);
           append container el
       | Syntax.Code s ->
           let el = Dom_html.createCode doc in
@@ -281,19 +298,37 @@ let render_block_display ?(show_checkbox = true) (st : State.t) dispatch
 
 (* Populate a contenteditable WYSIWYG span with rich inline formatted nodes
    annotated with [data-md] so [serialize_editable_node] round-trips losslessly. *)
-let render_wysiwyg_tokens (st : State.t) tokens container =
+let rec render_wysiwyg_tokens ?(depth = 0) (st : State.t) tokens container =
   List.iter
     (function
       | Syntax.Text s -> append container (text s)
       | Syntax.Bold s ->
           let el = Dom_html.createStrong doc in
           set_attr el "data-md" "bold";
-          el##.textContent := Js.some (Js.string s);
+          if depth < 2 then
+            render_wysiwyg_tokens ~depth:(depth + 1) st
+              (clean_display_tokens (Syntax.parse_inline s))
+              el
+          else el##.textContent := Js.some (Js.string s);
           append container el
       | Syntax.Italic s ->
           let el = Dom_html.createEm doc in
           set_attr el "data-md" "italic";
-          el##.textContent := Js.some (Js.string s);
+          if depth < 2 then
+            render_wysiwyg_tokens ~depth:(depth + 1) st
+              (clean_display_tokens (Syntax.parse_inline s))
+              el
+          else el##.textContent := Js.some (Js.string s);
+          append container el
+      | Syntax.Highlight s ->
+          let el = Dom_html.document##createElement (Js.string "mark") in
+          set_classes el "inline-hl";
+          set_attr el "data-md" "hl";
+          if depth < 2 then
+            render_wysiwyg_tokens ~depth:(depth + 1) st
+              (clean_display_tokens (Syntax.parse_inline s))
+              el
+          else el##.textContent := Js.some (Js.string s);
           append container el
       | Syntax.Code s ->
           let el = Dom_html.createCode doc in
@@ -386,19 +421,18 @@ let serialize_editable_node (root : #Dom.node Js.t) : string =
             let s = Js.Opt.case el##.textContent (fun () -> "") Js.to_string in
             replace_nbsp s
           in
+          let wrap_children_with prefix suffix =
+            let start_pos = Buffer.length buf in
+            Buffer.add_string buf prefix;
+            let body_start = Buffer.length buf in
+            emit_children node;
+            if Buffer.length buf > body_start then Buffer.add_string buf suffix
+            else Buffer.truncate buf start_pos
+          in
           match md with
-          | "bold" ->
-              let t = inner_text () in
-              if t <> "" then (
-                Buffer.add_string buf "**";
-                Buffer.add_string buf t;
-                Buffer.add_string buf "**")
-          | "italic" ->
-              let t = inner_text () in
-              if t <> "" then (
-                Buffer.add_char buf '*';
-                Buffer.add_string buf t;
-                Buffer.add_char buf '*')
+          | "bold" -> wrap_children_with "**" "**"
+          | "italic" -> wrap_children_with "*" "*"
+          | "hl" -> wrap_children_with "^^" "^^"
           | "code" ->
               let t = inner_text () in
               if t <> "" then (
@@ -447,18 +481,9 @@ let serialize_editable_node (root : #Dom.node Js.t) : string =
           | _ -> (
               match tag with
               | "BR" -> if not is_last then Buffer.add_char buf '\n'
-              | "B" | "STRONG" ->
-                  let t = inner_text () in
-                  if t <> "" then (
-                    Buffer.add_string buf "**";
-                    Buffer.add_string buf t;
-                    Buffer.add_string buf "**")
-              | "I" | "EM" ->
-                  let t = inner_text () in
-                  if t <> "" then (
-                    Buffer.add_char buf '*';
-                    Buffer.add_string buf t;
-                    Buffer.add_char buf '*')
+              | "B" | "STRONG" -> wrap_children_with "**" "**"
+              | "I" | "EM" -> wrap_children_with "*" "*"
+              | "MARK" -> wrap_children_with "^^" "^^"
               | "CODE" ->
                   let t = inner_text () in
                   if t <> "" then (

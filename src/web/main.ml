@@ -1464,7 +1464,12 @@ let boot () =
         show_toast ("Exported " ^ fname)
     | State.Import_json ->
         trigger_file_upload ~accept:".json,application/json" ~on_load:(fun raw ->
-            match Codec.of_string raw with
+            let imported_res =
+              if Roam.is_roam_json_string raw then
+                Result.map fst (Roam.of_string ~now:(now_ms ()) raw)
+              else Codec.of_string raw
+            in
+            match imported_res with
             | Ok imported ->
                 State.push_undo st;
                 st.doc <- imported;

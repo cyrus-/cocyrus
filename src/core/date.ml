@@ -105,6 +105,58 @@ let month_short m =
   | 12 -> "Dec"
   | _ -> "???"
 
+let month_of_name s =
+  match String.lowercase_ascii (String.trim s) with
+  | "january" -> Some 1
+  | "february" -> Some 2
+  | "march" -> Some 3
+  | "april" -> Some 4
+  | "may" -> Some 5
+  | "june" -> Some 6
+  | "july" -> Some 7
+  | "august" -> Some 8
+  | "september" -> Some 9
+  | "october" -> Some 10
+  | "november" -> Some 11
+  | "december" -> Some 12
+  | _ -> None
+
+(* Parse Roam daily note title like "May 1st, 2026" or "November 29th, 2026". *)
+let of_roam_title raw =
+  let s = String.trim raw in
+  match String.index_opt s ' ' with
+  | None -> None
+  | Some sp1 -> (
+      let mon_str = String.sub s 0 sp1 in
+      match month_of_name mon_str with
+      | None -> None
+      | Some month -> (
+          let rest = String.trim (String.sub s (sp1 + 1) (String.length s - sp1 - 1)) in
+          match String.index_opt rest ',' with
+          | None -> None
+          | Some comma ->
+              let day_part = String.trim (String.sub rest 0 comma) in
+              let year_part =
+                String.trim
+                  (String.sub rest (comma + 1) (String.length rest - comma - 1))
+              in
+              let dlen = String.length day_part in
+              let day_digits =
+                if dlen >= 3 then
+                  let suf = String.lowercase_ascii (String.sub day_part (dlen - 2) 2) in
+                  if suf = "st" || suf = "nd" || suf = "rd" || suf = "th" then
+                    String.sub day_part 0 (dlen - 2)
+                  else day_part
+                else day_part
+              in
+              match (int_of_string_opt day_digits, int_of_string_opt year_part) with
+              | Some day, Some year
+                when year >= 1900 && year <= 2200
+                     && day >= 1
+                     && day <= days_in_month ~year ~month ->
+                  Some { year; month; day }
+              | _ -> None))
+
 let format_long d =
   Printf.sprintf "%s, %s %d, %d"
     (weekday_name (day_of_week d))

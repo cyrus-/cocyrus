@@ -14,6 +14,9 @@ crdt/
 backups/
 # Machine-local Automerge document URL pointer
 .cocyrus-meta.json
+# Raw Roam exports (large, not tracked in backup repo)
+roam-*.json
+roam-*.zip
 .DS_Store
 *.tmp
 *.swp
@@ -531,7 +534,13 @@ let main () =
                              ]))
                  | "POST", "/api/import" ->
                      read_request_body req (fun body ->
-                         match Codec.of_string body with
+                         let parsed_res =
+                           if Roam.is_roam_json_string body then
+                             Result.map fst
+                               (Roam.of_string ~now:(now_ms ()) body)
+                           else Codec.of_string body
+                         in
+                         match parsed_res with
                          | Error err ->
                              send_json res 400
                                (`Assoc [ ("ok", `Bool false); ("error", `String err) ])
@@ -551,8 +560,8 @@ let main () =
                              in
                              write_file_atomic_utf8 safe_path
                                (Codec.to_pretty_string cur ^ "\n");
-                             Automerge_ffi.commit_doc_diff ~prev:cur
-                               ~next:imported h;
+                             (* Full-graph replace in a single Automerge transaction (fast even for 20k+ blocks!) *)
+                             Automerge_ffi.hydrate_handle h imported;
                              flush_to_disk h ~force_backup:true;
                              log_info
                                (Printf.sprintf

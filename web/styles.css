@@ -2800,3 +2800,18 @@ button {
     padding-left: 2px;
   }
 }
+
+/* Roam-style inline highlight (^^...^^) */
+.inline-hl {
+  background: rgba(245, 206, 86, 0.34);
+  color: inherit;
+  padding: 0 3px;
+  border-radius: 3px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+[data-theme="dark"] .inline-hl {
+  background: rgba(232, 188, 72, 0.22);
+  color: #f4ead0;
+}

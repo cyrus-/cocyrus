@@ -105,6 +105,17 @@ make backup-now
 # Import an exported cocyrus JSON file into the running daemon (saves a pre-import backup first)
 make import-snapshot FILE=/path/to/cocyrus-export.json
 
+# Import a Roam Research JSON export ("Export All -> JSON") natively in OCaml
+# Handles 300MB+ exports in seconds, filters daily notes by SINCE, maps your daily routine
+# to Daily Template, maps your main todo page to the pinned Long-Term Todos pane,
+# preserves block UIDs, normalizes TODO/DONE/POMO/headings, and pushes straight into the daemon:
+make import-roam \
+  FILE=/path/to/roam-export.json \
+  SINCE=2026-05-01 \
+  DAILY_TEMPLATE="daily routine" \
+  TODOS_PAGE="todos" \
+  TODOS_TITLE="Long-Term Todos"
+
 # Stop and remove the OS auto-start service (does NOT delete ~/cocyrus-data)
 make uninstall-service
 ```
@@ -184,8 +195,11 @@ src/
 │   ├── doc.ml             # Flat CRDT-friendly entity store (pages map + blocks map)
 │   ├── ops.ml             # Pure outliner tree mutations, drag-drop & template cloning
 │   ├── markdown.ml        # Clean bidirectional Markdown exporter, parser & ID-preserving reconciler
+│   ├── roam.ml            # Pure OCaml Roam Research JSON importer
 │   ├── codec.ml           # Yojson snapshot codec
 │   └── seed.ml            # Initial workspace seed
+├── cli/                   # Native OCaml CLI tools (compiled via ocamlopt)
+│   └── roam_import.ml     # Fast native Roam JSON -> cocyrus snapshot CLI (cocyrus-roam-import)
 ├── sync/                  # Shared OCaml Automerge CRDT FFI + minimal diff/splice engine
 │   └── automerge_ffi.ml   # Typed js_of_ocaml bindings to Automerge (updateText, list splice, Repo)
 ├── daemon/                # OCaml Node.js sync daemon (compiled via js_of_ocaml -> sync/daemon.bc.js)
