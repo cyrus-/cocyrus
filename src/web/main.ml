@@ -5,6 +5,7 @@ open Cocyrus_core
 open Dom_util
 
 let toast_timer : Dom_html.timeout_id option ref = ref None
+let opposite_pane_timer : Dom_html.timeout_id option ref = ref None
 
 let apply_theme (theme : [ `Light | `Dark ]) =
   let root = doc##.documentElement in
@@ -481,6 +482,38 @@ let boot () =
           if Option.is_none st.focused && not st.cmd_palette_open then
             restore_aux_input_focus aux))
 
+  (* Fast pane-only re-render for caret/focus changes: skips topbar, calendar/sidebar,
+     and the untouched pane so moving between blocks is instant even on 20k-block graphs! *)
+  and render_focus_change ~prev_focus ~prev_had_sel () =
+    Storage.flush_pending_save ();
+    st.is_rendering <- true;
+    Fun.protect
+      ~finally:(fun () -> st.is_rendering <- false)
+      (fun () ->
+        let touched_pane p =
+          prev_had_sel
+          || (match prev_focus with Some (f : State.focus_state) -> f.pane = p | None -> false)
+          || match st.focused with Some f -> f.pane = p | None -> false
+        in
+        if touched_pane State.Main_pane then render_main_slot ();
+        if st.right_open && touched_pane State.Right_pane then render_right_slot ();
+        render_floating ();
+        Outliner_view.restore_focus st)
+
+  and page_needs_live_mirror (page_id : Doc.page_id) (edited_bid : Doc.block_id) =
+    match Doc.get_page st.doc page_id with
+    | None -> false
+    | Some p ->
+        let ids = Doc.subtree_ids st.doc p.children in
+        List.exists
+          (fun bid ->
+            bid = edited_bid
+            ||
+            match Doc.get_block st.doc bid with
+            | Some b -> Query.is_query_block b.content
+            | None -> false)
+          ids
+
   and show_toast msg =
     st.toast <- Some msg;
     render_modals ();
@@ -648,34 +681,36 @@ let boot () =
           if st.right_active_tab = pid then st.right_active_tab <- todos_id;
           render_all ())
     | State.Focus_block { pane; embed_host; block_id; mode; caret } ->
+        let prev_focus = st.focused in
+        let prev_had_sel = Option.is_some st.selection in
         st.focused <- Some { pane; embed_host; block_id; mode; caret };
         st.selection <- None;
         st.needs_undo_checkpoint <- true;
         st.slash_menu <- None;
         st.link_menu <- None;
-        render_all ()
+        render_focus_change ~prev_focus ~prev_had_sel ()
     | State.Switch_edit_mode mode -> (
         match st.focused with
         | None -> ()
         | Some f ->
+            let prev_focus = st.focused in
             st.focused <- Some { f with mode; caret = `End };
             st.slash_menu <- None;
             st.link_menu <- None;
-            render_all ())
+            render_focus_change ~prev_focus ~prev_had_sel:false ())
     | State.Blur_block { pane; embed_host; block_id } -> (
         match st.focused with
         | Some f
           when f.pane = pane && f.embed_host = embed_host && f.block_id = block_id ->
+            let prev_focus = st.focused in
             st.focused <- None;
             st.slash_menu <- None;
             st.link_menu <- None;
-            render_all ()
+            render_focus_change ~prev_focus ~prev_had_sel:false ()
         | _ -> ())
     | State.Edit_block_live { pane; block_id; content } ->
-        (* Fast path: update doc + localStorage WITHOUT touching the active pane,
-           while live-syncing the opposite pane character-by-character!
-           Push undo checkpoints between bursts (~850ms pause), block switches,
-           or bulk edits/pastes so ⌘Z works cleanly within a single item. *)
+        (* Ultra-fast path: O(log N) in-memory update + 250ms debounced O(1) Automerge
+           commit, and ZERO DOM work unless the opposite pane actually mirrors this block! *)
         let prev_content =
           match Doc.get_block st.doc block_id with
           | Some b -> b.content
@@ -702,15 +737,36 @@ let boot () =
           st.doc <- Ops.update_block_content ~now st.doc block_id content;
           sync_pomo_duration_if_changed st ~block_id ~old_content:prev_content
             ~new_content:content;
-          Storage.save_doc st.doc;
-          st.is_rendering <- true;
-          Fun.protect
-            ~finally:(fun () -> st.is_rendering <- false)
-            (fun () ->
-              match pane with
-              | State.Main_pane ->
-                  if st.right_open then render_right_slot ()
-              | State.Right_pane -> render_main_slot ()))
+          Storage.save_block_edit_debounced ~block_id st.doc;
+          let need_opp_render =
+            match pane with
+            | State.Main_pane ->
+                st.right_open
+                && page_needs_live_mirror st.right_active_tab block_id
+            | State.Right_pane -> (
+                match st.main_view with
+                | State.Page_view { page_id; _ } ->
+                    page_needs_live_mirror page_id block_id
+                | _ -> false)
+          in
+          if need_opp_render then (
+            (match !opposite_pane_timer with
+            | Some tid -> win##clearTimeout tid
+            | None -> ());
+            opposite_pane_timer :=
+              Some
+                (win##setTimeout
+                   (Js.wrap_callback (fun () ->
+                        opposite_pane_timer := None;
+                        st.is_rendering <- true;
+                        Fun.protect
+                          ~finally:(fun () -> st.is_rendering <- false)
+                          (fun () ->
+                            match pane with
+                            | State.Main_pane ->
+                                if st.right_open then render_right_slot ()
+                            | State.Right_pane -> render_main_slot ())))
+                   (Js.number_of_float 180.0))))
     | State.Promote_wysiwyg_block { pane; embed_host; block_id; content; caret } ->
         State.push_undo st;
         let prev_content =
@@ -997,6 +1053,7 @@ let boot () =
               | Some b when Query.is_query_block b.content -> State.Wysiwyg
               | _ -> cur_mode
             in
+            let prev_focus = st.focused in
             st.focused <-
               Some
                 {
@@ -1009,7 +1066,7 @@ let boot () =
             st.needs_undo_checkpoint <- true;
             st.slash_menu <- None;
             st.link_menu <- None;
-            render_all ()
+            render_focus_change ~prev_focus ~prev_had_sel:false ()
         | None -> ())
     | State.Add_block_for_query { pane; query_block_id } -> (
         match Doc.get_block st.doc query_block_id with
@@ -1895,6 +1952,23 @@ let boot () =
               Js.Unsafe.inject (Js.wrap_callback (fun _ -> sync_vv ()));
             |]))
    with _ -> ());
+
+  (* Flush any debounced text edit before tab closes or hides *)
+  ignore
+    (Dom_html.addEventListener win (Dom.Event.make "beforeunload")
+       (Dom_html.handler (fun _ ->
+            Storage.flush_pending_save ();
+            Js._true))
+       Js._false);
+  ignore
+    (Dom_html.addEventListener doc (Dom.Event.make "visibilitychange")
+       (Dom_html.handler (fun _ ->
+            let hidden : bool =
+              Js.to_bool (Js.Unsafe.get doc (Js.string "hidden"))
+            in
+            if hidden then Storage.flush_pending_save ();
+            Js._true))
+       Js._false);
 
   render_all ();
 

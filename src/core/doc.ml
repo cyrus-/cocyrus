@@ -103,16 +103,27 @@ let find_page_by_title doc title =
       | Some d -> get_page doc (Id.daily_page_id (Date.to_iso d))
       | None -> None)
 
+let all_pages_cache : (t * page list) option ref = ref None
+
 let all_pages doc =
-  StringMap.fold (fun _ p acc -> p :: acc) doc.pages []
-  |> List.sort (fun a b ->
-         match (a.kind, b.kind) with
-         | Daily da, Daily db -> String.compare db da (* newest daily first *)
-         | Daily _, _ -> 1
-         | _, Daily _ -> -1
-         | Template, Normal -> 1
-         | Normal, Template -> -1
-         | _ -> String.compare (String.lowercase_ascii a.title) (String.lowercase_ascii b.title))
+  match !all_pages_cache with
+  | Some (d, res) when d == doc -> res
+  | _ ->
+      let res =
+        StringMap.fold (fun _ p acc -> p :: acc) doc.pages []
+        |> List.sort (fun a b ->
+               match (a.kind, b.kind) with
+               | Daily da, Daily db -> String.compare db da (* newest daily first *)
+               | Daily _, _ -> 1
+               | _, Daily _ -> -1
+               | Template, Normal -> 1
+               | Normal, Template -> -1
+               | _ ->
+                   String.compare (String.lowercase_ascii a.title)
+                     (String.lowercase_ascii b.title))
+      in
+      all_pages_cache := Some (doc, res);
+      res
 
 let template_pages doc =
   all_pages doc |> List.filter (fun p -> p.kind = Template)
@@ -120,22 +131,31 @@ let template_pages doc =
 let pinned_pages doc =
   all_pages doc |> List.filter (fun p -> p.pinned && p.kind <> Template)
 
+let daily_dates_cache : (t * StringSet.t) option ref = ref None
+
 let daily_dates_with_content doc =
-  StringMap.fold
-    (fun _ page acc ->
-      match page.kind with
-      | Daily iso ->
-          let non_empty =
-            List.exists
-              (fun bid ->
-                match get_block doc bid with
-                | Some b -> String.trim b.content <> "" || b.children <> []
-                | None -> false)
-              page.children
-          in
-          if non_empty then StringSet.add iso acc else acc
-      | _ -> acc)
-    doc.pages StringSet.empty
+  match !daily_dates_cache with
+  | Some (d, res) when d == doc -> res
+  | _ ->
+      let res =
+        StringMap.fold
+          (fun _ page acc ->
+            match page.kind with
+            | Daily iso ->
+                let non_empty =
+                  List.exists
+                    (fun bid ->
+                      match get_block doc bid with
+                      | Some b -> String.trim b.content <> "" || b.children <> []
+                      | None -> false)
+                    page.children
+                in
+                if non_empty then StringSet.add iso acc else acc
+            | _ -> acc)
+          doc.pages StringSet.empty
+      in
+      daily_dates_cache := Some (doc, res);
+      res
 
 type parent_ref =
   | Page_root of page_id
@@ -311,86 +331,95 @@ let contains_ci ~needle haystack =
     in
     loop 0
 
-(* Single-pass O(N) backlinks search: walks pages directly (no find_parent scans!)
-   and pre-filters by substring before parsing inline tokens. *)
+let backlinks_cache : (t * page_id * backlink list) option ref = ref None
+
+(* Single-pass O(N) backlinks search, memoized by physical (doc, target_page_id)
+   so caret moves & focus changes hit the cache in O(1)! *)
 let backlinks_for_page doc target_page_id =
-  match get_page doc target_page_id with
-  | None -> []
-  | Some target_page ->
-      let needle = String.lowercase_ascii (String.trim target_page.title) in
-      let roam_alt =
-        match target_page.kind with
-        | Daily iso -> (
-            match Date.of_iso iso with
-            | Some d ->
-                let ord n =
-                  if n mod 100 >= 11 && n mod 100 <= 13 then "th"
-                  else
-                    match n mod 10 with
-                    | 1 -> "st"
-                    | 2 -> "nd"
-                    | 3 -> "rd"
-                    | _ -> "th"
-                in
-                Some
-                  (String.lowercase_ascii
-                     (Printf.sprintf "%s %d%s, %d" (Date.month_name d.month)
-                        d.day (ord d.day) d.year))
-            | None -> None)
-        | _ -> None
-      in
-      let acc = ref [] in
-      StringMap.iter
-        (fun src_pid source_page ->
-          if src_pid <> target_page_id then
-            let rec walk visited anc_labels ids =
-              List.iter
-                (fun bid ->
-                  if not (StringSet.mem bid visited) then
-                    let visited = StringSet.add bid visited in
-                    match get_block doc bid with
-                    | None -> ()
-                    | Some blk ->
-                        let raw = blk.content in
-                        let maybe =
-                          (String.contains raw '[' || String.contains raw '#')
-                          && (contains_ci ~needle raw
-                             ||
-                             match roam_alt with
-                             | Some a -> contains_ci ~needle:a raw
-                             | None -> false)
-                        in
-                        if maybe then (
-                          let links = Syntax.extract_page_links raw in
-                          let matches =
-                            List.exists
-                              (fun l ->
-                                let ll = String.lowercase_ascii (String.trim l) in
-                                ll = needle
-                                ||
-                                match roam_alt with
-                                | Some a -> ll = a
-                                | None -> false)
-                              links
-                          in
-                          if matches then
-                            acc :=
-                              {
-                                source_page;
-                                block = blk;
-                                ancestor_labels = List.rev anc_labels;
-                              }
-                              :: !acc);
-                        if blk.children <> [] then
-                          let next_anc = Syntax.plain_label raw :: anc_labels in
-                          walk visited next_anc blk.children)
-                ids
+  match !backlinks_cache with
+  | Some (d, pid, res) when d == doc && pid = target_page_id -> res
+  | _ ->
+      let res =
+        match get_page doc target_page_id with
+        | None -> []
+        | Some target_page ->
+            let needle = String.lowercase_ascii (String.trim target_page.title) in
+            let roam_alt =
+              match target_page.kind with
+              | Daily iso -> (
+                  match Date.of_iso iso with
+                  | Some d ->
+                      let ord n =
+                        if n mod 100 >= 11 && n mod 100 <= 13 then "th"
+                        else
+                          match n mod 10 with
+                          | 1 -> "st"
+                          | 2 -> "nd"
+                          | 3 -> "rd"
+                          | _ -> "th"
+                      in
+                      Some
+                        (String.lowercase_ascii
+                           (Printf.sprintf "%s %d%s, %d" (Date.month_name d.month)
+                              d.day (ord d.day) d.year))
+                  | None -> None)
+              | _ -> None
             in
-            walk StringSet.empty [] source_page.children)
-        doc.pages;
-      List.sort
-        (fun a b -> String.compare b.source_page.title a.source_page.title)
-        !acc
+            let acc = ref [] in
+            StringMap.iter
+              (fun src_pid source_page ->
+                if src_pid <> target_page_id then
+                  let rec walk visited anc_labels ids =
+                    List.iter
+                      (fun bid ->
+                        if not (StringSet.mem bid visited) then
+                          let visited = StringSet.add bid visited in
+                          match get_block doc bid with
+                          | None -> ()
+                          | Some blk ->
+                              let raw = blk.content in
+                              let maybe =
+                                (String.contains raw '[' || String.contains raw '#')
+                                && (contains_ci ~needle raw
+                                   ||
+                                   match roam_alt with
+                                   | Some a -> contains_ci ~needle:a raw
+                                   | None -> false)
+                              in
+                              if maybe then (
+                                let links = Syntax.extract_page_links raw in
+                                let matches =
+                                  List.exists
+                                    (fun l ->
+                                      let ll = String.lowercase_ascii (String.trim l) in
+                                      ll = needle
+                                      ||
+                                      match roam_alt with
+                                      | Some a -> ll = a
+                                      | None -> false)
+                                    links
+                                in
+                                if matches then
+                                  acc :=
+                                    {
+                                      source_page;
+                                      block = blk;
+                                      ancestor_labels = List.rev anc_labels;
+                                    }
+                                    :: !acc);
+                              if blk.children <> [] then
+                                let next_anc = Syntax.plain_label raw :: anc_labels in
+                                walk visited next_anc blk.children)
+                      ids
+                  in
+                  walk StringSet.empty [] source_page.children)
+              doc.pages;
+            List.sort
+              (fun a b -> String.compare b.source_page.title a.source_page.title)
+              !acc
+      in
+      backlinks_cache := Some (doc, target_page_id, res);
+      res
 
 (* Single-pass O(N) backlink count table keyed by lowercase page title. *)
 let all_backlink_counts doc : (string, int) Hashtbl.t =

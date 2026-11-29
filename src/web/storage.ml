@@ -32,6 +32,8 @@ let current_mode : sync_mode ref = ref Dev_local
 let active_handle : Automerge_ffi.doc_handle option ref = ref None
 let last_synced_doc : Doc.t option ref = ref None
 let is_local_commit : bool ref = ref false
+let pending_text_edit : (Doc.block_id * Doc.t) option ref = ref None
+let pending_save_timer : Dom_html.timeout_id option ref = ref None
 
 let default_prefs () =
   let vw = Dom_html.window##.innerWidth in
@@ -48,11 +50,69 @@ let default_prefs () =
 
 let get_storage () = Js.Optdef.to_option Dom_html.window##.localStorage
 
+let cancel_pending_timer () =
+  match !pending_save_timer with
+  | Some tid ->
+      Dom_html.window##clearTimeout tid;
+      pending_save_timer := None
+  | None -> ()
+
+let save_local_storage_doc (doc : Doc.t) =
+  match get_storage () with
+  | None -> ()
+  | Some ls -> (
+      try
+        let payload = Codec.to_string doc in
+        ls##setItem (Js.string doc_key) (Js.string payload)
+      with _ -> ())
+
+let flush_pending_save () =
+  cancel_pending_timer ();
+  match !pending_text_edit with
+  | None -> ()
+  | Some (block_id, doc) -> (
+      pending_text_edit := None;
+      match (!current_mode, !active_handle) with
+      | (Prod_synced | Prod_offline _), Some h -> (
+          match Doc.get_block doc block_id with
+          | Some blk ->
+              let prev_same =
+                match !last_synced_doc with
+                | Some p -> p == doc
+                | None -> false
+              in
+              if not prev_same then (
+                is_local_commit := true;
+                Fun.protect
+                  ~finally:(fun () -> is_local_commit := false)
+                  (fun () ->
+                    Automerge_ffi.commit_block_content_update ~block_id
+                      ~content:blk.content ~updated_at:blk.updated_at h;
+                    last_synced_doc := Some doc))
+          | None -> ())
+      | Dev_local, _ -> save_local_storage_doc doc
+      | _ -> ())
+
+let save_block_edit_debounced ~(block_id : Doc.block_id) (doc : Doc.t) =
+  (* If switching edited block while a previous block's edit is still queued,
+     flush the previous block immediately before queuing the new one. *)
+  (match !pending_text_edit with
+  | Some (prev_bid, _) when prev_bid <> block_id -> flush_pending_save ()
+  | _ -> ());
+  pending_text_edit := Some (block_id, doc);
+  cancel_pending_timer ();
+  pending_save_timer :=
+    Some
+      (Dom_html.window##setTimeout
+         (Js.wrap_callback (fun () -> flush_pending_save ()))
+         (Js.number_of_float 250.0))
+
 let save_doc (doc : Doc.t) =
+  flush_pending_save ();
   match (!current_mode, !active_handle) with
   | (Prod_synced | Prod_offline _), Some h ->
       let prev = Option.value !last_synced_doc ~default:Doc.empty in
-      if doc <> prev then (
+      if doc != prev then (
         is_local_commit := true;
         Fun.protect
           ~finally:(fun () -> is_local_commit := false)
@@ -62,14 +122,7 @@ let save_doc (doc : Doc.t) =
   | (Prod_connecting | Prod_auth_required), _ ->
       (* Wait for canonical Automerge doc before committing any writes *)
       ()
-  | Dev_local, _ | _, None -> (
-      match get_storage () with
-      | None -> ()
-      | Some ls -> (
-          try
-            let payload = Codec.to_string doc in
-            ls##setItem (Js.string doc_key) (Js.string payload)
-          with _ -> ()))
+  | Dev_local, _ | _, None -> save_local_storage_doc doc
 
 let load_doc () : Doc.t option =
   match get_storage () with

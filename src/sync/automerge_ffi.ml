@@ -212,6 +212,23 @@ let hydrate_handle (h : doc_handle) (doc : Doc.t) =
   let cb = Js.wrap_callback (fun d -> hydrate_in_change d doc) in
   ignore (Js.Unsafe.meth_call h "change" [| Js.Unsafe.inject cb |])
 
+(* O(1) fast path for live text editing: updates ONLY the single edited block
+   in Automerge without iterating the 20k-block map! *)
+let commit_block_content_update ~(block_id : string) ~(content : string)
+    ~(updated_at : float) (h : doc_handle) =
+  let am = automerge_api () in
+  let cb =
+    Js.wrap_callback (fun d ->
+        let blocks_js = Js.Unsafe.get d (Js.string "blocks") in
+        if Js.Optdef.test blocks_js then
+          let blk_js = Js.Unsafe.get blocks_js (Js.string block_id) in
+          if Js.Optdef.test blk_js then (
+            update_text_path am d [| "blocks"; block_id; "content" |] content;
+            Js.Unsafe.set blk_js (Js.string "updated_at")
+              (Js.Unsafe.inject updated_at)))
+  in
+  ignore (Js.Unsafe.meth_call h "change" [| Js.Unsafe.inject cb |])
+
 (* Apply fine-grained CRDT mutations from [prev] -> [next] inside one atomic
    Automerge change transaction. *)
 let commit_doc_diff ~(prev : Doc.t) ~(next : Doc.t) (h : doc_handle) =
