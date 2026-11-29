@@ -93,7 +93,7 @@ let send_buffer res status content_type buf =
     Js.Unsafe.obj
       [|
         ("Content-Type", Js.Unsafe.inject (Js.string content_type));
-        ("Cache-Control", Js.Unsafe.inject (Js.string "no-cache"));
+        ("Cache-Control", Js.Unsafe.inject (Js.string "no-store"));
       |]
   in
   ignore (Js.Unsafe.meth_call res "writeHead" [| Js.Unsafe.inject status; Js.Unsafe.inject hdrs |]);

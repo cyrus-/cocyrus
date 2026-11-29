@@ -792,3 +792,80 @@ let text_before_editable_caret (el : #Dom_html.element Js.t) =
       let s : Js.js_string Js.t = Js.Unsafe.meth_call pre "toString" [||] in
       Js.to_string s
   with _ -> ""
+
+(* Toggle Roam-style <mark class="inline-hl" data-md="hl"> on current WYSIWYG selection *)
+let toggle_selection_highlight (el : #Dom_html.element Js.t) : bool =
+  try
+    let sel = Js.Unsafe.meth_call win "getSelection" [||] in
+    let range_count : int = Js.Unsafe.get sel (Js.string "rangeCount") in
+    if range_count <= 0 then false
+    else
+      let r = Js.Unsafe.meth_call sel "getRangeAt" [| Js.Unsafe.inject 0 |] in
+      let sc : Dom.node Js.t = Js.Unsafe.get r (Js.string "startContainer") in
+      let inside : bool =
+        Js.to_bool (Js.Unsafe.meth_call el "contains" [| Js.Unsafe.inject sc |])
+      in
+      if not inside then false
+      else
+        (* Walk up from startContainer to see if already inside a <mark> within [el] *)
+        let rec find_mark (n : Dom.node Js.t) =
+          if n == (el :> Dom.node Js.t) then None
+          else
+            match Js.Opt.to_option (Dom_html.CoerceTo.element n) with
+            | Some e
+              when String.uppercase_ascii (Js.to_string e##.tagName) = "MARK" ->
+                Some e
+            | _ -> (
+                match Js.Opt.to_option n##.parentNode with
+                | Some p -> find_mark p
+                | None -> None)
+        in
+        match find_mark sc with
+        | Some mark_el -> (
+            (* Unwrap existing <mark> *)
+            match Js.Opt.to_option mark_el##.parentNode with
+            | None -> false
+            | Some parent ->
+                let first_moved = ref None in
+                let last_moved = ref None in
+                while Js.Opt.test mark_el##.firstChild do
+                  match Js.Opt.to_option mark_el##.firstChild with
+                  | Some ch ->
+                      if Option.is_none !first_moved then first_moved := Some ch;
+                      last_moved := Some ch;
+                      ignore (parent##insertBefore ch (Js.some (mark_el :> Dom.node Js.t)))
+                  | None -> ()
+                done;
+                ignore (parent##removeChild (mark_el :> Dom.node Js.t));
+                (match (!first_moved, !last_moved) with
+                | Some f, Some l ->
+                    let nr = Js.Unsafe.meth_call doc "createRange" [||] in
+                    ignore (Js.Unsafe.meth_call nr "setStartBefore" [| Js.Unsafe.inject f |]);
+                    ignore (Js.Unsafe.meth_call nr "setEndAfter" [| Js.Unsafe.inject l |]);
+                    ignore (Js.Unsafe.meth_call sel "removeAllRanges" [||]);
+                    ignore (Js.Unsafe.meth_call sel "addRange" [| nr |])
+                | _ -> ());
+                true)
+        | None ->
+            let collapsed : bool =
+              Js.to_bool (Js.Unsafe.get r (Js.string "collapsed"))
+            in
+            if collapsed then false
+            else (
+              let frag : Dom.node Js.t =
+                Js.Unsafe.meth_call r "extractContents" [||]
+              in
+              let mark_el = doc##createElement (Js.string "mark") in
+              set_classes mark_el "inline-hl";
+              set_attr mark_el "data-md" "hl";
+              ignore (mark_el##appendChild frag);
+              ignore
+                (Js.Unsafe.meth_call r "insertNode" [| Js.Unsafe.inject mark_el |]);
+              let nr = Js.Unsafe.meth_call doc "createRange" [||] in
+              ignore
+                (Js.Unsafe.meth_call nr "selectNodeContents"
+                   [| Js.Unsafe.inject mark_el |]);
+              ignore (Js.Unsafe.meth_call sel "removeAllRanges" [||]);
+              ignore (Js.Unsafe.meth_call sel "addRange" [| nr |]);
+              true)
+  with _ -> false

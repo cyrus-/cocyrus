@@ -234,7 +234,7 @@ let render_shortcuts_modal dispatch =
         [
           ("Left-click block", "Edit in WYSIWYG mode (checkbox, formatting & timer stay live)");
           ("Right-click / ⌘E", "Edit raw Markdown / Roam syntax");
-          ("⌘B / ⌘I", "Bold / Italic while editing in WYSIWYG");
+          ("⌘B / ⌘I / Ctrl+H", "Bold / Italic / Highlight (^^...^^) while editing in WYSIWYG");
           ("Enter", "Split block / create next bullet");
           ("Shift + Enter", "New line within same block");
           ("Tab / Shift + Tab", "Indent / Outdent block(s)");

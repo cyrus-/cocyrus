@@ -1090,6 +1090,12 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
                          [| Js.Unsafe.inject (Js.string "italic") |]);
                     sync_live_content ();
                     Js._false
+                | ("h" | "H")
+                  when (Js.to_bool ev##.ctrlKey && not (Js.to_bool ev##.metaKey))
+                       || (Js.to_bool ev##.metaKey && shift) ->
+                    Dom.preventDefault ev;
+                    if toggle_selection_highlight ed then sync_live_content ();
+                    Js._false
                 | ("e" | "E") when meta_or_ctrl ->
                     Dom.preventDefault ev;
                     dispatch (State.Switch_edit_mode State.Raw);
