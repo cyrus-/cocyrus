@@ -72,7 +72,7 @@ deploy-local: release test
 	  echo "Restarted cocyrus.service"; \
 	fi
 
-# Fast hot-deploy UI/web changes to a remote Linux server (e.g. make deploy-web-remote REMOTE=purkinje)
+# Fast hot-deploy UI/web changes to a remote Linux server (e.g. make deploy-web-remote REMOTE=myserver)
 # Does NOT require OCaml on the remote host; all connected desktop & Android clients auto-reload!
 SSH_OPTS ?= -o ClearAllForwardings=yes
 deploy-web-remote: release
