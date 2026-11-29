@@ -886,6 +886,7 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
   Render_inline.render_wysiwyg_tokens st tokens ed;
 
   let sync_live_content () =
+    normalize_wysiwyg_inline_spans ed;
     let body = Render_inline.serialize_editable_node ed in
     let typed_meta = Syntax.parse_block_meta body in
     let _, typed_pomo = Syntax.strip_pomo_tokens typed_meta.body in

@@ -869,3 +869,108 @@ let toggle_selection_highlight (el : #Dom_html.element Js.t) : bool =
               ignore (Js.Unsafe.meth_call sel "addRange" [| nr |]);
               true)
   with _ -> false
+
+(* Clean up broken inline spans in WYSIWYG contenteditable (e.g. backspacing over
+   a #tag, deleting its '#', typing space after a tag, or Blink's synthetic
+   <span style="..."> / <font> elements left behind after deleting styled text). *)
+let normalize_wysiwyg_inline_spans (ed : #Dom_html.element Js.t) =
+  try
+    let ed_node = (ed :> Dom.node Js.t) in
+    let unwrap_el (el : Dom_html.element Js.t) =
+      match Js.Opt.to_option el##.parentNode with
+      | None -> ()
+      | Some parent ->
+          while Js.Opt.test el##.firstChild do
+            match Js.Opt.to_option el##.firstChild with
+            | Some ch ->
+                ignore (parent##insertBefore ch (Js.some (el :> Dom.node Js.t)))
+            | None -> ()
+          done;
+          ignore (parent##removeChild (el :> Dom.node Js.t))
+    in
+    let find_space_pos (s : string) =
+      let len = String.length s in
+      let rec loop i =
+        if i >= len then None
+        else
+          let c = s.[i] in
+          if c = ' ' || c = '\t' then Some i
+          else if
+            i + 1 < len
+            && Char.code c = 0xC2
+            && Char.code s.[i + 1] = 0xA0
+          then Some i
+          else loop (i + 1)
+      in
+      loop 0
+    in
+    let actions : (unit -> unit) list ref = ref [] in
+    let rec scan (parent : Dom.node Js.t) =
+      let children = parent##.childNodes in
+      let n = children##.length in
+      for i = 0 to n - 1 do
+        match Js.Opt.to_option (children##item i) with
+        | None -> ()
+        | Some ch ->
+            if ch##.nodeType = Dom.ELEMENT then
+              match Js.Opt.to_option (Dom_html.CoerceTo.element ch) with
+              | None -> ()
+              | Some el -> (
+                  let tag = String.uppercase_ascii (Js.to_string el##.tagName) in
+                  let md =
+                    Js.Opt.case
+                      (el##getAttribute (Js.string "data-md"))
+                      (fun () -> "")
+                      Js.to_string
+                  in
+                  let txt =
+                    Js.Opt.case el##.textContent (fun () -> "") Js.to_string
+                  in
+                  if md = "tag" then (
+                    let is_multi =
+                      Js.Opt.test (el##getAttribute (Js.string "data-multi"))
+                    in
+                    let len = String.length txt in
+                    if len = 0 || txt = "#" || txt.[0] <> '#' then
+                      actions := (fun () -> unwrap_el el) :: !actions
+                    else if not is_multi then
+                      match find_space_pos txt with
+                      | Some sp when sp >= 2 ->
+                          actions :=
+                            (fun () ->
+                              let tag_part = String.sub txt 0 sp in
+                              let rest_part =
+                                String.sub txt sp (len - sp)
+                              in
+                              el##.textContent := Js.some (Js.string tag_part);
+                              match Js.Opt.to_option el##.parentNode with
+                              | Some p ->
+                                  let tn =
+                                    doc##createTextNode (Js.string rest_part)
+                                  in
+                                  ignore
+                                    (p##insertBefore (tn :> Dom.node Js.t)
+                                       el##.nextSibling)
+                              | None -> ())
+                            :: !actions
+                      | Some _ ->
+                          actions := (fun () -> unwrap_el el) :: !actions
+                      | None -> ())
+                  else if md <> "" && md <> "ref" then (
+                    if txt = "" then
+                      actions := (fun () -> unwrap_el el) :: !actions
+                    else scan ch)
+                  else if (tag = "SPAN" || tag = "FONT") && md = "" then (
+                    (* Unwrap Blink synthetic <span style="..."> / <font> clones *)
+                    actions := (fun () -> unwrap_el el) :: !actions;
+                    scan ch)
+                  else scan ch)
+      done
+    in
+    scan ed_node;
+    if !actions <> [] then (
+      let caret_off, sel_len, _, _, _ = get_editable_caret_info ed in
+      List.iter (fun f -> f ()) !actions;
+      ignore (Js.Unsafe.meth_call ed_node "normalize" [||]);
+      if sel_len = 0 then place_caret_in_editable ed caret_off)
+  with _ -> ()

@@ -355,6 +355,7 @@ let rec render_wysiwyg_tokens ?(depth = 0) (st : State.t) tokens container =
           if String.lowercase_ascii tag <> "today" then (
             let el = span ~cls:"inline-tag" ~txt:("#" ^ tag) () in
             set_attr el "data-md" "tag";
+            if String.contains tag ' ' then set_attr el "data-multi" "1";
             append container el)
       | Syntax.Pomo _ -> () (* Rendered as live interactive pill alongside editable span *)
       | Syntax.Ext_link { label; url } ->
@@ -460,11 +461,7 @@ let serialize_editable_node (root : #Dom.node Js.t) : string =
                 Buffer.add_string buf "]]")
           | "tag" ->
               let t = String.trim (inner_text ()) in
-              if t <> "" && t <> "#" then (
-                if t.[0] = '#' then Buffer.add_string buf t
-                else (
-                  Buffer.add_char buf '#';
-                  Buffer.add_string buf t))
+              if t <> "" then Buffer.add_string buf t
           | "ext" ->
               let label = inner_text () in
               let url =
