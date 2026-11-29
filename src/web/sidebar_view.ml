@@ -258,7 +258,8 @@ let attach_resize_handler (handle : Dom_html.divElement Js.t)
                     let dx =
                       start_x - int_of_float (Js.float_of_number mev##.clientX)
                     in
-                    let w = max 210 (min 620 (start_w + dx)) in
+                    let max_w = max 360 (Dom_html.window##.innerWidth - 260) in
+                    let w = max 210 (min max_w (start_w + dx)) in
                     latest_w := w;
                     pane##.style##.width := Js.string (Printf.sprintf "%dpx" w);
                     Js._true))

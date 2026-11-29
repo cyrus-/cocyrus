@@ -2049,7 +2049,7 @@ button {
   background: var(--bg-rail);
   border-left: 1px solid var(--border);
   min-width: 210px;
-  max-width: 620px;
+  max-width: calc(100vw - 260px);
 }
 
 .right-pane.is-collapsed {

@@ -282,7 +282,7 @@ let load_prefs () : ui_prefs =
                 {
                   theme;
                   right_open = bool_f "right_open" defaults.right_open;
-                  right_width = max 210 (min 620 (int_f "right_width" defaults.right_width));
+                  right_width = max 210 (min 3000 (int_f "right_width" defaults.right_width));
                   left_open = bool_f "left_open" defaults.left_open;
                   muted = bool_f "muted" defaults.muted;
                 }
