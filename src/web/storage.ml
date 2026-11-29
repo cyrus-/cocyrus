@@ -93,6 +93,13 @@ let flush_pending_save () =
       | Dev_local, _ -> save_local_storage_doc doc
       | _ -> ())
 
+let flush_pending_save_async () =
+  if Option.is_some !pending_text_edit then
+    ignore
+      (Dom_html.window##setTimeout
+         (Js.wrap_callback (fun () -> flush_pending_save ()))
+         (Js.number_of_float 0.0))
+
 let save_block_edit_debounced ~(block_id : Doc.block_id) (doc : Doc.t) =
   (* If switching edited block while a previous block's edit is still queued,
      flush the previous block immediately before queuing the new one. *)

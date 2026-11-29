@@ -715,7 +715,9 @@ let is_point_past_text_end (container : #Dom_html.element Js.t) (cx : float)
     !max_right > Float.neg_infinity && cx >= !max_right -. 2.0
   with _ -> false
 
-(* Returns (caret_offset, sel_len, total_len, at_first_line, at_last_line) *)
+(* Returns (caret_offset, sel_len, total_len, at_first_line, at_last_line).
+   Fast path: skips getBoundingClientRect() forced layout reflow whenever the
+   caret is already at boundary (0 or end) or inside a short single-line block! *)
 let get_editable_caret_info (el : #Dom_html.element Js.t) =
   try
     let total_str =
@@ -727,8 +729,17 @@ let get_editable_caret_info (el : #Dom_html.element Js.t) =
     if range_count <= 0 then (total_len, 0, total_len, true, true)
     else
       let r = Js.Unsafe.meth_call sel "getRangeAt" [| Js.Unsafe.inject 0 |] in
-      let sel_str : Js.js_string Js.t = Js.Unsafe.meth_call r "toString" [||] in
-      let sel_len = String.length (Js.to_string sel_str) in
+      let collapsed : bool =
+        Js.to_bool (Js.Unsafe.get r (Js.string "collapsed"))
+      in
+      let sel_len =
+        if collapsed then 0
+        else
+          let sel_str : Js.js_string Js.t =
+            Js.Unsafe.meth_call r "toString" [||]
+          in
+          String.length (Js.to_string sel_str)
+      in
       let pre = Js.Unsafe.meth_call doc "createRange" [||] in
       ignore (Js.Unsafe.meth_call pre "selectNodeContents" [| Js.Unsafe.inject el |]);
       let sc = Js.Unsafe.get r (Js.string "startContainer") in
@@ -736,20 +747,29 @@ let get_editable_caret_info (el : #Dom_html.element Js.t) =
       ignore (Js.Unsafe.meth_call pre "setEnd" [| sc; so |]);
       let pre_str : Js.js_string Js.t = Js.Unsafe.meth_call pre "toString" [||] in
       let caret_offset = String.length (Js.to_string pre_str) in
-      let el_rect = el##getBoundingClientRect in
-      let el_top = Js.to_float el_rect##.top in
-      let el_bot = Js.to_float el_rect##.bottom in
-      let r_rect : Dom_html.clientRect Js.t =
-        Js.Unsafe.meth_call r "getBoundingClientRect" [||]
+      (* Fast-path short single-line text without calling getBoundingClientRect()! *)
+      let definitely_single_line =
+        total_len <= 42 && not (String.contains total_str '\n')
       in
-      let r_h = Js.to_float r_rect##.bottom -. Js.to_float r_rect##.top in
       let at_first, at_last =
-        if r_h <= 0.5 then
-          (caret_offset = 0 || el_bot -. el_top < 26.0,
-           caret_offset + sel_len >= total_len || el_bot -. el_top < 26.0)
+        if definitely_single_line then (true, true)
+        else if caret_offset = 0 && caret_offset + sel_len >= total_len then
+          (true, true)
         else
-          (Js.to_float r_rect##.top <= el_top +. 8.0,
-           Js.to_float r_rect##.bottom >= el_bot -. 8.0)
+          let el_rect = el##getBoundingClientRect in
+          let el_top = Js.to_float el_rect##.top in
+          let el_bot = Js.to_float el_rect##.bottom in
+          if el_bot -. el_top < 26.0 then (true, true)
+          else
+            let r_rect : Dom_html.clientRect Js.t =
+              Js.Unsafe.meth_call r "getBoundingClientRect" [||]
+            in
+            let r_h = Js.to_float r_rect##.bottom -. Js.to_float r_rect##.top in
+            if r_h <= 0.5 then
+              (caret_offset = 0, caret_offset + sel_len >= total_len)
+            else
+              (Js.to_float r_rect##.top <= el_top +. 8.0,
+               Js.to_float r_rect##.bottom >= el_bot -. 8.0)
       in
       (caret_offset, sel_len, total_len, at_first, at_last)
   with _ -> (0, 0, 0, true, true)

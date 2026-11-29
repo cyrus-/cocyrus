@@ -873,7 +873,10 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
   in
   let ed = span ~cls:"block-wysiwyg" () in
   set_attr ed "contenteditable" "true";
-  set_attr ed "spellcheck" "true";
+  (* Defer macOS/browser spellcheck until first edit so holding Up/Down doesn't
+     trigger AppleSpell IPC on every block passed through! *)
+  set_attr ed "spellcheck" "false";
+  let spellcheck_enabled = ref false in
   set_attr ed "data-editor-mode" "wysiwyg";
   set_attr ed "data-editor-pane" (pane_attr opts.pane);
   set_attr ed "data-editor-host" (host_attr embed_host);
@@ -956,6 +959,9 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
   ignore
     (Dom_html.addEventListener ed (Dom.Event.make "input")
        (Dom_html.handler (fun _ ->
+            if not !spellcheck_enabled then (
+              spellcheck_enabled := true;
+              set_attr ed "spellcheck" "true");
             sync_live_content ();
             Js._true))
        Js._false);
@@ -1890,21 +1896,32 @@ let render_query_embed (st : State.t) dispatch (opts : pane_opts)
     append box list_el);
   box
 
-let render_hover_actions (st : State.t) dispatch (opts : pane_opts)
-    (blk : Doc.block) =
+(* Direct O(1) DOM node registry: avoids scanning 4,000+ DOM nodes with
+   document.querySelector on every ArrowUp/ArrowDown keypress! *)
+let node_dom_index : (string, Dom_html.divElement Js.t * int) Hashtbl.t =
+  Hashtbl.create 512
+
+let node_index_key pane bid = pane_attr pane ^ ":" ^ bid
+
+let clear_node_index_for_pane pane =
+  let pref = pane_attr pane ^ ":" in
+  let plen = String.length pref in
+  let to_rm = ref [] in
+  Hashtbl.iter
+    (fun k _ ->
+      if String.length k >= plen && String.sub k 0 plen = pref then
+        to_rm := k :: !to_rm)
+    node_dom_index;
+  List.iter (Hashtbl.remove node_dom_index) !to_rm
+
+(* Lazy hover-actions tray: only materializes the hidden +Today / Pomodoro SVG
+   buttons when the user actually hovers a block (or immediately when #today is
+   pinned), cutting ~2,000 unused DOM/SVG nodes from large outlines! *)
+let populate_hover_actions (st : State.t) dispatch (opts : pane_opts)
+    (blk : Doc.block) (tray : Dom_html.divElement Js.t) =
   let meta = Syntax.parse_block_meta blk.content in
   let is_query = Query.is_query_block blk.content in
   let has_today = Syntax.has_tag ~tag:"today" blk.content in
-  let tray =
-    div
-      ~cls:
-        (Printf.sprintf "block-actions%s"
-           (if has_today && not opts.is_daily_note && not opts.is_template then
-              " has-pinned-pill"
-            else ""))
-      ()
-  in
-
   if
     (not opts.is_daily_note) && (not opts.is_template) && (not is_query)
     && meta.heading = 0 && String.trim blk.content <> ""
@@ -1940,8 +1957,32 @@ let render_hover_actions (st : State.t) dispatch (opts : pane_opts)
         ()
     in
     append pomo_btn (svg_icon ~cls:"icon-xs" Icons.timer);
-    append tray pomo_btn);
+    append tray pomo_btn)
 
+let render_hover_actions (st : State.t) dispatch (opts : pane_opts)
+    (row : Dom_html.divElement Js.t) (blk : Doc.block) =
+  let has_today = Syntax.has_tag ~tag:"today" blk.content in
+  let pinned_today =
+    has_today && (not opts.is_daily_note) && not opts.is_template
+  in
+  let tray =
+    div
+      ~cls:
+        (Printf.sprintf "block-actions%s"
+           (if pinned_today then " has-pinned-pill" else ""))
+      ()
+  in
+  if pinned_today then populate_hover_actions st dispatch opts blk tray
+  else (
+    let populated = ref false in
+    ignore
+      (Dom_html.addEventListener row (Dom.Event.make "mouseenter")
+         (Dom_html.handler (fun _ ->
+              if not !populated then (
+                populated := true;
+                populate_hover_actions st dispatch opts blk tray);
+              Js._true))
+         Js._false));
   tray
 
 let build_block_row (st : State.t) dispatch (opts : pane_opts) ~depth
@@ -2120,13 +2161,14 @@ let build_block_row (st : State.t) dispatch (opts : pane_opts) ~depth
   append row body_wrap;
 
   if is_raw_editing then append row (make_raw_badge dispatch);
-  append row (render_hover_actions st dispatch opts blk);
+  append row (render_hover_actions st dispatch opts row blk);
   row
 
 let rec render_block_node (st : State.t) dispatch (opts : pane_opts) ~depth
     (blk : Doc.block) =
   let has_children = blk.children <> [] in
   let node_el = div ~cls:"block-node" () in
+  Hashtbl.replace node_dom_index (node_index_key opts.pane blk.id) (node_el, depth);
   let row = build_block_row st dispatch opts ~depth ~node_el blk in
   append node_el row;
 
@@ -2144,9 +2186,8 @@ let rec render_block_node (st : State.t) dispatch (opts : pane_opts) ~depth
 
   node_el
 
-(* O(1) in-place row swap for focus/caret movement: replaces ONLY the single
-   block's .block-row in place while leaving .block-children and all 200+
-   sibling blocks completely untouched! Returns false if fallback render needed. *)
+(* O(1) in-place row swap for focus/caret movement: looks up the block node in
+   [node_dom_index] (zero querySelector scans!) and replaces ONLY .block-row. *)
 let patch_block_row_in_place (st : State.t) dispatch (opts : pane_opts)
     ~(block_id : Doc.block_id) : bool =
   match Doc.get_block st.doc block_id with
@@ -2154,37 +2195,28 @@ let patch_block_row_in_place (st : State.t) dispatch (opts : pane_opts)
   | Some blk ->
       if Query.is_query_block blk.content then false
       else
-        let selector =
-          Printf.sprintf {|[data-node-pane="%s"][data-block-id="%s"]|}
-            (pane_attr opts.pane) block_id
+        let target =
+          match Hashtbl.find_opt node_dom_index (node_index_key opts.pane block_id) with
+          | Some (el, depth)
+            when Js.to_bool (Js.Unsafe.get el (Js.string "isConnected")) ->
+              Some (el, depth)
+          | _ -> None
         in
-        match Js.Opt.to_option (doc##querySelector (Js.string selector)) with
+        match target with
         | None -> false
-        | Some el -> (
-            match Js.Opt.to_option (Dom_html.CoerceTo.div el) with
+        | Some (node_el, depth) -> (
+            match Js.Opt.to_option node_el##.firstChild with
             | None -> false
-            | Some node_el -> (
-                match Js.Opt.to_option node_el##.firstChild with
-                | None -> false
-                | Some old_row ->
-                    let depth =
-                      Js.Opt.case
-                        (node_el##getAttribute (Js.string "data-node-depth"))
-                        (fun () -> 0)
-                        (fun s ->
-                          Option.value (int_of_string_opt (Js.to_string s))
-                            ~default:0)
-                    in
-                    let new_row =
-                      build_block_row st dispatch opts ~depth ~node_el blk
-                    in
-                    ignore
-                      (node_el##replaceChild
-                         (new_row :> Dom.node Js.t)
-                         old_row);
-                    true))
+            | Some old_row ->
+                let new_row =
+                  build_block_row st dispatch opts ~depth ~node_el blk
+                in
+                ignore
+                  (node_el##replaceChild (new_row :> Dom.node Js.t) old_row);
+                true)
 
 let render_tree (st : State.t) dispatch (opts : pane_opts) root_ids =
+  clear_node_index_for_pane opts.pane;
   let container = div ~cls:"outliner-tree" () in
   List.iter
     (fun bid ->
@@ -2325,10 +2357,21 @@ let render_floating_popups (st : State.t) dispatch =
           candidates;
         append layer menu)
   | None -> ());
-  (* Mobile / touch keyboard accessory toolbar — hidden on desktop via CSS,
-     shown right above the virtual keyboard on Android / coarse-pointer devices. *)
-  (match (st.focused, st.selection) with
-  | Some f, None ->
+  (* Mobile / touch keyboard accessory toolbar — only construct DOM on narrow or
+     coarse-pointer touch devices so desktop ArrowUp/ArrowDown does ZERO floating DOM churn! *)
+  let is_touch_or_narrow =
+    try
+      win##.innerWidth <= 768
+      ||
+      let mm =
+        Js.Unsafe.meth_call win "matchMedia"
+          [| Js.Unsafe.inject (Js.string "(pointer: coarse)") |]
+      in
+      Js.to_bool (Js.Unsafe.get mm (Js.string "matches"))
+    with _ -> false
+  in
+  (match (is_touch_or_narrow, st.focused, st.selection) with
+  | true, Some f, None ->
       let active_zoom =
         match (f.pane, st.main_view) with
         | State.Main_pane, State.Page_view { zoom_block_id; _ } -> zoom_block_id
@@ -2468,6 +2511,17 @@ let restore_focus (st : State.t) =
   | None -> ()
   | Some f -> (
       let pane_str = pane_attr f.pane in
+      let query_in_node selector =
+        if Option.is_none f.embed_host then
+          match Hashtbl.find_opt node_dom_index (node_index_key f.pane f.block_id) with
+          | Some (node_el, _)
+            when Js.to_bool (Js.Unsafe.get node_el (Js.string "isConnected")) -> (
+              match Js.Opt.to_option (node_el##querySelector (Js.string selector)) with
+              | Some _ as hit -> hit
+              | None -> Js.Opt.to_option (doc##querySelector (Js.string selector)))
+          | _ -> Js.Opt.to_option (doc##querySelector (Js.string selector))
+        else Js.Opt.to_option (doc##querySelector (Js.string selector))
+      in
       match f.mode with
       | State.Raw -> (
           let selector =
@@ -2475,7 +2529,7 @@ let restore_focus (st : State.t) =
               {|textarea[data-editor-pane="%s"][data-editor-host="%s"][data-editor-block="%s"]|}
               pane_str (host_attr f.embed_host) f.block_id
           in
-          match Js.Opt.to_option (doc##querySelector (Js.string selector)) with
+          match query_in_node selector with
           | None -> ()
           | Some el -> (
               match Js.Opt.to_option (Dom_html.CoerceTo.textarea el) with
@@ -2498,7 +2552,7 @@ let restore_focus (st : State.t) =
               {|[data-editor-mode="wysiwyg"][data-editor-pane="%s"][data-editor-host="%s"][data-editor-block="%s"]|}
               pane_str (host_attr f.embed_host) f.block_id
           in
-          match Js.Opt.to_option (doc##querySelector (Js.string selector)) with
+          match query_in_node selector with
           | None -> ()
           | Some el -> (
               focus_no_scroll el;

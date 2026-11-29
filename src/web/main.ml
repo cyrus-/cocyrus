@@ -185,21 +185,34 @@ let selectable_visible_ids (st : State.t) ~embed_host ~page_id ~zoom =
              | Some b -> not (Query.is_query_block b.content)
              | None -> false)
 
-(* Unified top-to-bottom navigation slots for ↑/↓: interleaves normal blocks
-   and transcluded {{query: ...}} entries in visual order without ever landing
-   on raw {{query: ...}} syntax. *)
-let navigable_slots (st : State.t) ~page_id ~zoom :
-    (Doc.block_id option * Doc.block_id) list =
-  let raw_ids = Doc.visible_block_ids st.doc ~page_id ~zoom_block_id:zoom in
-  List.concat_map
-    (fun bid ->
-      match Doc.get_block st.doc bid with
-      | Some b when Query.is_query_block b.content ->
-          visible_embed_block_ids st ~host_block_id:bid
-          |> List.map (fun ebid -> (Some bid, ebid))
-      | Some _ -> [ (None, bid) ]
-      | None -> [])
-    raw_ids
+(* Memoized unified top-to-bottom navigation slots for ↑/↓: O(1) cache hit while
+   holding down ArrowUp/ArrowDown without re-walking all visible blocks! *)
+let nav_slots_cache :
+    (Doc.t * Doc.page_id * Doc.block_id option * (Doc.block_id option * Doc.block_id) array)
+    option
+    ref =
+  ref None
+
+let navigable_slots_arr (st : State.t) ~page_id ~zoom :
+    (Doc.block_id option * Doc.block_id) array =
+  match !nav_slots_cache with
+  | Some (d, pid, z, arr) when d == st.doc && pid = page_id && z = zoom -> arr
+  | _ ->
+      let raw_ids = Doc.visible_block_ids st.doc ~page_id ~zoom_block_id:zoom in
+      let lst =
+        List.concat_map
+          (fun bid ->
+            match Doc.get_block st.doc bid with
+            | Some b when Query.is_query_block b.content ->
+                visible_embed_block_ids st ~host_block_id:bid
+                |> List.map (fun ebid -> (Some bid, ebid))
+            | Some _ -> [ (None, bid) ]
+            | None -> [])
+          raw_ids
+      in
+      let arr = Array.of_list lst in
+      nav_slots_cache := Some (st.doc, page_id, zoom, arr);
+      arr
 
 let delete_selection_and_focus ~now (st : State.t) (s : State.block_selection) =
   let vis_before =
@@ -534,12 +547,9 @@ let boot () =
         | State.All_pages_view -> None)
 
   and render_focus_change ~(prev_focus : State.focus_state option) ~prev_had_sel () =
-    (* Defer pending Automerge/localStorage flush to next macrotask so caret
-       movement paints in < 1ms BEFORE any storage commit runs! *)
-    ignore
-      (win##setTimeout
-         (Js.wrap_callback (fun () -> Storage.flush_pending_save ()))
-         (Js.number_of_float 0.0));
+    (* Defer pending Automerge/localStorage flush to next macrotask (only if an edit
+       is actually pending!) so held ArrowUp/ArrowDown schedules zero timers. *)
+    Storage.flush_pending_save_async ();
     st.is_rendering <- true;
     Fun.protect
       ~finally:(fun () -> st.is_rendering <- false)
@@ -577,7 +587,10 @@ let boot () =
           if touched_pane State.Main_pane then render_main_slot ();
           if st.right_open && touched_pane State.Right_pane then
             render_right_slot ());
-        render_floating ();
+        if Option.is_some st.slash_menu || Option.is_some st.link_menu || win##.innerWidth <= 768
+        then render_floating ()
+        else if floating_slot##.childNodes##.length > 0 then
+          clear_children floating_slot;
         Outliner_view.restore_focus st)
 
   and page_needs_live_mirror (page_id : Doc.page_id) (edited_bid : Doc.block_id) =
@@ -1069,19 +1082,20 @@ let boot () =
               | None -> (page_id, zoom))
           | None -> (page_id, zoom)
         in
-        let slots = navigable_slots st ~page_id:host_page_id ~zoom:host_zoom in
-        let rec find_slot idx = function
-          | [] -> None
-          | (eh, bid) :: rest ->
-              if eh = embed_host && bid = block_id then Some idx
-              else find_slot (idx + 1) rest
+        let slots = navigable_slots_arr st ~page_id:host_page_id ~zoom:host_zoom in
+        let slen = Array.length slots in
+        let rec find_slot idx =
+          if idx >= slen then None
+          else
+            let eh, bid = slots.(idx) in
+            if eh = embed_host && bid = block_id then Some idx
+            else find_slot (idx + 1)
         in
         let target_opt =
-          match find_slot 0 slots with
+          match find_slot 0 with
           | Some idx ->
               let next_idx = idx + delta in
-              if next_idx >= 0 && next_idx < List.length slots then
-                Some (List.nth slots next_idx)
+              if next_idx >= 0 && next_idx < slen then Some slots.(next_idx)
               else None
           | None -> (
               (* Fallback when arrowing out of a raw {{query: ...}} editor *)
