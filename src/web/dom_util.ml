@@ -425,6 +425,296 @@ let place_caret_at_point_editable (el : #Dom_html.element Js.t) (x : float)
     if x <= Js.to_float rect##.left +. 2.0 then place_caret_in_editable el 0
     else place_caret_end_editable el
 
+let select_all_in_editable (el : #Dom_html.element Js.t) =
+  try
+    let sel = Js.Unsafe.meth_call win "getSelection" [||] in
+    let range = Js.Unsafe.meth_call doc "createRange" [||] in
+    ignore (Js.Unsafe.meth_call range "selectNodeContents" [| Js.Unsafe.inject el |]);
+    ignore (Js.Unsafe.meth_call sel "removeAllRanges" [||]);
+    ignore (Js.Unsafe.meth_call sel "addRange" [| range |])
+  with _ -> ()
+
+let select_range_in_editable (el : #Dom_html.element Js.t) (start_off : int)
+    (end_off : int) =
+  try
+    let lo = max 0 (min start_off end_off) in
+    let hi = max 0 (max start_off end_off) in
+    let resolve target =
+      let rem = ref target in
+      let found = ref None in
+      let rec walk (node : Dom.node Js.t) =
+        if Option.is_none !found then
+          if node##.nodeType = Dom.TEXT then (
+            let jstr =
+              Js.Opt.case node##.nodeValue (fun () -> Js.string "") Fun.id
+            in
+            let len = jstr##.length in
+            if !rem <= len then found := Some (node, !rem)
+            else rem := !rem - len)
+          else
+            let children = node##.childNodes in
+            for i = 0 to children##.length - 1 do
+              if Option.is_none !found then
+                match Js.Opt.to_option (children##item i) with
+                | Some c -> walk c
+                | None -> ()
+            done
+      in
+      walk (el :> Dom.node Js.t);
+      match !found with
+      | Some p -> p
+      | None -> ((el :> Dom.node Js.t), el##.childNodes##.length)
+    in
+    let sn, so = resolve lo in
+    let en, eo = resolve hi in
+    let range = Js.Unsafe.meth_call doc "createRange" [||] in
+    ignore
+      (Js.Unsafe.meth_call range "setStart"
+         [| Js.Unsafe.inject sn; Js.Unsafe.inject so |]);
+    ignore
+      (Js.Unsafe.meth_call range "setEnd"
+         [| Js.Unsafe.inject en; Js.Unsafe.inject eo |]);
+    let sel = Js.Unsafe.meth_call win "getSelection" [||] in
+    ignore (Js.Unsafe.meth_call sel "removeAllRanges" [||]);
+    ignore (Js.Unsafe.meth_call sel "addRange" [| range |])
+  with _ -> ()
+
+(* Measure the active browser selection as UTF-16 character offsets inside
+   [container], skipping non-text UI widgets like .inline-pomo pills. *)
+let get_selection_offsets_in (container : #Dom_html.element Js.t) :
+    (int * int) option =
+  try
+    let sel = Js.Unsafe.meth_call win "getSelection" [||] in
+    let rc : int = Js.Unsafe.get sel (Js.string "rangeCount") in
+    if rc <= 0 then None
+    else
+      let r = Js.Unsafe.meth_call sel "getRangeAt" [| Js.Unsafe.inject 0 |] in
+      let sc : Dom.node Js.t = Js.Unsafe.get r (Js.string "startContainer") in
+      let so : int = Js.Unsafe.get r (Js.string "startOffset") in
+      let ec : Dom.node Js.t = Js.Unsafe.get r (Js.string "endContainer") in
+      let eo : int = Js.Unsafe.get r (Js.string "endOffset") in
+      let in_s : bool =
+        Js.to_bool (Js.Unsafe.meth_call container "contains" [| Js.Unsafe.inject sc |])
+      in
+      let in_e : bool =
+        Js.to_bool (Js.Unsafe.meth_call container "contains" [| Js.Unsafe.inject ec |])
+      in
+      if not (in_s || in_e) then None
+      else
+        let acc = ref 0 in
+        let start_res = ref None in
+        let end_res = ref None in
+        let is_skipped_el (node : Dom.node Js.t) =
+          match Js.Opt.to_option (Dom_html.CoerceTo.element node) with
+          | None -> false
+          | Some el ->
+              let tag = String.uppercase_ascii (Js.to_string el##.tagName) in
+              tag = "BUTTON"
+              || Js.to_bool (el##.classList##contains (Js.string "inline-pomo"))
+        in
+        let rec walk (node : Dom.node Js.t) =
+          if node##.nodeType = Dom.TEXT then (
+            let jstr =
+              Js.Opt.case node##.nodeValue (fun () -> Js.string "") Fun.id
+            in
+            let len = jstr##.length in
+            if node == sc && Option.is_none !start_res then
+              start_res := Some (!acc + min len (max 0 so));
+            if node == ec && Option.is_none !end_res then
+              end_res := Some (!acc + min len (max 0 eo));
+            acc := !acc + len)
+          else if is_skipped_el node then (
+            (* If selection endpoint landed inside/on a skipped pill, clamp to current offset *)
+            let sc_in : bool =
+              Js.to_bool (Js.Unsafe.meth_call node "contains" [| Js.Unsafe.inject sc |])
+            in
+            let ec_in : bool =
+              Js.to_bool (Js.Unsafe.meth_call node "contains" [| Js.Unsafe.inject ec |])
+            in
+            if sc_in && Option.is_none !start_res then start_res := Some !acc;
+            if ec_in && Option.is_none !end_res then end_res := Some !acc)
+          else
+            let children = node##.childNodes in
+            let n = children##.length in
+            for i = 0 to n - 1 do
+              if node == sc && so = i && Option.is_none !start_res then
+                start_res := Some !acc;
+              if node == ec && eo = i && Option.is_none !end_res then
+                end_res := Some !acc;
+              match Js.Opt.to_option (children##item i) with
+              | Some c -> walk c
+              | None -> ()
+            done;
+            if node == sc && so >= n && Option.is_none !start_res then
+              start_res := Some !acc;
+            if node == ec && eo >= n && Option.is_none !end_res then
+              end_res := Some !acc
+        in
+        walk (container :> Dom.node Js.t);
+        let s = match !start_res with Some v -> v | None -> 0 in
+        let e = match !end_res with Some v -> v | None -> !acc in
+        if e > s then Some (s, e) else None
+  with _ -> None
+
+(* Find visual line rect of [el] closest vertically to [cy], and map (cx, cy)
+   onto a DOM (node, offset) inside [el] for smooth right-margin click-drag! *)
+let caret_point_in_editable (el : #Dom_html.element Js.t) (cx : float)
+    (cy : float) : (Dom.node Js.t * int) option =
+  try
+    let rects = Js.Unsafe.meth_call el "getClientRects" [||] in
+    let n : int = Js.Unsafe.get rects (Js.string "length") in
+    let best_rect =
+      if n <= 0 then Some el##getBoundingClientRect
+      else
+        let best = ref None in
+        let best_dist = ref Float.infinity in
+        for i = 0 to n - 1 do
+          let r : Dom_html.clientRect Js.t =
+            Js.Unsafe.meth_call rects "item" [| Js.Unsafe.inject i |]
+          in
+          let t = Js.to_float r##.top in
+          let b = Js.to_float r##.bottom in
+          let w = Js.to_float r##.right -. Js.to_float r##.left in
+          if w > 0.0 || n = 1 then
+            let dist =
+              if cy >= t && cy <= b then 0.0
+              else min (Float.abs (cy -. t)) (Float.abs (cy -. b))
+            in
+            if dist < !best_dist then (
+              best_dist := dist;
+              best := Some r)
+        done;
+        !best
+    in
+    match best_rect with
+    | None -> None
+    | Some lr ->
+        let l = Js.to_float lr##.left in
+        let r = Js.to_float lr##.right in
+        let t = Js.to_float lr##.top in
+        let b = Js.to_float lr##.bottom in
+        let el_rect = el##getBoundingClientRect in
+        let el_top = Js.to_float el_rect##.top in
+        let el_bot = Js.to_float el_rect##.bottom in
+        if cy < el_top -. 2.0 || (cx <= l +. 1.0 && cy <= t +. (b -. t) *. 1.5 && t <= el_top +. 4.0)
+        then Some ((el :> Dom.node Js.t), 0)
+        else if cy > el_bot +. 2.0 || (cx >= r -. 1.0 && b >= el_bot -. 4.0) then
+          Some ((el :> Dom.node Js.t), el##.childNodes##.length)
+        else
+          let px = max (l +. 0.5) (min cx (r -. 0.5)) in
+          let py = (t +. b) *. 0.5 in
+          let crfp = Js.Unsafe.get doc (Js.string "caretRangeFromPoint") in
+          if Js.Optdef.test crfp then
+            let rng =
+              Js.Unsafe.meth_call doc "caretRangeFromPoint"
+                [| Js.Unsafe.inject px; Js.Unsafe.inject py |]
+            in
+            if Js.Opt.test rng then (
+              let sc : Dom.node Js.t =
+                Js.Unsafe.get rng (Js.string "startContainer")
+              in
+              let so : int = Js.Unsafe.get rng (Js.string "startOffset") in
+              let inside : bool =
+                Js.to_bool
+                  (Js.Unsafe.meth_call el "contains" [| Js.Unsafe.inject sc |])
+              in
+              if inside then Some (sc, so) else None)
+            else None
+          else
+            let cpfp = Js.Unsafe.get doc (Js.string "caretPositionFromPoint") in
+            if Js.Optdef.test cpfp then
+              let pos =
+                Js.Unsafe.meth_call doc "caretPositionFromPoint"
+                  [| Js.Unsafe.inject px; Js.Unsafe.inject py |]
+              in
+              if Js.Opt.test pos then (
+                let onode : Dom.node Js.t =
+                  Js.Unsafe.get pos (Js.string "offsetNode")
+                in
+                let ooff : int = Js.Unsafe.get pos (Js.string "offset") in
+                let inside : bool =
+                  Js.to_bool
+                    (Js.Unsafe.meth_call el "contains"
+                       [| Js.Unsafe.inject onode |])
+                in
+                if inside then Some (onode, ooff) else None)
+              else None
+            else None
+  with _ -> None
+
+let place_caret_near_point_editable (el : #Dom_html.element Js.t) (cx : float)
+    (cy : float) =
+  match caret_point_in_editable el cx cy with
+  | Some (node, offset) -> (
+      try
+        let range = Js.Unsafe.meth_call doc "createRange" [||] in
+        ignore
+          (Js.Unsafe.meth_call range "setStart"
+             [| Js.Unsafe.inject node; Js.Unsafe.inject offset |]);
+        ignore
+          (Js.Unsafe.meth_call range "collapse" [| Js.Unsafe.inject Js._true |]);
+        let sel = Js.Unsafe.meth_call win "getSelection" [||] in
+        ignore (Js.Unsafe.meth_call sel "removeAllRanges" [||]);
+        ignore (Js.Unsafe.meth_call sel "addRange" [| range |])
+      with _ -> place_caret_end_editable el)
+  | None -> place_caret_end_editable el
+
+let extend_selection_to_point (el : #Dom_html.element Js.t) (cx : float)
+    (cy : float) =
+  match caret_point_in_editable el cx cy with
+  | Some (node, offset) -> (
+      try
+        let sel = Js.Unsafe.meth_call win "getSelection" [||] in
+        let ext = Js.Unsafe.get sel (Js.string "extend") in
+        if Js.Optdef.test ext then
+          ignore
+            (Js.Unsafe.meth_call sel "extend"
+               [| Js.Unsafe.inject node; Js.Unsafe.inject offset |])
+      with _ -> ())
+  | None -> ()
+
+(* True if clientX is to the right of the visual text content inside [container] *)
+let is_point_past_text_end (container : #Dom_html.element Js.t) (cx : float)
+    (cy : float) : bool =
+  try
+    let max_right = ref Float.neg_infinity in
+    let rec walk (node : Dom.node Js.t) =
+      if node##.nodeType = Dom.TEXT then (
+        let jstr =
+          Js.Opt.case node##.nodeValue (fun () -> Js.string "") Fun.id
+        in
+        if jstr##.length > 0 then (
+          let r = Js.Unsafe.meth_call doc "createRange" [||] in
+          ignore (Js.Unsafe.meth_call r "selectNodeContents" [| Js.Unsafe.inject node |]);
+          let rects = Js.Unsafe.meth_call r "getClientRects" [||] in
+          let n : int = Js.Unsafe.get rects (Js.string "length") in
+          for i = 0 to n - 1 do
+            let lr : Dom_html.clientRect Js.t =
+              Js.Unsafe.meth_call rects "item" [| Js.Unsafe.inject i |]
+            in
+            let t = Js.to_float lr##.top in
+            let b = Js.to_float lr##.bottom in
+            let right = Js.to_float lr##.right in
+            if (cy >= t -. 4.0 && cy <= b +. 4.0) || n = 1 then
+              if right > !max_right then max_right := right
+          done))
+      else
+        match Js.Opt.to_option (Dom_html.CoerceTo.element node) with
+        | Some el
+          when Js.to_bool (el##.classList##contains (Js.string "inline-pomo")) ->
+            ()
+        | _ ->
+            let children = node##.childNodes in
+            for i = 0 to children##.length - 1 do
+              match Js.Opt.to_option (children##item i) with
+              | Some c -> walk c
+              | None -> ()
+            done
+    in
+    walk (container :> Dom.node Js.t);
+    !max_right > Float.neg_infinity && cx >= !max_right -. 2.0
+  with _ -> false
+
 (* Returns (caret_offset, sel_len, total_len, at_first_line, at_last_line) *)
 let get_editable_caret_info (el : #Dom_html.element Js.t) =
   try

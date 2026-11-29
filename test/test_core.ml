@@ -290,6 +290,91 @@ let test_codec_roundtrip () =
       Alcotest.(check string) "todos page setting matches"
         doc.settings.backlog_page_id doc2.settings.backlog_page_id
 
+let test_markdown_sync () =
+  Id.set_deterministic_seed 42;
+  let now = 1700000000.0 in
+  let today = Date.make ~year:2026 ~month:11 ~day:28 in
+  let doc = Seed.create_initial_doc ~today ~now in
+  let todos_page =
+    Option.get (Doc.get_page doc doc.settings.backlog_page_id)
+  in
+  let rel = Markdown.page_rel_path todos_page in
+  Alcotest.(check string) "todos rel path" "Long-Term Todos.md" rel;
+  let md = Markdown.export_page_md doc todos_page in
+
+  (* 1. Reconciling unmodified Markdown is a 100% lossless ID-preserving no-op *)
+  let orig_ids = Doc.subtree_ids doc todos_page.children in
+  let doc_same = Markdown.reconcile_page_md ~now:(now +. 10.0) doc ~rel_path:rel ~md in
+  let same_page = Option.get (Doc.get_page doc_same todos_page.id) in
+  let same_ids = Doc.subtree_ids doc_same same_page.children in
+  Alcotest.(check (list string)) "lossless roundtrip keeps identical block IDs"
+    orig_ids same_ids;
+
+  (* 2. Simulate an AI agent editing Long-Term Todos.md:
+        - mark "Draft section 3 evaluation notes" DONE (preserving its block_id & pomo_done = 1!)
+        - add a brand-new TODO under Deep Work *)
+  let draft_before =
+    List.find_map
+      (fun bid ->
+        match Doc.get_block doc bid with
+        | Some b when Doc.contains_ci ~needle:"Draft section 3" b.content -> Some b
+        | _ -> None)
+      orig_ids
+    |> Option.get
+  in
+  Alcotest.(check bool) "draft initially has pomo_done >= 1" true
+    (draft_before.pomo_done >= 1);
+  let replace_once ~needle ~with_ s =
+    let nlen = String.length needle in
+    let slen = String.length s in
+    let rec find i =
+      if i + nlen > slen then s
+      else if String.sub s i nlen = needle then
+        String.sub s 0 i ^ with_ ^ String.sub s (i + nlen) (slen - i - nlen)
+      else find (i + 1)
+    in
+    find 0
+  in
+  let edited_md =
+    md
+    |> replace_once
+         ~needle:"- TODO Draft section 3 evaluation notes"
+         ~with_:"- DONE Draft section 3 evaluation notes"
+    |> replace_once
+         ~needle:"- ## Deep Work\n"
+         ~with_:"- ## Deep Work\n  - TODO Agent-added task #today {{pomo:25}}\n"
+  in
+  let doc_edited =
+    Markdown.reconcile_page_md ~now:(now +. 20.0) doc ~rel_path:rel ~md:edited_md
+  in
+  let draft_after = Option.get (Doc.get_block doc_edited draft_before.id) in
+  Alcotest.(check bool) "agent edit preserves block_id and updates TODO -> DONE"
+    true (Doc.contains_ci ~needle:"DONE Draft section 3" draft_after.content);
+  Alcotest.(check int) "agent edit preserves pomo_done count"
+    draft_before.pomo_done draft_after.pomo_done;
+  let all_edited_ids =
+    Doc.subtree_ids doc_edited
+      (Option.get (Doc.get_page doc_edited todos_page.id)).children
+  in
+  let has_agent_task =
+    List.exists
+      (fun bid ->
+        match Doc.get_block doc_edited bid with
+        | Some b -> Doc.contains_ci ~needle:"Agent-added task" b.content
+        | None -> false)
+      all_edited_ids
+  in
+  Alcotest.(check bool) "agent-added task appears in Deep Work" true has_agent_task;
+
+  (* 3. Creating a brand-new daily note file creates a Daily page *)
+  let doc_new_daily =
+    Markdown.reconcile_page_md ~now:(now +. 30.0) doc_edited
+      ~rel_path:"daily/2026-12-01.md" ~md:"- TODO First December task\n"
+  in
+  let dec_page = Doc.get_page doc_new_daily (Id.daily_page_id "2026-12-01") in
+  Alcotest.(check bool) "new daily markdown creates Daily page" true
+    (match dec_page with Some { kind = Doc.Daily "2026-12-01"; _ } -> true | _ -> false)
+
 let () =
   Alcotest.run "cocyrus_core"
     [
@@ -298,4 +383,5 @@ let () =
       ("ops", [ Alcotest.test_case "outliner operations & drag-drop" `Quick test_outliner_ops ]);
       ("queries", [ Alcotest.test_case "general live query embeds" `Quick test_queries ]);
       ("codec", [ Alcotest.test_case "json roundtrip" `Quick test_codec_roundtrip ]);
+      ("markdown", [ Alcotest.test_case "bidirectional markdown sync" `Quick test_markdown_sync ]);
     ]

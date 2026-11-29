@@ -1,0 +1,32 @@
+import { next as Automerge } from "@automerge/automerge";
+import { Repo } from "@automerge/automerge-repo";
+import { NodeFSStorageAdapter } from "@automerge/automerge-repo-storage-nodefs";
+import { NodeWSServerAdapter } from "@automerge/automerge-repo-network-websocket";
+import { WebSocketServer } from "ws";
+import chokidar from "chokidar";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import * as http from "node:http";
+import * as os from "node:os";
+import { execFile } from "node:child_process";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(here, "..");
+
+globalThis.AutomergeVendor = { Automerge, Repo };
+globalThis.CocyrusNodeDeps = {
+  repoRoot,
+  NodeFSStorageAdapter,
+  NodeWSServerAdapter,
+  WebSocketServer,
+  chokidar,
+  fs,
+  path,
+  http,
+  os,
+  execFile,
+};
+
+createRequire(import.meta.url)("./daemon.bc.js");

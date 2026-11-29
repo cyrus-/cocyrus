@@ -186,10 +186,16 @@ let render_left_rail (st : State.t) dispatch =
     append rail spacer;
 
     let footer = div ~cls:"rail-footer" () in
+    let dot_cls, sync_txt =
+      match st.sync_status with
+      | Storage.Dev_local -> ("sync-dot is-dev", "Dev Sandbox · localStorage")
+      | Storage.Prod_connecting -> ("sync-dot is-connecting", "Automerge · Connecting…")
+      | Storage.Prod_synced -> ("sync-dot is-synced", "Automerge · Live")
+      | Storage.Prod_offline _ -> ("sync-dot is-offline", "Automerge · Offline")
+    in
     let sync_note = div ~cls:"rail-sync-pill" () in
-    append sync_note (span ~cls:"sync-dot" ());
-    append sync_note
-      (span ~cls:"sync-label" ~txt:"Local · Automerge-ready" ());
+    append sync_note (span ~cls:dot_cls ());
+    append sync_note (span ~cls:"sync-label" ~txt:sync_txt ());
     append footer sync_note;
 
     let tools = div ~cls:"rail-footer-tools" () in

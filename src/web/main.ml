@@ -1480,17 +1480,99 @@ let boot () =
                 show_toast "Imported cocyrus graph"
             | Error err -> show_toast ("Import failed: " ^ err))
     | State.Reset_demo ->
-        State.push_undo st;
-        let fresh = Seed.create_initial_doc ~today:st.today ~now:(now_ms ()) in
-        st.doc <- fresh;
-        let today_pid = State.current_today_page_id st in
-        st.main_view <- State.Page_view { page_id = today_pid; zoom_block_id = None };
-        st.right_tabs <- [ st.doc.settings.backlog_page_id ];
-        st.right_active_tab <- st.doc.settings.backlog_page_id;
-        st.focused <- None;
-        st.selection <- None;
-        save_and_render ();
-        show_toast "Reset to fresh demo workspace"
+        let ok =
+          match st.sync_status with
+          | Storage.Dev_local -> true
+          | _ ->
+              Js.to_bool
+                (win##confirm
+                   (Js.string
+                      "Reset your synced cocyrus workspace to demo data? (You can still Undo or recover from ~/cocyrus-data/backups.)"))
+        in
+        if ok then (
+          State.push_undo st;
+          let fresh = Seed.create_initial_doc ~today:st.today ~now:(now_ms ()) in
+          st.doc <- fresh;
+          let today_pid = State.current_today_page_id st in
+          st.main_view <- State.Page_view { page_id = today_pid; zoom_block_id = None };
+          st.right_tabs <- [ st.doc.settings.backlog_page_id ];
+          st.right_active_tab <- st.doc.settings.backlog_page_id;
+          st.focused <- None;
+          st.selection <- None;
+          save_and_render ();
+          show_toast "Reset to fresh demo workspace")
+    | State.Sync_remote_doc remote_doc ->
+        (* Preserve current caret offset if user is actively editing a surviving block *)
+        let preserved_focus =
+          match st.focused with
+          | None -> None
+          | Some f -> (
+              match Doc.get_block remote_doc f.block_id with
+              | None -> None
+              | Some _ ->
+                  let caret : State.caret_pos =
+                    match Js.Opt.to_option doc##.activeElement with
+                    | Some el -> (
+                        match f.mode with
+                        | State.Wysiwyg ->
+                            let off, _, _, _, _ = get_editable_caret_info el in
+                            `Pos off
+                        | State.Raw -> (
+                            match Js.Opt.to_option (Dom_html.CoerceTo.textarea el) with
+                            | Some ta -> `Pos (fst (get_caret ta))
+                            | None -> `End))
+                    | None -> `End
+                  in
+                  Some { f with caret })
+        in
+        let synced_doc, created_today =
+          let today_pid = State.current_today_page_id st in
+          if Option.is_some (Doc.get_page remote_doc today_pid) then
+            (remote_doc, false)
+          else
+            let d, _ = Ops.ensure_daily_page ~now:(now_ms ()) remote_doc st.today in
+            (d, true)
+        in
+        st.doc <- synced_doc;
+        (* Ensure active views still point to valid pages *)
+        (match st.main_view with
+        | State.Page_view { page_id; zoom_block_id } ->
+            if Option.is_none (Doc.get_page st.doc page_id) then
+              st.main_view <-
+                State.Page_view
+                  { page_id = State.current_today_page_id st; zoom_block_id = None }
+            else
+              let valid_zoom =
+                match zoom_block_id with
+                | Some z when Option.is_some (Doc.get_block st.doc z) -> Some z
+                | _ -> None
+              in
+              st.main_view <-
+                State.Page_view { page_id; zoom_block_id = valid_zoom }
+        | _ -> ());
+        let todos_id = st.doc.settings.backlog_page_id in
+        let valid_tabs =
+          List.filter (fun pid -> Option.is_some (Doc.get_page st.doc pid)) st.right_tabs
+        in
+        st.right_tabs <-
+          (if List.mem todos_id valid_tabs then valid_tabs
+           else if Option.is_some (Doc.get_page st.doc todos_id) then
+             todos_id :: valid_tabs
+           else valid_tabs);
+        if Option.is_none (Doc.get_page st.doc st.right_active_tab) then
+          st.right_active_tab <- todos_id;
+        st.focused <- preserved_focus;
+        st.needs_undo_checkpoint <- true;
+        if created_today then Storage.save_doc st.doc;
+        render_all ()
+    | State.Sync_status_changed mode ->
+        st.sync_status <- mode;
+        render_topbar ()
+    | State.Trigger_backup ->
+        show_toast "Backing up…";
+        Storage.trigger_backup_now (function
+          | Ok msg -> show_toast msg
+          | Error err -> show_toast ("Backup error: " ^ err))
   in
 
   (* Install Roam-style drag-across-blocks multi-selection listeners *)
@@ -1648,7 +1730,13 @@ let boot () =
               else Pomo_bar.update_live_tick_dom st)))
        (Js.number_of_float 1000.0));
 
-  render_all ()
+  render_all ();
+
+  (* Connect to local Automerge sync daemon if served from daily-driver port,
+     or stay safely isolated in localStorage Dev sandbox otherwise. *)
+  Storage.init_sync
+    ~on_doc:(fun d -> dispatch (State.Sync_remote_doc d))
+    ~on_status:(fun s -> dispatch (State.Sync_status_changed s))
 
 let () =
   Dom_html.window##.onload :=

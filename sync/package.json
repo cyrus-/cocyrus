@@ -1,0 +1,22 @@
+{
+  "name": "cocyrus-sync",
+  "version": "0.1.0",
+  "private": true,
+  "description": "External Automerge + Node runtime dependencies for the OCaml / js_of_ocaml cocyrus sync & daemon",
+  "scripts": {
+    "build-vendor": "node build_vendor.mjs",
+    "start": "node run_daemon.mjs"
+  },
+  "dependencies": {
+    "@automerge/automerge": "^2.2.8",
+    "@automerge/automerge-repo": "^1.2.1",
+    "@automerge/automerge-repo-network-websocket": "^1.2.1",
+    "@automerge/automerge-repo-storage-indexeddb": "^1.2.1",
+    "@automerge/automerge-repo-storage-nodefs": "^1.2.1",
+    "chokidar": "^4.0.3",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.2"
+  }
+}

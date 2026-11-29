@@ -229,6 +229,57 @@ button {
   flex-shrink: 0;
 }
 
+.sync-dev-badge {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  padding: 1px 4px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.sync-dot-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  background: transparent;
+  border-radius: var(--radius-xs);
+  padding: 0;
+}
+
+.sync-dot-btn:hover {
+  background: var(--bg-subtle);
+}
+
+.sync-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+.sync-dot-btn.is-synced .sync-dot {
+  background: var(--green);
+  box-shadow: 0 0 0 2px var(--green-soft);
+}
+
+.sync-dot-btn.is-connecting .sync-dot {
+  background: var(--link);
+  opacity: 0.7;
+}
+
+.sync-dot-btn.is-offline .sync-dot {
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
 .topbar-center {
   flex: 1;
   min-width: 0;
@@ -1306,6 +1357,7 @@ button {
   line-height: 1.4;
   white-space: pre-wrap;
   word-break: break-word;
+  cursor: text;
 }
 
 .block-wysiwyg-wrap.is-h1 {
@@ -1520,6 +1572,8 @@ button {
   cursor: pointer;
   line-height: 1.45;
   text-decoration: none !important;
+  user-select: none;
+  -webkit-user-select: none;
   transition: all 0.12s ease;
 }
 
@@ -1570,6 +1624,7 @@ button {
   gap: 2px;
   margin-left: 4px;
   opacity: 0;
+  pointer-events: none;
   transition: opacity 0.1s;
   flex-shrink: 0;
 }
@@ -1578,6 +1633,12 @@ button {
 .block-node.is-editing > .block-row .block-actions,
 .block-actions.has-pinned-pill {
   opacity: 1;
+}
+
+.block-row:hover .block-actions button,
+.block-node.is-editing > .block-row .block-actions button,
+.block-actions.has-pinned-pill .block-action-pill {
+  pointer-events: auto;
 }
 
 .block-actions.has-pinned-pill .block-action-icon {
@@ -1872,11 +1933,16 @@ button {
   gap: 2px;
   flex-shrink: 0;
   opacity: 0;
+  pointer-events: none;
   transition: opacity 0.1s;
 }
 
 .query-result-row:hover .query-result-actions {
   opacity: 1;
+}
+
+.query-result-row:hover .query-result-actions button {
+  pointer-events: auto;
 }
 
 .query-src-link {

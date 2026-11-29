@@ -171,6 +171,17 @@ let pending_blur :
     (State.pane_id * Doc.block_id option * Doc.block_id) option ref =
   ref None
 
+(* Active right-margin click-drag inside an open WYSIWYG editor *)
+let active_margin_drag : Dom_html.element Js.t option ref = ref None
+
+(* Tracks recent right-margin clicks so double-click in the right margin
+   (even across resting -> WYSIWYG DOM swap) reliably selects the entire item. *)
+let last_margin_click :
+    (State.pane_id * Doc.block_id option * Doc.block_id * float * float * float)
+    option
+    ref =
+  ref None
+
 let list_dom_rows ~pane ~embed_host : (Doc.block_id * Dom_html.element Js.t) list =
   let sel =
     Printf.sprintf {|.block-row[data-sel-pane="%s"][data-sel-host="%s"]|}
@@ -340,23 +351,31 @@ let install_drag_select_listeners (st : State.t) dispatch =
     (Dom_html.addEventListener win Dom_html.Event.blur
        (Dom_html.handler (fun _ ->
             pointer_is_down := false;
+            active_margin_drag := None;
             Js._true))
        Js._false);
 
   ignore
     (Dom_html.addEventListener doc Dom_html.Event.mousemove
        (Dom_html.handler (fun ev ->
-            match !active_sel_drag with
-            | None -> Js._true
-            | Some d ->
-                let buttons : int = Js.Unsafe.get ev (Js.string "buttons") in
-                if buttons land 1 = 0 then (
+            let buttons : int = Js.Unsafe.get ev (Js.string "buttons") in
+            if buttons land 1 = 0 then (
+              active_margin_drag := None;
+              (match !active_sel_drag with
+              | Some _ ->
                   doc##.body##removeAttribute (Js.string "data-block-selecting");
-                  active_sel_drag := None;
-                  Js._true)
-                else
-                  let cx = Js.float_of_number ev##.clientX in
-                  let cy = Js.float_of_number ev##.clientY in
+                  active_sel_drag := None
+              | None -> ());
+              Js._true)
+            else
+              let cx = Js.float_of_number ev##.clientX in
+              let cy = Js.float_of_number ev##.clientY in
+              (match !active_sel_drag with
+              | None -> (
+                  match !active_margin_drag with
+                  | Some ed -> Dom_util.extend_selection_to_point ed cx cy
+                  | None -> ())
+              | Some d -> (
                   let dx = cx -. d.start_x in
                   let dy = cy -. d.start_y in
                   let dist = Float.sqrt ((dx *. dx) +. (dy *. dy)) in
@@ -365,10 +384,11 @@ let install_drag_select_listeners (st : State.t) dispatch =
                     list_dom_rows ~pane:d.pane ~embed_host:d.embed_host
                   in
                   match hit_test_row_by_y rows cy with
-                  | None -> Js._true
+                  | None -> ()
                   | Some cur_id ->
                       if (not d.started_multi) && cur_id <> d.anchor_id then (
                         d.started_multi <- true;
+                        active_margin_drag := None;
                         suppress_next_click := true;
                         pending_blur := None;
                         (* Blur any active editor (textarea or contenteditable) cleanly *)
@@ -390,14 +410,19 @@ let install_drag_select_listeners (st : State.t) dispatch =
                         in
                         d.last_head <- cur_id;
                         d.last_ids <- range_ids;
-                        apply_dom_selection_highlight rows range_ids);
-                      Js._true))
+                        apply_dom_selection_highlight rows range_ids)
+                      else
+                        match !active_margin_drag with
+                        | Some ed -> Dom_util.extend_selection_to_point ed cx cy
+                        | None -> ()));
+              Js._true))
        Js._false);
 
   ignore
     (Dom_html.addEventListener doc Dom_html.Event.mouseup
        (Dom_html.handler (fun _ ->
             pointer_is_down := false;
+            active_margin_drag := None;
             (match !active_sel_drag with
             | None -> ()
             | Some d ->
@@ -423,7 +448,45 @@ let install_drag_select_listeners (st : State.t) dispatch =
                             anchor_id = d.anchor_id;
                             head_id = d.last_head;
                             block_ids = d.last_ids;
-                          }))));
+                          })))
+                else if
+                  d.max_drag_px > 5.0 && Dom_util.browser_selection_non_empty ()
+                then
+                  let already_focused =
+                    match st.focused with
+                    | Some f ->
+                        f.pane = d.pane && f.embed_host = d.embed_host
+                        && f.block_id = d.anchor_id
+                    | None -> false
+                  in
+                  if not already_focused then
+                    let sel_css =
+                      Printf.sprintf
+                        {|.block-row[data-sel-pane="%s"][data-sel-host="%s"][data-sel-block="%s"] .block-rich-text|}
+                        (pane_attr d.pane) (host_attr d.embed_host) d.anchor_id
+                    in
+                    match Js.Opt.to_option (doc##querySelector (Js.string sel_css)) with
+                    | None -> ()
+                    | Some rich_el -> (
+                        match Dom_util.get_selection_offsets_in rich_el with
+                        | Some (s_off, e_off) when e_off > s_off ->
+                            pending_blur := None;
+                            suppress_next_click := true;
+                            ignore
+                              (win##setTimeout
+                                 (Js.wrap_callback (fun () ->
+                                      suppress_next_click := false))
+                                 (Js.number_of_float 0.0));
+                            dispatch
+                              (State.Focus_block
+                                 {
+                                   pane = d.pane;
+                                   embed_host = d.embed_host;
+                                   block_id = d.anchor_id;
+                                   mode = State.Wysiwyg;
+                                   caret = `Range (s_off, e_off);
+                                 })
+                        | _ -> ()));
             (* Flush any deferred blur AFTER the browser delivers the click event
                (so Focus_block / button onclick runs first on the very first click). *)
             (match !pending_blur with
@@ -1252,37 +1315,53 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
             Js._true))
        Js._false);
 
-  (* Clicking whitespace inside the active WYSIWYG wrapper (to the right of text)
-     keeps focus inside [ed] and places the caret at the end instead of blurring. *)
-  wrap##.onmousedown :=
-    Dom_html.handler (fun ev ->
-        if ev##.button <> 0 then Js._true
-        else
-          let inside_ed_or_btn =
-            match Js.Opt.to_option ev##.target with
-            | None -> false
-            | Some tgt ->
-                let in_ed : bool =
-                  Js.to_bool
-                    (Js.Unsafe.meth_call ed "contains" [| Js.Unsafe.inject tgt |])
-                in
-                let in_btn =
-                  match Js.Opt.to_option (Dom_html.CoerceTo.element tgt) with
-                  | Some el -> Js.Opt.test (el##closest (Js.string "button, .inline-pomo"))
-                  | None -> false
-                in
-                in_ed || in_btn
-          in
-          if inside_ed_or_btn then Js._true
-          else (
-            Dom.preventDefault ev;
-            focus_no_scroll ed;
-            let cx = Js.float_of_number ev##.clientX in
-            let rect = ed##getBoundingClientRect in
-            if cx <= Js.to_float rect##.left +. 2.0 then
-              place_caret_in_editable ed 0
-            else place_caret_end_editable ed;
-            Js._false));
+  (* Click, click-drag, and double-click in the right margin past the end of
+     an active WYSIWYG item: single-click/drag starts live text selection from
+     the line end, and double-click selects the entire item. *)
+  let handle_margin_mousedown (ev : Dom_html.mouseEvent Js.t) =
+    if ev##.button <> 0 || Js.to_bool ev##.shiftKey then Js._true
+    else
+      let inside_ed_or_interactive =
+        match Js.Opt.to_option ev##.target with
+        | None -> false
+        | Some tgt ->
+            let in_ed : bool =
+              Js.to_bool
+                (Js.Unsafe.meth_call ed "contains" [| Js.Unsafe.inject tgt |])
+            in
+            in_ed || target_is_interactive ev
+      in
+      if inside_ed_or_interactive then Js._true
+      else (
+        Dom.preventDefault ev;
+        focus_no_scroll ed;
+        let cx = Js.float_of_number ev##.clientX in
+        let cy = Js.float_of_number ev##.clientY in
+        let detail : int = Js.Unsafe.get ev (Js.string "detail") in
+        let now = now_ms () in
+        let is_dbl =
+          detail >= 2
+          ||
+          match !last_margin_click with
+          | Some (p, eh, bid, ts, lx, ly) ->
+              p = opts.pane && eh = embed_host && bid = blk.id
+              && now -. ts < 450.0
+              && Float.abs (cx -. lx) < 12.0
+              && Float.abs (cy -. ly) < 12.0
+          | None -> false
+        in
+        if is_dbl then (
+          last_margin_click := None;
+          active_margin_drag := None;
+          select_all_in_editable ed)
+        else (
+          last_margin_click :=
+            Some (opts.pane, embed_host, blk.id, now, cx, cy);
+          place_caret_near_point_editable ed cx cy;
+          active_margin_drag := Some ed);
+        Js._false)
+  in
+  wrap##.onmousedown := Dom_html.handler handle_margin_mousedown;
 
   append wrap ed;
   let pomo_mins_opt =
@@ -1298,7 +1377,7 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
       if parts.body <> "" then append wrap (text " ");
       append wrap (Render_inline.render_pomo_widget st dispatch blk mins)
   | None -> ());
-  wrap
+  (wrap, handle_margin_mousedown)
 
 let attach_drag_and_drop (st : State.t) dispatch
     (node_el : Dom_html.divElement Js.t) (row : Dom_html.divElement Js.t)
@@ -1551,37 +1630,61 @@ let rec render_embedded_node (st : State.t) dispatch (opts : pane_opts)
         (render_editor st dispatch opts ~embed_host:(Some query_blk_id)
            ~nav_page_id:source_page.id src)
   | Some State.Wysiwyg ->
-      append body_wrap
-        (render_wysiwyg_editor st dispatch opts ~embed_host:(Some query_blk_id)
-           ~nav_page_id:source_page.id src)
+      let wrap, on_margin_md =
+        render_wysiwyg_editor st dispatch opts ~embed_host:(Some query_blk_id)
+          ~nav_page_id:source_page.id src
+      in
+      append body_wrap wrap;
+      ignore
+        (Dom_html.addEventListener row Dom_html.Event.mousedown
+           (Dom_html.handler (fun ev ->
+                let in_wrap =
+                  match Js.Opt.to_option ev##.target with
+                  | Some tgt ->
+                      Js.to_bool
+                        (Js.Unsafe.meth_call wrap "contains"
+                           [| Js.Unsafe.inject tgt |])
+                  | None -> false
+                in
+                if in_wrap then Js._true else on_margin_md ev))
+           Js._false)
   | None ->
       let display =
         Render_inline.render_block_display ~show_checkbox:false st dispatch
           ~pane:opts.pane src
       in
-      display##.onclick :=
-        Dom_html.handler (fun ev ->
-            Dom_html.stopPropagation ev;
-            if
-              !suppress_next_click
-              || (!last_pointer_drag_px > 5.0
-                  && Dom_util.browser_selection_non_empty ())
-            then Js._false
-            else (
-              pending_blur := None;
-              let r = display##getBoundingClientRect in
-              let dx = Js.float_of_number ev##.clientX -. Js.to_float r##.left in
-              let dy = Js.float_of_number ev##.clientY -. Js.to_float r##.top in
-              dispatch
-                (State.Focus_block
-                   {
-                     pane = opts.pane;
-                     embed_host = Some query_blk_id;
-                     block_id = src.id;
-                     mode = State.Wysiwyg;
-                     caret = `Point (dx, dy);
-                   });
-              Js._false));
+      let handle_resting_click ev =
+        if target_is_interactive ev then Js._true
+        else (
+          Dom_html.stopPropagation ev;
+          if
+            !suppress_next_click
+            || (!last_pointer_drag_px > 5.0
+                && Dom_util.browser_selection_non_empty ())
+          then Js._false
+          else (
+            pending_blur := None;
+            let cx = Js.float_of_number ev##.clientX in
+            let cy = Js.float_of_number ev##.clientY in
+            if is_point_past_text_end display cx cy then
+              last_margin_click :=
+                Some (opts.pane, Some query_blk_id, src.id, now_ms (), cx, cy)
+            else last_margin_click := None;
+            let r = display##getBoundingClientRect in
+            let dx = cx -. Js.to_float r##.left in
+            let dy = cy -. Js.to_float r##.top in
+            dispatch
+              (State.Focus_block
+                 {
+                   pane = opts.pane;
+                   embed_host = Some query_blk_id;
+                   block_id = src.id;
+                   mode = State.Wysiwyg;
+                   caret = `Point (dx, dy);
+                 });
+            Js._false))
+      in
+      row##.onclick := Dom_html.handler handle_resting_click;
       append body_wrap display);
   append row body_wrap;
 
@@ -1909,9 +2012,24 @@ let rec render_block_node (st : State.t) dispatch (opts : pane_opts) ~depth
         (render_editor st dispatch opts ~embed_host:None ~nav_page_id:opts.page_id
            blk)
   | Some State.Wysiwyg ->
-      append body_wrap
-        (render_wysiwyg_editor st dispatch opts ~embed_host:None
-           ~nav_page_id:opts.page_id blk)
+      let wrap, on_margin_md =
+        render_wysiwyg_editor st dispatch opts ~embed_host:None
+          ~nav_page_id:opts.page_id blk
+      in
+      append body_wrap wrap;
+      ignore
+        (Dom_html.addEventListener row Dom_html.Event.mousedown
+           (Dom_html.handler (fun ev ->
+                let in_wrap =
+                  match Js.Opt.to_option ev##.target with
+                  | Some tgt ->
+                      Js.to_bool
+                        (Js.Unsafe.meth_call wrap "contains"
+                           [| Js.Unsafe.inject tgt |])
+                  | None -> false
+                in
+                if in_wrap then Js._true else on_margin_md ev))
+           Js._false)
   | None -> (
       match Query.parse_block blk.content with
       | Some q ->
@@ -1936,29 +2054,38 @@ let rec render_block_node (st : State.t) dispatch (opts : pane_opts) ~depth
             Render_inline.render_block_display ~show_checkbox:false st dispatch
               ~pane:opts.pane blk
           in
-          display##.onclick :=
-            Dom_html.handler (fun ev ->
-                Dom_html.stopPropagation ev;
-                if
-                  !suppress_next_click
-                  || (!last_pointer_drag_px > 5.0
-                      && Dom_util.browser_selection_non_empty ())
-                then Js._false
-                else (
-                  pending_blur := None;
-                  let r = display##getBoundingClientRect in
-                  let dx = Js.float_of_number ev##.clientX -. Js.to_float r##.left in
-                  let dy = Js.float_of_number ev##.clientY -. Js.to_float r##.top in
-                  dispatch
-                    (State.Focus_block
-                       {
-                         pane = opts.pane;
-                         embed_host = None;
-                         block_id = blk.id;
-                         mode = State.Wysiwyg;
-                         caret = `Point (dx, dy);
-                       });
-                  Js._false));
+          let handle_resting_click ev =
+            if target_is_interactive ev then Js._true
+            else (
+              Dom_html.stopPropagation ev;
+              if
+                !suppress_next_click
+                || (!last_pointer_drag_px > 5.0
+                    && Dom_util.browser_selection_non_empty ())
+              then Js._false
+              else (
+                pending_blur := None;
+                let cx = Js.float_of_number ev##.clientX in
+                let cy = Js.float_of_number ev##.clientY in
+                if is_point_past_text_end display cx cy then
+                  last_margin_click :=
+                    Some (opts.pane, None, blk.id, now_ms (), cx, cy)
+                else last_margin_click := None;
+                let r = display##getBoundingClientRect in
+                let dx = cx -. Js.to_float r##.left in
+                let dy = cy -. Js.to_float r##.top in
+                dispatch
+                  (State.Focus_block
+                     {
+                       pane = opts.pane;
+                       embed_host = None;
+                       block_id = blk.id;
+                       mode = State.Wysiwyg;
+                       caret = `Point (dx, dy);
+                     });
+                Js._false))
+          in
+          row##.onclick := Dom_html.handler handle_resting_click;
           append body_wrap display));
   append row body_wrap;
 
@@ -2149,6 +2276,7 @@ let restore_focus (st : State.t) =
                     | `Start -> 0
                     | `End | `Point _ -> len
                     | `Pos p -> max 0 (min len p)
+                    | `Range (_, e) -> max 0 (min len e)
                   in
                   set_caret ta pos))
       | State.Wysiwyg -> (
@@ -2165,6 +2293,7 @@ let restore_focus (st : State.t) =
               | `Start -> place_caret_in_editable el 0
               | `End -> place_caret_end_editable el
               | `Pos p -> place_caret_in_editable el p
+              | `Range (s, e) -> select_range_in_editable el s e
               | `Point (dx, dy) ->
                   (* Resolve click point relative to the block wrapper so even if a
                      previously-focused raw block above collapsed in height, the caret

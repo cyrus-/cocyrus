@@ -1,0 +1,14 @@
+(executable
+ (name daemon_main)
+ (modes js)
+ (libraries cocyrus.core cocyrus.sync js_of_ocaml yojson)
+ (preprocess
+  (pps js_of_ocaml-ppx)))
+
+(rule
+ (targets daemon.bc.js)
+ (deps daemon_main.bc.js)
+ (mode
+  (promote (until-clean) (into ../../sync)))
+ (action
+  (copy %{deps} %{targets})))

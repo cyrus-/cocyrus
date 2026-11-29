@@ -105,6 +105,48 @@ let render (st : State.t) dispatch =
         Js._false);
   append undo_btn (svg_icon ~cls:"icon-sm" Icons.undo);
   append left undo_btn;
+
+  (* Subtle sync / environment indicator (Prod Automerge sync dot vs Dev sandbox badge) *)
+  (match st.sync_status with
+  | Storage.Dev_local ->
+      let dev_badge =
+        span ~cls:"sync-dev-badge" ~txt:"DEV" ()
+      in
+      dev_badge##.title :=
+        Js.string "Dev sandbox (localStorage only — isolated from ~/cocyrus-data)";
+      append left dev_badge
+  | Storage.Prod_connecting ->
+      let sync_btn =
+        btn ~cls:"sync-dot-btn is-connecting"
+          ~title:"Connecting to local Automerge sync daemon…"
+          ~on_click:(fun _ -> ())
+          ()
+      in
+      append sync_btn (span ~cls:"sync-dot" ());
+      append left sync_btn
+  | Storage.Prod_synced ->
+      let sync_btn =
+        btn ~cls:"sync-dot-btn is-synced"
+          ~title:"Synced via Automerge · ~/cocyrus-data · Click to backup & push now"
+          ~on_click:(fun _ -> dispatch State.Trigger_backup)
+          ()
+      in
+      sync_btn##.onmousedown :=
+        Dom_html.handler (fun ev ->
+            Dom.preventDefault ev;
+            Js._false);
+      append sync_btn (span ~cls:"sync-dot" ());
+      append left sync_btn
+  | Storage.Prod_offline err ->
+      let sync_btn =
+        btn ~cls:"sync-dot-btn is-offline"
+          ~title:("Offline (saving locally in IndexedDB) · " ^ err)
+          ~on_click:(fun _ -> dispatch State.Trigger_backup)
+          ()
+      in
+      append sync_btn (span ~cls:"sync-dot" ());
+      append left sync_btn);
+
   append bar left;
 
   (* Center section: Pomodoro Focus Dock *)

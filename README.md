@@ -1,8 +1,6 @@
 # cocyrus
 
-A local-first personal outliner built in **OCaml / `js_of_ocaml`**, designed around a daily dashboard, integrated Pomodoro timers, and a zero-scroll split-pane workflow for long-term todos.
-
-Built as Phase 1 (local-first, `localStorage` + JSON export/import) with a CRDT-ready data model designed to plug in **Automerge** for multi-device sync in Phase 2.
+A local-first personal outliner built in **OCaml / `js_of_ocaml`**, designed around a daily dashboard, integrated Pomodoro timers, a zero-scroll split-pane workflow for long-term todos, **Automerge CRDT persistence**, a **live bidirectional Markdown mirror** for AI agents and text editors, and automated private GitHub backups.
 
 ---
 
@@ -23,31 +21,127 @@ Built as Phase 1 (local-first, `localStorage` + JSON export/import) with a CRDT-
   - Put `{{pomo:25}}` (or `{{pomo:15}}`, `{{pomo:50}}`, `{{[[POMO]]}}`) in any block, type `/pomo`, or click the hover timer icon on any block.
   - Persistent top **Pomodoro Focus Dock** with circular progress ring, `Focus / Short Break / Long Break` modes, `+5m`, Reset, Finish & Log, browser tab countdown (`24:37 · Task — cocyrus`), and a gentle synthesized Web Audio chime (with mute toggle).
   - Tracks completed pomodoros (`×N`) per block and per day.
+- **Automerge CRDT Sync, Bidirectional Markdown Mirror & Automatic Backups**
+  - **100% OCaml Sync Daemon (`js_of_ocaml` → Node.js)**: only ~73 lines of JS glue expose external npm packages (`@automerge/*`, `ws`, `chokidar`); all CRDT diffing, Markdown parsing/reconciliation, HTTP/WebSocket serving, and backup logic are written in OCaml.
+  - **Bidirectional Filesystem Mirror (`~/cocyrus-data/pages/**/*.md`)**: every page is mirrored as clean 2-space indented Markdown (no inline ID comments). Local AI agents and editors can read or edit `Long-Term Todos.md` or `daily/YYYY-MM-DD.md` directly and changes sync live into Automerge and open browser tabs (~300ms) while preserving block IDs and Pomodoro history.
+  - **Defense-in-Depth Persistence**: browser IndexedDB cache + daemon Automerge NodeFS store (`crdt/`) + atomic `snapshot.json` + daily rolling `.automerge` & `.json` backups (`backups/`) + periodic auto-commit & push to your own private GitHub backup repo.
+  - **Strict Dev vs. Daily-Driver Isolation**: your daily-driver runs from an isolated deployed release bundle (`~/.cocyrus/{app,daemon}`) on `http://localhost:4242` backed by `~/cocyrus-data`, while `make serve` runs a dev sandbox on `http://localhost:8765` backed by isolated `localStorage` so experiments can never corrupt your real notes.
 - **Roam & Logseq-Inspired Outliner**
   - **WYSIWYG-by-Default Editing + Right-Click Raw Mode**: left-clicking any block (including live-embedded query items) edits seamlessly inline while keeping checkboxes, heading styles, live Pomodoro pills, hidden `#today`, and formatted links/text rendered cleanly; **right-click** any block (or press `⌘E`) to drop into raw Markdown/Roam syntax editing whenever you want full control.
   - **Drag & Drop & Multi-Block Selection**: drag any bullet dot (or TODO checkbox handle) to reorder or nest blocks within a page or across panes; drag-select across block boundaries (or `Shift+↑/↓`) to multi-select items for batch TODO toggling, `#today`, indent/outdent, copy, or delete.
-  - Bullet zooming (click any bullet dot + breadcrumb trail to zoom back out), collapsible subtrees, `[[Wiki Links]]`, `#tags`, `((block refs))`, **Linked References (Backlinks)** on every page, `⌘K` Quick Switcher & full-graph search, Undo/Redo, Warm Paper Light & Pine-Teal Dark themes, and JSON / Markdown export.
+  - Bullet zooming, collapsible subtrees, `[[Wiki Links]]`, `#tags`, `((block refs))`, **Linked References (Backlinks)**, `⌘K` Quick Switcher & full-graph search, Undo/Redo, Warm Paper Light & Pine-Teal Dark themes, and JSON / Markdown export.
 
 ---
 
-## Quick Start
+## Prerequisites
 
-Requires an opam switch with `ocaml >= 5.1`, `dune`, `js_of_ocaml`, `js_of_ocaml-ppx`, `yojson`, and `alcotest` (e.g., your `hazel-jsoo6` switch).
+- **OCaml / opam**: `ocaml >= 5.1`, `dune`, `js_of_ocaml`, `js_of_ocaml-ppx`, `yojson`, `alcotest`
+- **Node.js**: `>= 20` (for bundling the Automerge WASM vendor module and running the local sync daemon)
+
+---
+
+## Quick Start (Daily Driver on macOS or Linux)
+
+### 1. Build, deploy, and install auto-start service (survives reboots)
 
 ```bash
-# Run core unit tests (pure OCaml, runs natively)
-make test
+git clone https://github.com/cyrus-/cocyrus.git
+cd cocyrus
 
-# Build the js_of_ocaml app (generates web/cocyrus.js)
-make build
-# Or minified release build:
-make release
-
-# Serve locally at http://localhost:8765
-make serve
+# Builds release bundle, runs OCaml test suite, copies stable app + daemon
+# to ~/.cocyrus/, and installs a macOS launchd LaunchAgent (or Linux systemd --user unit)
+make install-service
 ```
 
-Then open [http://localhost:8765](http://localhost:8765).
+Open **[http://localhost:4242](http://localhost:4242)** — your daily driver is now running automatically on login/reboot, storing data in `~/cocyrus-data/`.
+
+### 2. Connect a private GitHub backup repository (recommended)
+
+The daemon automatically initializes a git repository in `~/cocyrus-data/` (tracking clean `pages/**/*.md`, `snapshot.json`, and `AGENTS.md` while ignoring machine-local `crdt/` and `backups/`). Point `origin` at your own **private** repo:
+
+```bash
+# Example using GitHub CLI (creates a PRIVATE repo under your account)
+gh repo create cocyrus-data --private
+
+cd ~/cocyrus-data
+git remote add origin git@github.com:<your-username>/cocyrus-data.git
+make backup-now
+```
+
+From then on, the daemon auto-commits local changes every 5 minutes and auto-pushes to `origin/main` every 15 minutes (or immediately whenever you click the green sync dot in the topbar or run `make backup-now`).
+
+### 3. Setting up on a new machine (disaster recovery / migration)
+
+Clone your private data repo into `~/cocyrus-data` **before** starting the service:
+
+```bash
+git clone git@github.com:<your-username>/cocyrus-data.git ~/cocyrus-data
+git clone https://github.com/cyrus-/cocyrus.git ~/cocyrus
+cd ~/cocyrus
+make install-service
+```
+
+Because `crdt/` is absent on the new machine, the daemon automatically hydrates a fresh Automerge CRDT store from `~/cocyrus-data/snapshot.json` (or directly from `~/cocyrus-data/pages/**/*.md` if `snapshot.json` isn't present), preserving all pages, blocks, and Pomodoro counts.
+
+---
+
+## Development Workflow (Safe Sandbox vs. Daily Driver)
+
+```bash
+# Run pure OCaml unit tests (core + Markdown bidirectional reconciler)
+make test
+
+# Start the isolated DEV sandbox at http://localhost:8765
+# Uses browser localStorage ONLY — shows a "DEV" badge and cannot touch ~/cocyrus-data
+make serve
+
+# When you're happy with changes and want to update your daily driver (~/.cocyrus):
+# Runs release build + unit tests, deploys to ~/.cocyrus, and restarts the background daemon
+make deploy-local
+
+# Manual immediate backup & git push
+make backup-now
+
+# Import an exported cocyrus JSON file into the running daemon (saves a pre-import backup first)
+make import-snapshot FILE=/path/to/cocyrus-export.json
+
+# Stop and remove the OS auto-start service (does NOT delete ~/cocyrus-data)
+make uninstall-service
+```
+
+### Configuration Environment Variables
+
+All paths and intervals are configurable (override in your shell or before running `make install-service`):
+
+| Variable | Default | Description |
+|---|---|---|
+| `COCYRUS_HOST` | `127.0.0.1` | Bind address for the local daemon |
+| `COCYRUS_PORT` | `4242` | Port for the daily-driver UI, API, and `/sync` WebSocket |
+| `COCYRUS_DATA_DIR` | `~/cocyrus-data` | Directory containing `pages/`, `snapshot.json`, `crdt/`, `backups/` |
+| `COCYRUS_HOME` | `~/.cocyrus` | Isolated stable runtime directory (`app/`, `daemon/`, `logs/`) |
+| `COCYRUS_GIT_ENABLED` | `true` | Enable/disable periodic auto-commit & push in `COCYRUS_DATA_DIR` |
+| `COCYRUS_GIT_COMMIT_SECS` | `300` | Auto-commit interval in seconds |
+| `COCYRUS_GIT_PUSH_SECS` | `900` | Auto-push interval in seconds |
+| `OPAM_SWITCH` | *(auto)* | Optional opam switch override |
+
+---
+
+## Data Directory Layout (`~/cocyrus-data`)
+
+```
+~/cocyrus-data/
+├── AGENTS.md                 # Instructions for local AI agents editing your notes
+├── snapshot.json             # Lossless atomic JSON snapshot (git-tracked)
+├── pages/                    # Clean 2-space indented Markdown mirror (git-tracked, live-watched)
+│   ├── Long-Term Todos.md
+│   ├── daily/
+│   │   └── 2026-11-29.md
+│   └── templates/
+│       └── Daily Template.md
+├── crdt/                     # Automerge binary NodeFS storage (gitignored, auto-rebuilt on new machines)
+├── backups/                  # Rolling daily .json + .automerge snapshots (gitignored)
+└── .cocyrus-meta.json        # Local Automerge document URL pointer (gitignored)
+```
 
 ---
 
@@ -78,36 +172,44 @@ Recognized todo formats: `TODO ` / `DOING ` / `DONE `, Roam `{{[[TODO]]}}` / `{{
 
 ---
 
-## Architecture & Phase 2 (Automerge Sync) Plan
+## Architecture
 
 ```
 src/
-├── core/                  # Pure OCaml library (cocyrus.core), zero browser deps
+├── core/                  # Pure OCaml library (cocyrus.core), zero JS/browser deps
 │   ├── id.ml              # Stable globally unique block & page IDs
 │   ├── date.ml            # Calendar math & mini-calendar grids
 │   ├── syntax.ml          # Roam/Logseq inline parser (todos, pomos, links, tags, refs)
 │   ├── query.ml           # General live {{query: ...}} / {{embed: ...}} parser & evaluator
 │   ├── doc.ml             # Flat CRDT-friendly entity store (pages map + blocks map)
 │   ├── ops.ml             # Pure outliner tree mutations, drag-drop & template cloning
+│   ├── markdown.ml        # Clean bidirectional Markdown exporter, parser & ID-preserving reconciler
 │   ├── codec.ml           # Yojson snapshot codec
 │   └── seed.ml            # Initial workspace seed
-└── web/                   # js_of_ocaml UI
+├── sync/                  # Shared OCaml Automerge CRDT FFI + minimal diff/splice engine
+│   └── automerge_ffi.ml   # Typed js_of_ocaml bindings to Automerge (updateText, list splice, Repo)
+├── daemon/                # OCaml Node.js sync daemon (compiled via js_of_ocaml -> sync/daemon.bc.js)
+│   ├── node_ffi.ml        # Typed bindings to Node fs/http/child_process, ws, chokidar
+│   └── daemon_main.ml     # Static server, /sync WS, /api/*, Markdown watcher, rolling & git backups
+└── web/                   # js_of_ocaml browser UI
     ├── state.ml           # UI state, actions & Pomodoro runtime
-    ├── storage.ml         # localStorage persistence (Phase 2 Automerge boundary)
+    ├── storage.ml         # Auto-detects Prod (Automerge IndexedDB + WS) vs Dev (localStorage)
     ├── outliner_view.ml   # Recursive outliner tree, live query embeds, drag-drop & popups
     ├── render_inline.ml   # Rich resting block renderer (checkboxes, inline pomos, live refs)
     ├── sidebar_view.ml    # Left rail (mini calendar, pinned) & minimal Long-Term Todos pane
     ├── main_pane_view.ml  # Daily dashboard, Pages index, Templates studio, Backlinks
-    ├── pomo_bar.ml        # Persistent top Pomodoro dock + zero-jank 1s ticker
+    ├── pomo_bar.ml        # Persistent top Pomodoro dock + sync indicator + 1s ticker
     ├── modal_view.ml      # Cmd+K palette, shortcuts sheet, toasts
     ├── audio.ml           # Web Audio API completion chime
     └── main.ml            # Bootstrap & event wiring
+sync/                      # Minimal JS external-lib glue (~73 LOC total)
+├── vendor_browser.mjs     # Re-exports slim Automerge + IndexedDB + WS client for browser
+├── build_vendor.mjs       # Bundles web/automerge_vendor.js + copies web/automerge.wasm
+└── run_daemon.mjs         # Exposes npm deps onto globalThis & boots sync/daemon.bc.js
+scripts/
+├── install-service.sh     # Generic macOS launchd / Linux systemd --user installer
+└── uninstall-service.sh   # Clean service uninstaller
 ```
-
-### Plugging in Automerge (Phase 2)
-
-1. **Flat Entity Schema (`src/core/doc.ml`)**: Blocks are stored in a flat `block_id -> block` map with explicit ordered `children : block_id list` arrays—matching an Automerge document `{ pages: { [id]: Page }, blocks: { [id]: Block } }` so concurrent edits and moves across devices merge without clobbering subtrees.
-2. **Explicit Operation Boundary (`src/core/ops.ml` & `src/web/storage.ml`)**: Every document mutation passes through `Ops`, making it straightforward to bind `@automerge/automerge` via `js_of_ocaml`, mirror mutations into `Automerge.change(...)`, persist binary snapshots to IndexedDB, and exchange incremental sync messages over a lightweight WebSocket relay.
 
 ---
 

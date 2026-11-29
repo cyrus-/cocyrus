@@ -23,6 +23,7 @@ type caret_pos =
   | `End
   | `Pos of int
   | `Point of float * float
+  | `Range of int * int
   ]
 
 type focus_state = {
@@ -98,6 +99,7 @@ type t = {
   mutable last_edit_block_id : Doc.block_id option;
   mutable last_edit_ts : float;
   mutable is_rendering : bool;
+  mutable sync_status : Storage.sync_mode;
   pomo : pomo_runtime;
 }
 
@@ -272,6 +274,9 @@ type action =
   | Export_json
   | Import_json
   | Reset_demo
+  | Sync_remote_doc of Doc.t
+  | Sync_status_changed of Storage.sync_mode
+  | Trigger_backup
 
 let current_today_page_id st = Id.daily_page_id (Date.to_iso st.today)
 
@@ -327,6 +332,7 @@ let init ~doc ~prefs ~today =
     last_edit_block_id = None;
     last_edit_ts = 0.0;
     is_rendering = false;
+    sync_status = Storage.Dev_local;
     pomo;
   }
 
