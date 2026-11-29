@@ -1,0 +1,188 @@
+(* JSON persistence codec using Yojson.Safe.
+   Produces a flat, CRDT-ready schema matching the Doc.t entity maps. *)
+
+open Doc
+
+let json_of_page_kind = function
+  | Daily iso -> `List [ `String "daily"; `String iso ]
+  | Normal -> `String "normal"
+  | Template -> `String "template"
+
+let page_kind_of_json = function
+  | `List [ `String "daily"; `String iso ] -> Daily iso
+  | `String "template" -> Template
+  | _ -> Normal
+
+let json_of_block (b : block) : Yojson.Safe.t =
+  `Assoc
+    [
+      ("id", `String b.id);
+      ("content", `String b.content);
+      ("children", `List (List.map (fun s -> `String s) b.children));
+      ("collapsed", `Bool b.collapsed);
+      ("pomo_done", `Int b.pomo_done);
+      ("created_at", `Float b.created_at);
+      ("updated_at", `Float b.updated_at);
+    ]
+
+let string_field obj key default =
+  match List.assoc_opt key obj with Some (`String s) -> s | _ -> default
+
+let bool_field obj key default =
+  match List.assoc_opt key obj with Some (`Bool b) -> b | _ -> default
+
+let int_field obj key default =
+  match List.assoc_opt key obj with Some (`Int i) -> i | _ -> default
+
+let float_field obj key default =
+  match List.assoc_opt key obj with
+  | Some (`Float f) -> f
+  | Some (`Int i) -> float_of_int i
+  | _ -> default
+
+let string_list_field obj key =
+  match List.assoc_opt key obj with
+  | Some (`List xs) ->
+      List.filter_map (function `String s -> Some s | _ -> None) xs
+  | _ -> []
+
+let block_of_json = function
+  | `Assoc fields ->
+      let id = string_field fields "id" "" in
+      if id = "" then None
+      else
+        Some
+          {
+            id;
+            content = string_field fields "content" "";
+            children = string_list_field fields "children";
+            collapsed = bool_field fields "collapsed" false;
+            pomo_done = int_field fields "pomo_done" 0;
+            created_at = float_field fields "created_at" 0.0;
+            updated_at = float_field fields "updated_at" 0.0;
+          }
+  | _ -> None
+
+let json_of_page (p : page) : Yojson.Safe.t =
+  `Assoc
+    [
+      ("id", `String p.id);
+      ("title", `String p.title);
+      ("kind", json_of_page_kind p.kind);
+      ("children", `List (List.map (fun s -> `String s) p.children));
+      ("pinned", `Bool p.pinned);
+      ("created_at", `Float p.created_at);
+    ]
+
+let page_of_json = function
+  | `Assoc fields ->
+      let id = string_field fields "id" "" in
+      if id = "" then None
+      else
+        let kind =
+          match List.assoc_opt "kind" fields with
+          | Some k -> page_kind_of_json k
+          | None -> Normal
+        in
+        Some
+          {
+            id;
+            title = string_field fields "title" "Untitled";
+            kind;
+            children = string_list_field fields "children";
+            pinned = bool_field fields "pinned" false;
+            created_at = float_field fields "created_at" 0.0;
+          }
+  | _ -> None
+
+let json_of_settings (s : settings) : Yojson.Safe.t =
+  `Assoc
+    [
+      ("daily_template_id", `String s.daily_template_id);
+      ("backlog_page_id", `String s.backlog_page_id);
+      ("auto_apply_daily_template", `Bool s.auto_apply_daily_template);
+      ("default_pomo_minutes", `Int s.default_pomo_minutes);
+      ("short_break_minutes", `Int s.short_break_minutes);
+      ("long_break_minutes", `Int s.long_break_minutes);
+    ]
+
+let settings_of_json = function
+  | `Assoc fields ->
+      let d = default_settings in
+      {
+        daily_template_id =
+          string_field fields "daily_template_id" d.daily_template_id;
+        backlog_page_id =
+          string_field fields "backlog_page_id" d.backlog_page_id;
+        auto_apply_daily_template =
+          bool_field fields "auto_apply_daily_template" d.auto_apply_daily_template;
+        default_pomo_minutes =
+          int_field fields "default_pomo_minutes" d.default_pomo_minutes;
+        short_break_minutes =
+          int_field fields "short_break_minutes" d.short_break_minutes;
+        long_break_minutes =
+          int_field fields "long_break_minutes" d.long_break_minutes;
+      }
+  | _ -> default_settings
+
+let to_json (doc : t) : Yojson.Safe.t =
+  let pages_json =
+    StringMap.fold
+      (fun id p acc -> (id, json_of_page p) :: acc)
+      doc.pages []
+  in
+  let blocks_json =
+    StringMap.fold
+      (fun id b acc -> (id, json_of_block b) :: acc)
+      doc.blocks []
+  in
+  `Assoc
+    [
+      ("schema_version", `Int doc.schema_version);
+      ("settings", json_of_settings doc.settings);
+      ("pages", `Assoc pages_json);
+      ("blocks", `Assoc blocks_json);
+    ]
+
+let of_json (json : Yojson.Safe.t) : (t, string) result =
+  match json with
+  | `Assoc fields ->
+      let schema_version = int_field fields "schema_version" 1 in
+      let settings =
+        match List.assoc_opt "settings" fields with
+        | Some s -> settings_of_json s
+        | None -> default_settings
+      in
+      let pages =
+        match List.assoc_opt "pages" fields with
+        | Some (`Assoc kvs) ->
+            List.fold_left
+              (fun m (_, v) ->
+                match page_of_json v with
+                | Some p -> StringMap.add p.id p m
+                | None -> m)
+              StringMap.empty kvs
+        | _ -> StringMap.empty
+      in
+      let blocks =
+        match List.assoc_opt "blocks" fields with
+        | Some (`Assoc kvs) ->
+            List.fold_left
+              (fun m (_, v) ->
+                match block_of_json v with
+                | Some b -> StringMap.add b.id b m
+                | None -> m)
+              StringMap.empty kvs
+        | _ -> StringMap.empty
+      in
+      Ok { pages; blocks; settings; schema_version }
+  | _ -> Error "Expected JSON object at root"
+
+let to_string doc = Yojson.Safe.to_string (to_json doc)
+let to_pretty_string doc = Yojson.Safe.pretty_to_string (to_json doc)
+
+let of_string s =
+  try
+    let json = Yojson.Safe.from_string s in
+    of_json json
+  with Yojson.Json_error msg -> Error msg

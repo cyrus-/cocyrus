@@ -1,0 +1,1657 @@
+(* cocyrus application entry point, state reducer, and DOM orchestration. *)
+
+open Js_of_ocaml
+open Cocyrus_core
+open Dom_util
+
+let toast_timer : Dom_html.timeout_id option ref = ref None
+
+let apply_theme (theme : [ `Light | `Dark ]) =
+  let root = doc##.documentElement in
+  set_attr root "data-theme"
+    (match theme with `Dark -> "dark" | `Light -> "light")
+
+let get_scroll_top id =
+  match Js.Opt.to_option (doc##getElementById (Js.string id)) with
+  | Some el -> Js.float_of_number el##.scrollTop
+  | None -> 0.0
+
+let set_scroll_top id v =
+  match Js.Opt.to_option (doc##getElementById (Js.string id)) with
+  | Some el -> el##.scrollTop := Js.number_of_float v
+  | None -> ()
+
+(* Preserve focus on search/palette inputs across re-renders *)
+let capture_aux_input_focus () =
+  match Js.Opt.to_option doc##.activeElement with
+  | None -> None
+  | Some el ->
+      let id = Js.to_string el##.id in
+      if id = "all-pages-search-input" || id = "cmd-palette-input" then
+        match Js.Opt.to_option (Dom_html.CoerceTo.input el) with
+        | Some inp ->
+            let pos : int = Js.Unsafe.get inp (Js.string "selectionStart") in
+            Some (id, pos)
+        | None -> None
+      else None
+
+let restore_aux_input_focus = function
+  | None -> ()
+  | Some (id, pos) -> (
+      match Js.Opt.to_option (doc##getElementById (Js.string id)) with
+      | None -> ()
+      | Some el -> (
+          match Js.Opt.to_option (Dom_html.CoerceTo.input el) with
+          | None -> ()
+          | Some inp ->
+              inp##focus;
+              let len = inp##.value##.length in
+              let p = max 0 (min len pos) in
+              ignore
+                (Js.Unsafe.meth_call inp "setSelectionRange"
+                   [| Js.Unsafe.inject p; Js.Unsafe.inject p |])))
+
+let is_any_text_input_focused () =
+  match Js.Opt.to_option doc##.activeElement with
+  | None -> false
+  | Some el ->
+      let tag = String.uppercase_ascii (Js.to_string el##.tagName) in
+      let ce =
+        Js.Opt.case
+          (el##getAttribute (Js.string "contenteditable"))
+          (fun () -> "")
+          Js.to_string
+      in
+      tag = "INPUT" || tag = "TEXTAREA" || tag = "SELECT" || ce = "true"
+
+(* True ONLY for auxiliary inputs (search, title, modal inputs) — NOT outliner block editors *)
+let is_aux_input_focused () =
+  match Js.Opt.to_option doc##.activeElement with
+  | None -> false
+  | Some el ->
+      let tag = String.uppercase_ascii (Js.to_string el##.tagName) in
+      let is_block_ed =
+        Js.Opt.test (el##getAttribute (Js.string "data-editor-block"))
+      in
+      (not is_block_ed) && (tag = "INPUT" || tag = "TEXTAREA" || tag = "SELECT")
+
+(* Collect visible block IDs inside a live query embed in display order *)
+let visible_embed_block_ids (st : State.t) ~host_block_id =
+  match Doc.get_block st.doc host_block_id with
+  | None -> []
+  | Some qblk -> (
+      match Query.parse_block qblk.content with
+      | None -> []
+      | Some q ->
+          let ctx_date =
+            match Doc.find_page_of_block st.doc host_block_id with
+            | Some pid -> Outliner_view.context_date_for_page st pid
+            | None -> st.today
+          in
+          let raw =
+            Query.eval st.doc ~context_date:ctx_date ~self_block_id:host_block_id q
+          in
+          let hit_set =
+            List.fold_left
+              (fun s (r : Query.result) -> Doc.StringSet.add r.block.id s)
+              Doc.StringSet.empty raw
+          in
+          let top_hits =
+            List.filter
+              (fun (r : Query.result) ->
+                match Doc.find_lineage st.doc r.block.id with
+                | Some (_, ancs) ->
+                    not (List.exists (fun aid -> Doc.StringSet.mem aid hit_set) ancs)
+                | None -> true)
+              raw
+          in
+          let rec walk visited acc = function
+            | [] -> (visited, acc)
+            | bid :: rest ->
+                if Doc.StringSet.mem bid visited then walk visited acc rest
+                else
+                  let visited = Doc.StringSet.add bid visited in
+                  match Doc.get_block st.doc bid with
+                  | None -> walk visited acc rest
+                  | Some b ->
+                      let acc = bid :: acc in
+                      let visited, acc =
+                        if b.collapsed then (visited, acc)
+                        else walk visited acc b.children
+                      in
+                      walk visited acc rest
+          in
+          let root_ids = List.map (fun (r : Query.result) -> r.block.id) top_hits in
+          let _, rev_ids = walk Doc.StringSet.empty [] root_ids in
+          List.rev rev_ids)
+
+let is_top_level_embed_hit (st : State.t) ~host_block_id ~block_id =
+  match Doc.get_block st.doc host_block_id with
+  | None -> false
+  | Some qblk -> (
+      match Query.parse_block qblk.content with
+      | None -> false
+      | Some q ->
+          let ctx_date =
+            match Doc.find_page_of_block st.doc host_block_id with
+            | Some pid -> Outliner_view.context_date_for_page st pid
+            | None -> st.today
+          in
+          let raw =
+            Query.eval st.doc ~context_date:ctx_date ~self_block_id:host_block_id q
+          in
+          let hit_set =
+            List.fold_left
+              (fun s (r : Query.result) -> Doc.StringSet.add r.block.id s)
+              Doc.StringSet.empty raw
+          in
+          Doc.StringSet.mem block_id hit_set
+          &&
+          match Doc.find_lineage st.doc block_id with
+          | Some (_, ancs) ->
+              not (List.exists (fun aid -> Doc.StringSet.mem aid hit_set) ancs)
+          | None -> true)
+
+let ensure_query_fn (st : State.t) ~embed_host ~block_id =
+  match embed_host with
+  | Some qid when is_top_level_embed_hit st ~host_block_id:qid ~block_id -> (
+      match Doc.get_block st.doc qid with
+      | Some qblk -> (
+          match Query.parse_block qblk.content with
+          | Some q ->
+              let context_date =
+                match Doc.find_page_of_block st.doc qid with
+                | Some pid -> Outliner_view.context_date_for_page st pid
+                | None -> st.today
+              in
+              Query.ensure_matches_query ~context_date q
+          | None -> Fun.id)
+      | None -> Fun.id)
+  | _ -> Fun.id
+
+let selectable_visible_ids (st : State.t) ~embed_host ~page_id ~zoom =
+  match embed_host with
+  | Some qid -> visible_embed_block_ids st ~host_block_id:qid
+  | None ->
+      Doc.visible_block_ids st.doc ~page_id ~zoom_block_id:zoom
+      |> List.filter (fun bid ->
+             match Doc.get_block st.doc bid with
+             | Some b -> not (Query.is_query_block b.content)
+             | None -> false)
+
+(* Unified top-to-bottom navigation slots for ↑/↓: interleaves normal blocks
+   and transcluded {{query: ...}} entries in visual order without ever landing
+   on raw {{query: ...}} syntax. *)
+let navigable_slots (st : State.t) ~page_id ~zoom :
+    (Doc.block_id option * Doc.block_id) list =
+  let raw_ids = Doc.visible_block_ids st.doc ~page_id ~zoom_block_id:zoom in
+  List.concat_map
+    (fun bid ->
+      match Doc.get_block st.doc bid with
+      | Some b when Query.is_query_block b.content ->
+          visible_embed_block_ids st ~host_block_id:bid
+          |> List.map (fun ebid -> (Some bid, ebid))
+      | Some _ -> [ (None, bid) ]
+      | None -> [])
+    raw_ids
+
+let delete_selection_and_focus ~now (st : State.t) (s : State.block_selection) =
+  let vis_before =
+    selectable_visible_ids st ~embed_host:s.embed_host ~page_id:s.page_id
+      ~zoom:s.zoom
+  in
+  let removed =
+    List.fold_left
+      (fun acc bid -> Doc.StringSet.add bid acc)
+      Doc.StringSet.empty
+      (Doc.subtree_ids st.doc s.block_ids)
+  in
+  let first_idx =
+    List.fold_left
+      (fun best bid ->
+        match Ops.list_index_of bid vis_before with
+        | Some i -> min best i
+        | None -> best)
+      (List.length vis_before) s.block_ids
+  in
+  let vis_arr = Array.of_list vis_before in
+  let rec find_before i =
+    if i < 0 then None
+    else if not (Doc.StringSet.mem vis_arr.(i) removed) then
+      Some (vis_arr.(i), `End)
+    else find_before (i - 1)
+  in
+  let rec find_after i =
+    if i >= Array.length vis_arr then None
+    else if not (Doc.StringSet.mem vis_arr.(i) removed) then
+      Some (vis_arr.(i), `Start)
+    else find_after (i + 1)
+  in
+  let next_target =
+    match find_before (first_idx - 1) with
+    | Some _ as t -> t
+    | None -> find_after first_idx
+  in
+  st.doc <- Ops.delete_blocks ~now st.doc s.block_ids;
+  st.selection <- None;
+  st.slash_menu <- None;
+  st.link_menu <- None;
+  st.needs_undo_checkpoint <- true;
+  let focus_target =
+    match next_target with
+    | Some (bid, caret) when Option.is_some (Doc.get_block st.doc bid) ->
+        Some (bid, s.embed_host, caret)
+    | _ -> (
+        let vis_after =
+          selectable_visible_ids st ~embed_host:s.embed_host ~page_id:s.page_id
+            ~zoom:s.zoom
+        in
+        match vis_after with
+        | bid :: _ -> Some (bid, s.embed_host, `Start)
+        | [] -> (
+            match s.embed_host with
+            | Some qid -> (
+                match Doc.find_page_of_block st.doc qid with
+                | Some host_pid -> (
+                    match
+                      selectable_visible_ids st ~embed_host:None
+                        ~page_id:host_pid ~zoom:None
+                    with
+                    | bid :: _ -> Some (bid, None, `End)
+                    | [] -> None)
+                | None -> None)
+            | None -> None))
+  in
+  st.focused <-
+    (match focus_target with
+    | Some (bid, eh, caret) ->
+        Some
+          {
+            pane = s.pane;
+            embed_host = eh;
+            block_id = bid;
+            mode = State.Wysiwyg;
+            caret;
+          }
+    | None -> None)
+
+(* When a block's {{pomo:N}} duration changes, clear any stashed paused countdown
+   and reset an active Focus timer on that block to the new duration live. *)
+let sync_pomo_duration_if_changed (st : State.t) ~block_id ~old_content
+    ~new_content =
+  let old_mins = Syntax.extract_pomo_minutes old_content in
+  let new_mins = Syntax.extract_pomo_minutes new_content in
+  if old_mins <> new_mins then (
+    Hashtbl.remove st.pomo.block_remaining block_id;
+    match (st.pomo.active_block_id, st.pomo.mode) with
+    | Some aid, State.Focus when aid = block_id ->
+        let mins =
+          Option.value new_mins ~default:st.doc.settings.default_pomo_minutes
+        in
+        let secs = max 1 mins * 60 in
+        st.pomo.total_secs <- secs;
+        st.pomo.remaining_secs <- secs;
+        Pomo_bar.update_live_tick_dom st
+    | _ -> ())
+
+let boot () =
+  let today = today_date () in
+  let now = now_ms () in
+  let prefs = Storage.load_prefs () in
+  let initial_doc =
+    match Storage.load_doc () with
+    | Some d when not (Doc.StringMap.is_empty d.pages) -> d
+    | _ ->
+        let seeded = Seed.create_initial_doc ~today ~now in
+        Storage.save_doc seeded;
+        seeded
+  in
+  let st = State.init ~doc:initial_doc ~prefs ~today in
+  apply_theme st.theme;
+
+  let app_root =
+    match Js.Opt.to_option (doc##getElementById (Js.string "app")) with
+    | Some el -> el
+    | None -> failwith "Missing #app mount element"
+  in
+
+  (* Permanent structural slots (pane slots use display:contents so flex layout
+     is untouched while allowing live one-pane sync during typing!) *)
+  clear_children app_root;
+  let shell = div ~cls:"app-shell" () in
+  let topbar_slot = div ~cls:"topbar-slot" () in
+  let body_slot = div ~cls:"workspace-body" () in
+  let left_slot = div ~cls:"pane-slot" () in
+  let main_slot = div ~cls:"pane-slot" () in
+  let right_slot = div ~cls:"pane-slot" () in
+  append_all body_slot [ left_slot; main_slot; right_slot ];
+  let floating_slot = div ~cls:"floating-slot" () in
+  let modal_slot = div ~cls:"modal-slot" () in
+  append_all shell [ topbar_slot; body_slot ];
+  append_all app_root [ shell; floating_slot; modal_slot ];
+
+  let rec render_floating () =
+    clear_children floating_slot;
+    append floating_slot (Outliner_view.render_floating_popups st dispatch)
+
+  and render_modals () =
+    let aux = capture_aux_input_focus () in
+    clear_children modal_slot;
+    append modal_slot (Modal_view.render_overlays st dispatch);
+    if st.cmd_palette_open then (
+      match Js.Opt.to_option (doc##getElementById (Js.string "cmd-palette-input")) with
+      | Some el -> (
+          match Js.Opt.to_option (Dom_html.CoerceTo.input el) with
+          | Some inp ->
+              inp##focus;
+              let len = inp##.value##.length in
+              let pos =
+                match aux with Some ("cmd-palette-input", p) -> p | _ -> len
+              in
+              let p = max 0 (min len pos) in
+              ignore
+                (Js.Unsafe.meth_call inp "setSelectionRange"
+                   [| Js.Unsafe.inject p; Js.Unsafe.inject p |])
+          | None -> ())
+      | None -> ())
+
+  and render_topbar () =
+    clear_children topbar_slot;
+    append topbar_slot (Pomo_bar.render st dispatch);
+    Pomo_bar.sync_document_title st
+
+  and render_left_slot () =
+    clear_children left_slot;
+    if st.left_open then (
+      let backdrop = div ~cls:"mobile-rail-backdrop" () in
+      backdrop##.onclick :=
+        Dom_html.handler (fun _ ->
+            dispatch State.Toggle_left_pane;
+            Js._false);
+      append left_slot backdrop);
+    append left_slot (Sidebar_view.render_left_rail st dispatch)
+
+  and render_main_slot () =
+    let main_scroll = get_scroll_top "main-pane-scroll" in
+    clear_children main_slot;
+    append main_slot (Main_pane_view.render st dispatch);
+    set_scroll_top "main-pane-scroll" main_scroll
+
+  and render_right_slot () =
+    let right_scroll = get_scroll_top "right-pane-scroll" in
+    clear_children right_slot;
+    append right_slot (Sidebar_view.render_right_pane st dispatch);
+    set_scroll_top "right-pane-scroll" right_scroll
+
+  and render_all () =
+    let aux = capture_aux_input_focus () in
+    st.is_rendering <- true;
+    Fun.protect
+      ~finally:(fun () -> st.is_rendering <- false)
+      (fun () ->
+        apply_theme st.theme;
+        render_topbar ();
+        render_left_slot ();
+        render_main_slot ();
+        render_right_slot ();
+        render_floating ();
+        render_modals ();
+        Outliner_view.restore_focus st;
+        if Option.is_none st.focused && not st.cmd_palette_open then
+          restore_aux_input_focus aux)
+
+  and show_toast msg =
+    st.toast <- Some msg;
+    render_modals ();
+    (match !toast_timer with
+    | Some tid -> win##clearTimeout tid
+    | None -> ());
+    toast_timer :=
+      Some
+        (win##setTimeout
+           (Js.wrap_callback (fun () ->
+                st.toast <- None;
+                render_modals ()))
+           (Js.number_of_float 2600.0))
+
+  and save_and_render () =
+    Storage.save_doc st.doc;
+    render_all ()
+
+  and pause_and_stash_current_pomo () =
+    match st.pomo.active_block_id with
+    | Some prev_id when st.pomo.mode = State.Focus ->
+        Hashtbl.replace st.pomo.block_remaining prev_id st.pomo.remaining_secs;
+        st.pomo.running <- false
+    | _ -> st.pomo.running <- false
+
+  and complete_pomo_session ~check_todo =
+    let p = st.pomo in
+    p.running <- false;
+    match p.mode with
+    | State.Focus ->
+        let now = now_ms () in
+        let completed_label = State.active_pomo_label st in
+        (match p.active_block_id with
+        | Some bid ->
+            State.push_undo st;
+            st.doc <- Ops.increment_pomo_done ~now st.doc bid;
+            if check_todo then st.doc <- Ops.set_todo_done ~now st.doc bid;
+            Hashtbl.remove p.block_remaining bid;
+            Storage.save_doc st.doc
+        | None -> ());
+        p.remaining_secs <- p.total_secs;
+        p.completed_banner <-
+          Some (Printf.sprintf "Pomodoro complete · %s" completed_label);
+        if not p.muted then Audio.play_focus_complete ();
+        render_all ()
+    | State.Short_break | State.Long_break ->
+        if not p.muted then Audio.play_break_complete ();
+        p.mode <- State.Focus;
+        let mins = st.doc.settings.default_pomo_minutes in
+        p.total_secs <- mins * 60;
+        p.remaining_secs <- mins * 60;
+        render_all ();
+        show_toast "Break complete — ready for next focus session!"
+
+  and dispatch (action : State.action) =
+    let now = now_ms () in
+    let maybe_close_mobile_rail () =
+      if win##.innerWidth <= 920 && st.left_open then st.left_open <- false
+    in
+    match action with
+    | State.Open_daily date ->
+        maybe_close_mobile_rail ();
+        let doc, page = Ops.ensure_daily_page ~now st.doc date in
+        st.doc <- doc;
+        st.cal_year <- date.Date.year;
+        st.cal_month <- date.Date.month;
+        st.main_view <- State.Page_view { page_id = page.id; zoom_block_id = None };
+        st.focused <- None;
+        st.slash_menu <- None;
+        st.link_menu <- None;
+        save_and_render ()
+    | State.Open_page { page_id; zoom } ->
+        maybe_close_mobile_rail ();
+        st.main_view <- State.Page_view { page_id; zoom_block_id = zoom };
+        st.focused <- None;
+        st.slash_menu <- None;
+        st.link_menu <- None;
+        render_all ()
+    | State.Open_page_by_title { title; in_right_pane } ->
+        maybe_close_mobile_rail ();
+        let doc, page = Ops.ensure_page ~now st.doc title in
+        st.doc <- doc;
+        Storage.save_doc st.doc;
+        if in_right_pane then (
+          st.right_open <- true;
+          if not (List.mem page.id st.right_tabs) then
+            st.right_tabs <- st.right_tabs @ [ page.id ];
+          st.right_active_tab <- page.id;
+          State.persist_prefs st;
+          render_all ())
+        else (
+          st.main_view <- State.Page_view { page_id = page.id; zoom_block_id = None };
+          st.focused <- None;
+          render_all ())
+    | State.Open_all_pages ->
+        maybe_close_mobile_rail ();
+        st.main_view <- State.All_pages_view;
+        st.focused <- None;
+        render_all ()
+    | State.Open_templates ->
+        maybe_close_mobile_rail ();
+        st.main_view <-
+          State.Templates_view
+            { selected_template_id = Some st.doc.settings.daily_template_id };
+        st.focused <- None;
+        render_all ()
+    | State.Select_template tid ->
+        st.main_view <- State.Templates_view { selected_template_id = Some tid };
+        st.focused <- None;
+        render_all ()
+    | State.Create_new_page { title; kind } ->
+        State.push_undo st;
+        let doc, page = Ops.ensure_page ~now ~kind st.doc title in
+        st.doc <- doc;
+        st.all_pages_search <- "";
+        (match kind with
+        | Doc.Template ->
+            st.main_view <- State.Templates_view { selected_template_id = Some page.id }
+        | _ ->
+            st.main_view <-
+              State.Page_view { page_id = page.id; zoom_block_id = None });
+        (match page.children with
+        | bid :: _ ->
+            st.focused <-
+              Some
+                {
+                  pane = State.Main_pane;
+                  embed_host = None;
+                  block_id = bid;
+                  mode = State.Wysiwyg;
+                  caret = `Start;
+                }
+        | [] -> st.focused <- None);
+        save_and_render ()
+    | State.Calendar_month (y, m) ->
+        st.cal_year <- y;
+        st.cal_month <- m;
+        render_all ()
+    | State.Set_all_pages_search q ->
+        st.all_pages_search <- q;
+        render_all ()
+    | State.Toggle_left_pane ->
+        st.left_open <- not st.left_open;
+        State.persist_prefs st;
+        render_all ()
+    | State.Toggle_right_pane ->
+        st.right_open <- not st.right_open;
+        State.persist_prefs st;
+        render_all ()
+    | State.Set_right_width w ->
+        st.right_width <- max 210 (min 620 w);
+        State.persist_prefs st
+    | State.Select_right_tab pid ->
+        if not (List.mem pid st.right_tabs) then
+          st.right_tabs <- st.right_tabs @ [ pid ];
+        st.right_active_tab <- pid;
+        render_all ()
+    | State.Close_right_tab pid ->
+        let todos_id = st.doc.settings.backlog_page_id in
+        if pid <> todos_id then (
+          st.right_tabs <- List.filter (fun x -> x <> pid) st.right_tabs;
+          if st.right_active_tab = pid then st.right_active_tab <- todos_id;
+          render_all ())
+    | State.Focus_block { pane; embed_host; block_id; mode; caret } ->
+        st.focused <- Some { pane; embed_host; block_id; mode; caret };
+        st.selection <- None;
+        st.needs_undo_checkpoint <- true;
+        st.slash_menu <- None;
+        st.link_menu <- None;
+        render_all ()
+    | State.Switch_edit_mode mode -> (
+        match st.focused with
+        | None -> ()
+        | Some f ->
+            st.focused <- Some { f with mode; caret = `End };
+            st.slash_menu <- None;
+            st.link_menu <- None;
+            render_all ())
+    | State.Blur_block { pane; embed_host; block_id } -> (
+        match st.focused with
+        | Some f
+          when f.pane = pane && f.embed_host = embed_host && f.block_id = block_id ->
+            st.focused <- None;
+            st.slash_menu <- None;
+            st.link_menu <- None;
+            render_all ()
+        | _ -> ())
+    | State.Edit_block_live { pane; block_id; content } ->
+        (* Fast path: update doc + localStorage WITHOUT touching the active pane,
+           while live-syncing the opposite pane character-by-character!
+           Push undo checkpoints between bursts (~850ms pause), block switches,
+           or bulk edits/pastes so ⌘Z works cleanly within a single item. *)
+        let prev_content =
+          match Doc.get_block st.doc block_id with
+          | Some b -> b.content
+          | None -> ""
+        in
+        if content <> prev_content then (
+          let big_delta =
+            abs (String.length content - String.length prev_content) >= 5
+          in
+          let should_checkpoint =
+            st.needs_undo_checkpoint
+            || st.last_edit_block_id <> Some block_id
+            || now -. st.last_edit_ts > 850.0
+            || big_delta
+          in
+          if should_checkpoint then (
+            State.push_undo st;
+            st.needs_undo_checkpoint <- false;
+            match Js.Opt.to_option (doc##getElementById (Js.string "topbar-undo-btn")) with
+            | Some el -> el##.classList##remove (Js.string "is-disabled")
+            | None -> ());
+          st.last_edit_block_id <- Some block_id;
+          st.last_edit_ts <- now;
+          st.doc <- Ops.update_block_content ~now st.doc block_id content;
+          sync_pomo_duration_if_changed st ~block_id ~old_content:prev_content
+            ~new_content:content;
+          Storage.save_doc st.doc;
+          st.is_rendering <- true;
+          Fun.protect
+            ~finally:(fun () -> st.is_rendering <- false)
+            (fun () ->
+              match pane with
+              | State.Main_pane ->
+                  if st.right_open then render_right_slot ()
+              | State.Right_pane -> render_main_slot ()))
+    | State.Promote_wysiwyg_block { pane; embed_host; block_id; content; caret } ->
+        State.push_undo st;
+        let prev_content =
+          match Doc.get_block st.doc block_id with
+          | Some b -> b.content
+          | None -> ""
+        in
+        st.doc <- Ops.update_block_content ~now st.doc block_id content;
+        sync_pomo_duration_if_changed st ~block_id ~old_content:prev_content
+          ~new_content:content;
+        st.focused <-
+          Some { pane; embed_host; block_id; mode = State.Wysiwyg; caret };
+        st.needs_undo_checkpoint <- true;
+        save_and_render ()
+    | State.Split_block { pane; embed_host; block_id; caret_pos } ->
+        State.push_undo st;
+        let cur_mode =
+          match st.focused with Some f -> f.mode | None -> State.Raw
+        in
+        let was_query =
+          match Doc.get_block st.doc block_id with
+          | Some b -> Query.is_query_block b.content
+          | None -> false
+        in
+        let ensure_query = ensure_query_fn st ~embed_host ~block_id in
+        let doc, focus =
+          Ops.split_block_in_query ~now ~ensure_query st.doc ~block_id ~caret_pos
+        in
+        st.doc <- doc;
+        st.slash_menu <- None;
+        st.link_menu <- None;
+        (match focus with
+        | Some f ->
+            let next_mode =
+              if was_query && f.block_id <> block_id then State.Wysiwyg
+              else cur_mode
+            in
+            let next_caret =
+              if next_mode = State.Wysiwyg then `Start
+              else (f.caret :> State.caret_pos)
+            in
+            st.focused <-
+              Some
+                {
+                  pane;
+                  embed_host;
+                  block_id = f.block_id;
+                  mode = next_mode;
+                  caret = next_caret;
+                }
+        | None -> ());
+        st.needs_undo_checkpoint <- true;
+        save_and_render ()
+    | State.Split_block_explicit
+        { pane; embed_host; block_id; at_start; before_content; after_content } ->
+        State.push_undo st;
+        let ensure_query = ensure_query_fn st ~embed_host ~block_id in
+        let doc, focus =
+          Ops.split_block_explicit ~now ~ensure_query ~at_start st.doc ~block_id
+            ~before_content ~after_content
+        in
+        st.doc <- doc;
+        st.slash_menu <- None;
+        st.link_menu <- None;
+        (match focus with
+        | Some f ->
+            (* In WYSIWYG mode, TODO/#today are rendered as checkbox/hidden meta so body starts at 0 *)
+            st.focused <-
+              Some
+                {
+                  pane;
+                  embed_host;
+                  block_id = f.block_id;
+                  mode = State.Wysiwyg;
+                  caret = `Start;
+                }
+        | None -> ());
+        st.needs_undo_checkpoint <- true;
+        save_and_render ()
+    | State.Insert_or_focus_after_block { pane; block_id } ->
+        State.push_undo st;
+        let doc, target_opt =
+          Ops.insert_or_focus_after_block ~now st.doc block_id
+        in
+        st.doc <- doc;
+        st.selection <- None;
+        st.slash_menu <- None;
+        st.link_menu <- None;
+        (match target_opt with
+        | Some bid ->
+            st.focused <-
+              Some
+                {
+                  pane;
+                  embed_host = None;
+                  block_id = bid;
+                  mode = State.Wysiwyg;
+                  caret = `Start;
+                }
+        | None -> ());
+        st.needs_undo_checkpoint <- true;
+        save_and_render ()
+    | State.Backspace_start { pane; embed_host; page_id; zoom; block_id } ->
+        State.push_undo st;
+        let cur_mode =
+          match st.focused with Some f -> f.mode | None -> State.Wysiwyg
+        in
+        let doc, focus =
+          Ops.backspace_at_start ~now st.doc ~page_id ~zoom_block_id:zoom ~block_id
+        in
+        st.doc <- doc;
+        st.slash_menu <- None;
+        st.link_menu <- None;
+        (match focus with
+        | Some f ->
+            let caret : State.caret_pos =
+              if cur_mode = State.Wysiwyg then `End
+              else (f.caret :> State.caret_pos)
+            in
+            st.focused <-
+              Some
+                {
+                  pane;
+                  embed_host;
+                  block_id = f.block_id;
+                  mode = cur_mode;
+                  caret;
+                }
+        | None -> ());
+        st.needs_undo_checkpoint <- true;
+        save_and_render ()
+    | State.Indent_block { pane; embed_host; block_id; caret_pos } ->
+        State.push_undo st;
+        let cur_mode =
+          match st.focused with Some f -> f.mode | None -> State.Wysiwyg
+        in
+        st.doc <- Ops.indent_block ~now st.doc block_id;
+        st.focused <-
+          Some
+            {
+              pane;
+              embed_host;
+              block_id;
+              mode = cur_mode;
+              caret = `Pos caret_pos;
+            };
+        save_and_render ()
+    | State.Outdent_block { pane; embed_host; block_id; zoom; caret_pos } ->
+        let blocked =
+          match embed_host with
+          | Some qid -> is_top_level_embed_hit st ~host_block_id:qid ~block_id
+          | None -> false
+        in
+        if not blocked then (
+          State.push_undo st;
+          let cur_mode =
+            match st.focused with Some f -> f.mode | None -> State.Wysiwyg
+          in
+          st.doc <- Ops.outdent_block ~now ?zoom_block_id:zoom st.doc block_id;
+          st.focused <-
+            Some
+              {
+                pane;
+                embed_host;
+                block_id;
+                mode = cur_mode;
+                caret = `Pos caret_pos;
+              };
+          save_and_render ())
+    | State.Move_block { pane; embed_host; block_id; delta; caret_pos } ->
+        State.push_undo st;
+        let cur_mode =
+          match st.focused with Some f -> f.mode | None -> State.Wysiwyg
+        in
+        st.doc <- Ops.move_block_sibling st.doc block_id ~delta;
+        st.focused <-
+          Some
+            {
+              pane;
+              embed_host;
+              block_id;
+              mode = cur_mode;
+              caret = `Pos caret_pos;
+            };
+        save_and_render ()
+    | State.Drop_block { source_id; target_id; placement } ->
+        State.push_undo st;
+        let moving_ids =
+          match st.selection with
+          | Some s when List.mem source_id s.block_ids -> s.block_ids
+          | _ -> [ source_id ]
+        in
+        st.doc <-
+          (match moving_ids with
+          | [ single ] ->
+              Ops.move_block_to ~now st.doc ~source_id:single ~target_id ~placement
+          | many ->
+              Ops.move_blocks_to ~now st.doc ~source_ids:many ~target_id ~placement);
+        st.focused <- None;
+        st.selection <- None;
+        save_and_render ()
+    | State.Move_focus_vertical { pane; embed_host; page_id; zoom; block_id; delta } -> (
+        let cur_mode =
+          match st.focused with Some f -> f.mode | None -> State.Wysiwyg
+        in
+        let host_page_id, host_zoom =
+          match embed_host with
+          | Some qid -> (
+              match Doc.find_page_of_block st.doc qid with
+              | Some hpid ->
+                  let hzoom =
+                    match (pane, st.main_view) with
+                    | ( State.Main_pane,
+                        State.Page_view { page_id = mp; zoom_block_id } )
+                      when mp = hpid ->
+                        zoom_block_id
+                    | _ -> None
+                  in
+                  (hpid, hzoom)
+              | None -> (page_id, zoom))
+          | None -> (page_id, zoom)
+        in
+        let slots = navigable_slots st ~page_id:host_page_id ~zoom:host_zoom in
+        let rec find_slot idx = function
+          | [] -> None
+          | (eh, bid) :: rest ->
+              if eh = embed_host && bid = block_id then Some idx
+              else find_slot (idx + 1) rest
+        in
+        let target_opt =
+          match find_slot 0 slots with
+          | Some idx ->
+              let next_idx = idx + delta in
+              if next_idx >= 0 && next_idx < List.length slots then
+                Some (List.nth slots next_idx)
+              else None
+          | None -> (
+              (* Fallback when arrowing out of a raw {{query: ...}} editor *)
+              let raw_ids =
+                Doc.visible_block_ids st.doc ~page_id:host_page_id
+                  ~zoom_block_id:host_zoom
+              in
+              match Ops.list_index_of block_id raw_ids with
+              | Some ridx ->
+                  if delta > 0 then
+                    let own_hits =
+                      visible_embed_block_ids st ~host_block_id:block_id
+                      |> List.map (fun ebid -> (Some block_id, ebid))
+                    in
+                    match own_hits with
+                    | first :: _ -> Some first
+                    | [] ->
+                        List.filteri (fun i _ -> i > ridx) raw_ids
+                        |> List.find_map (fun bid ->
+                               match Doc.get_block st.doc bid with
+                               | Some b when Query.is_query_block b.content -> (
+                                   match
+                                     visible_embed_block_ids st ~host_block_id:bid
+                                   with
+                                   | first :: _ -> Some (Some bid, first)
+                                   | [] -> None)
+                               | Some _ -> Some (None, bid)
+                               | None -> None)
+                  else
+                    List.filteri (fun i _ -> i < ridx) raw_ids
+                    |> List.rev
+                    |> List.find_map (fun bid ->
+                           match Doc.get_block st.doc bid with
+                           | Some b when Query.is_query_block b.content -> (
+                               match
+                                 List.rev
+                                   (visible_embed_block_ids st ~host_block_id:bid)
+                               with
+                               | last :: _ -> Some (Some bid, last)
+                               | [] -> None)
+                           | Some _ -> Some (None, bid)
+                           | None -> None)
+              | None -> None)
+        in
+        match target_opt with
+        | Some (next_eh, next_bid) ->
+            let next_mode =
+              match Doc.get_block st.doc block_id with
+              | Some b when Query.is_query_block b.content -> State.Wysiwyg
+              | _ -> cur_mode
+            in
+            st.focused <-
+              Some
+                {
+                  pane;
+                  embed_host = next_eh;
+                  block_id = next_bid;
+                  mode = next_mode;
+                  caret = `End;
+                };
+            st.needs_undo_checkpoint <- true;
+            st.slash_menu <- None;
+            st.link_menu <- None;
+            render_all ()
+        | None -> ())
+    | State.Add_block_for_query { pane; query_block_id } -> (
+        match Doc.get_block st.doc query_block_id with
+        | None -> ()
+        | Some qblk -> (
+            match Query.parse_block qblk.content with
+            | None -> ()
+            | Some q -> (
+                match Query.find_insert_parent st.doc q with
+                | None -> show_toast "Could not find target category for this query"
+                | Some parent ->
+                    State.push_undo st;
+                    let context_date =
+                      match Doc.find_page_of_block st.doc query_block_id with
+                      | Some pid -> Outliner_view.context_date_for_page st pid
+                      | None -> st.today
+                    in
+                    let content =
+                      Query.ensure_matches_query ~context_date q "TODO "
+                    in
+                    let doc, new_id =
+                      Ops.append_block_to_parent ~now ~content st.doc parent
+                    in
+                    st.doc <- doc;
+                    st.focused <-
+                      Some
+                        {
+                          pane;
+                          embed_host = Some query_block_id;
+                          block_id = new_id;
+                          mode = State.Wysiwyg;
+                          caret = `Start;
+                        };
+                    st.needs_undo_checkpoint <- true;
+                    save_and_render ())))
+    | State.Set_selection sel ->
+        st.selection <- sel;
+        if Option.is_some sel then (
+          st.focused <- None;
+          st.slash_menu <- None;
+          st.link_menu <- None);
+        render_all ()
+    | State.Start_selection_from_editor
+        { pane; embed_host; page_id; zoom; anchor_id; delta } -> (
+        let visible =
+          selectable_visible_ids st ~embed_host ~page_id ~zoom
+        in
+        match Ops.list_index_of anchor_id visible with
+        | Some idx ->
+            let next_idx =
+              max 0 (min (List.length visible - 1) (idx + delta))
+            in
+            let head_id = List.nth visible next_idx in
+            let lo = min idx next_idx in
+            let hi = max idx next_idx in
+            let block_ids =
+              List.filteri (fun i _ -> i >= lo && i <= hi) visible
+            in
+            st.focused <- None;
+            st.slash_menu <- None;
+            st.link_menu <- None;
+            st.selection <-
+              Some
+                {
+                  pane;
+                  embed_host;
+                  page_id;
+                  zoom;
+                  anchor_id;
+                  head_id;
+                  block_ids;
+                };
+            render_all ()
+        | None -> ())
+    | State.Extend_selection_vertical delta -> (
+        match st.selection with
+        | None -> ()
+        | Some s -> (
+            let visible =
+              selectable_visible_ids st ~embed_host:s.embed_host
+                ~page_id:s.page_id ~zoom:s.zoom
+            in
+            match
+              ( Ops.list_index_of s.anchor_id visible,
+                Ops.list_index_of s.head_id visible )
+            with
+            | Some ia, Some ih ->
+                let next_h =
+                  max 0 (min (List.length visible - 1) (ih + delta))
+                in
+                let head_id = List.nth visible next_h in
+                let lo = min ia next_h in
+                let hi = max ia next_h in
+                let block_ids =
+                  List.filteri (fun i _ -> i >= lo && i <= hi) visible
+                in
+                st.selection <- Some { s with head_id; block_ids };
+                render_all ()
+            | _ -> ()))
+    | State.Selection_delete -> (
+        match st.selection with
+        | None -> ()
+        | Some s ->
+            State.push_undo st;
+            let n = List.length s.block_ids in
+            delete_selection_and_focus ~now st s;
+            save_and_render ();
+            show_toast (Printf.sprintf "Deleted %d block%s" n (if n = 1 then "" else "s")))
+    | State.Selection_toggle_todo -> (
+        match st.selection with
+        | None -> ()
+        | Some s ->
+            State.push_undo st;
+            st.doc <- Ops.toggle_todo_blocks ~now st.doc s.block_ids;
+            save_and_render ())
+    | State.Selection_toggle_tag tag -> (
+        match st.selection with
+        | None -> ()
+        | Some s ->
+            State.push_undo st;
+            st.doc <- Ops.toggle_tag_blocks ~now ~tag st.doc s.block_ids;
+            save_and_render ())
+    | State.Selection_indent -> (
+        match st.selection with
+        | None -> ()
+        | Some s ->
+            State.push_undo st;
+            st.doc <- Ops.indent_blocks ~now st.doc s.block_ids;
+            save_and_render ())
+    | State.Selection_outdent -> (
+        match st.selection with
+        | None -> ()
+        | Some s ->
+            let ids =
+              match s.embed_host with
+              | Some qid ->
+                  List.filter
+                    (fun bid ->
+                      not (is_top_level_embed_hit st ~host_block_id:qid ~block_id:bid))
+                    s.block_ids
+              | None -> s.block_ids
+            in
+            if ids <> [] then (
+              State.push_undo st;
+              st.doc <-
+                Ops.outdent_blocks ~now ?zoom_block_id:s.zoom st.doc ids;
+              save_and_render ()))
+    | State.Selection_copy { cut } -> (
+        match st.selection with
+        | None -> ()
+        | Some s ->
+            let md = Ops.export_blocks_markdown st.doc s.block_ids in
+            Dom_util.copy_to_clipboard md;
+            let n = List.length s.block_ids in
+            if cut then (
+              State.push_undo st;
+              delete_selection_and_focus ~now st s;
+              save_and_render ();
+              show_toast (Printf.sprintf "Cut %d block%s" n (if n = 1 then "" else "s")))
+            else
+              show_toast
+                (Printf.sprintf "Copied %d block%s" n (if n = 1 then "" else "s")))
+    | State.Toggle_collapse block_id ->
+        st.doc <- Ops.toggle_collapse st.doc block_id;
+        save_and_render ()
+    | State.Toggle_todo block_id ->
+        State.push_undo st;
+        st.doc <- Ops.toggle_todo ~now st.doc block_id;
+        save_and_render ()
+    | State.Toggle_tag { block_id; tag } ->
+        State.push_undo st;
+        st.doc <- Ops.toggle_block_tag ~now ~tag st.doc block_id;
+        save_and_render ()
+    | State.Delete_block { pane; block_id } ->
+        State.push_undo st;
+        let doc, focus = Ops.delete_block ~now st.doc block_id in
+        st.doc <- doc;
+        (match focus with
+        | Some f ->
+            st.focused <-
+              Some
+                {
+                  pane;
+                  embed_host = None;
+                  block_id = f.block_id;
+                  mode = State.Wysiwyg;
+                  caret = (f.caret :> State.caret_pos);
+                }
+        | None -> st.focused <- None);
+        save_and_render ()
+    | State.Append_block { pane; page_id; zoom } ->
+        State.push_undo st;
+        let doc, new_id =
+          Ops.append_block_to_page ~now st.doc ~page_id ~zoom_block_id:zoom
+        in
+        st.doc <- doc;
+        st.focused <-
+          Some
+            {
+              pane;
+              embed_host = None;
+              block_id = new_id;
+              mode = State.Wysiwyg;
+              caret = `Start;
+            };
+        st.needs_undo_checkpoint <- true;
+        save_and_render ()
+    | State.Insert_pomo_and_start { block_id; minutes } ->
+        State.push_undo st;
+        st.doc <- Ops.add_pomo_to_block ~now ~minutes st.doc block_id;
+        Storage.save_doc st.doc;
+        dispatch (State.Pomo_toggle_block { block_id; minutes })
+    | State.Apply_template { template_id; target_page_id } ->
+        State.push_undo st;
+        let doc, first_id =
+          Ops.apply_template ~now st.doc ~template_id ~target_page_id
+        in
+        st.doc <- doc;
+        st.main_view <-
+          State.Page_view { page_id = target_page_id; zoom_block_id = None };
+        (match first_id with
+        | Some _ -> ()
+        | None -> ());
+        save_and_render ();
+        show_toast "Template applied"
+    | State.Toggle_auto_template ->
+        let s = st.doc.settings in
+        st.doc <-
+          Ops.update_settings st.doc
+            { s with auto_apply_daily_template = not s.auto_apply_daily_template };
+        save_and_render ()
+    | State.Toggle_pin_page page_id ->
+        st.doc <- Ops.toggle_pin_page st.doc page_id;
+        save_and_render ()
+    | State.Rename_page { page_id; title } ->
+        State.push_undo st;
+        st.doc <- Ops.rename_page st.doc page_id title;
+        save_and_render ()
+    | State.Export_page_md page_id -> (
+        match Doc.get_page st.doc page_id with
+        | None -> ()
+        | Some p ->
+            let md = Doc.export_page_markdown st.doc page_id in
+            let slug = Id.page_id_of_title p.title in
+            download_text_file ~filename:(slug ^ ".md") ~mime:"text/markdown" md;
+            show_toast ("Exported " ^ slug ^ ".md"))
+    | State.Pomo_toggle_block { block_id; minutes } ->
+        let p = st.pomo in
+        p.completed_banner <- None;
+        if p.active_block_id = Some block_id && p.mode = State.Focus then (
+          p.running <- not p.running;
+          render_all ())
+        else (
+          pause_and_stash_current_pomo ();
+          p.active_block_id <- Some block_id;
+          p.mode <- State.Focus;
+          let total = max 1 minutes * 60 in
+          p.total_secs <- total;
+          let rem =
+            match Hashtbl.find_opt p.block_remaining block_id with
+            | Some r when r > 0 && r <= total -> r
+            | _ -> total
+          in
+          p.remaining_secs <- rem;
+          p.running <- true;
+          render_all ())
+    | State.Pomo_start_free minutes ->
+        let p = st.pomo in
+        pause_and_stash_current_pomo ();
+        p.completed_banner <- None;
+        p.active_block_id <- None;
+        p.mode <- State.Focus;
+        p.total_secs <- minutes * 60;
+        p.remaining_secs <- minutes * 60;
+        p.running <- true;
+        render_all ()
+    | State.Pomo_play_pause ->
+        st.pomo.completed_banner <- None;
+        st.pomo.running <- not st.pomo.running;
+        render_all ()
+    | State.Pomo_reset ->
+        let p = st.pomo in
+        p.running <- false;
+        let secs =
+          match p.mode with
+          | State.Short_break -> st.doc.settings.short_break_minutes * 60
+          | State.Long_break -> st.doc.settings.long_break_minutes * 60
+          | State.Focus -> (
+              match p.active_block_id with
+              | Some bid -> (
+                  Hashtbl.remove p.block_remaining bid;
+                  match Doc.get_block st.doc bid with
+                  | Some b ->
+                      let mins =
+                        Option.value
+                          (Syntax.extract_pomo_minutes b.content)
+                          ~default:st.doc.settings.default_pomo_minutes
+                      in
+                      max 1 mins * 60
+                  | None -> p.total_secs)
+              | None -> p.total_secs)
+        in
+        p.total_secs <- secs;
+        p.remaining_secs <- secs;
+        render_all ()
+    | State.Pomo_add_five ->
+        st.pomo.total_secs <- st.pomo.total_secs + 300;
+        st.pomo.remaining_secs <- st.pomo.remaining_secs + 300;
+        render_all ()
+    | State.Pomo_switch_mode mode ->
+        let p = st.pomo in
+        if p.mode = State.Focus then pause_and_stash_current_pomo ()
+        else p.running <- false;
+        p.completed_banner <- None;
+        p.mode <- mode;
+        let mins =
+          match mode with
+          | State.Focus -> (
+              match p.active_block_id with
+              | Some bid -> (
+                  match Doc.get_block st.doc bid with
+                  | Some b ->
+                      Option.value
+                        (Syntax.extract_pomo_minutes b.content)
+                        ~default:st.doc.settings.default_pomo_minutes
+                  | None -> st.doc.settings.default_pomo_minutes)
+              | None -> st.doc.settings.default_pomo_minutes)
+          | State.Short_break -> st.doc.settings.short_break_minutes
+          | State.Long_break -> st.doc.settings.long_break_minutes
+        in
+        p.total_secs <- mins * 60;
+        p.remaining_secs <- mins * 60;
+        render_all ()
+    | State.Pomo_finish_now { check_todo } -> complete_pomo_session ~check_todo
+    | State.Pomo_dismiss ->
+        pause_and_stash_current_pomo ();
+        st.pomo.active_block_id <- None;
+        st.pomo.mode <- State.Focus;
+        let mins = st.doc.settings.default_pomo_minutes in
+        st.pomo.total_secs <- mins * 60;
+        st.pomo.remaining_secs <- mins * 60;
+        st.pomo.completed_banner <- None;
+        render_all ()
+    | State.Pomo_toggle_mute ->
+        st.pomo.muted <- not st.pomo.muted;
+        State.persist_prefs st;
+        render_topbar ()
+    | State.Pomo_jump_to_block -> (
+        match st.pomo.active_block_id with
+        | None -> ()
+        | Some bid -> (
+            match Doc.find_page_of_block st.doc bid with
+            | None -> ()
+            | Some pid ->
+                st.main_view <- State.Page_view { page_id = pid; zoom_block_id = None };
+                st.focused <-
+                  Some
+                    {
+                      pane = State.Main_pane;
+                      embed_host = None;
+                      block_id = bid;
+                      mode = State.Wysiwyg;
+                      caret = `End;
+                    };
+                render_all ()))
+    | State.Open_slash_menu menu ->
+        st.slash_menu <- Some menu;
+        st.link_menu <- None;
+        render_floating ()
+    | State.Update_slash_selection sel ->
+        (match st.slash_menu with
+        | Some m -> st.slash_menu <- Some { m with selected = sel }
+        | None -> ());
+        render_floating ()
+    | State.Close_slash_menu ->
+        st.slash_menu <- None;
+        render_floating ()
+    | State.Exec_slash_command { pane; embed_host; block_id; cmd_id } -> (
+        st.slash_menu <- None;
+        match Doc.get_block st.doc block_id with
+        | None -> render_floating ()
+        | Some blk ->
+            State.push_undo st;
+            let cleaned = Outliner_view.strip_trailing_slash_token blk.content in
+            let next_content =
+              match cmd_id with
+              | "todo" -> Syntax.set_todo_state cleaned Syntax.Todo
+              | "today-tag" -> Syntax.add_tag ~tag:"today" cleaned
+              | "query" -> "{{query: #today}}"
+              | "query-cat" -> {|{{query: under:"Professional Popcorn" todo}}|}
+              | "query-todo" -> "{{query: #cocyrus todo}}"
+              | "pomo25" -> Syntax.ensure_pomo ~minutes:25 cleaned
+              | "pomo15" -> Syntax.ensure_pomo ~minutes:15 cleaned
+              | "pomo50" -> Syntax.ensure_pomo ~minutes:50 cleaned
+              | "h2" -> "## " ^ (Syntax.parse_block_meta cleaned).body
+              | "h3" -> "### " ^ (Syntax.parse_block_meta cleaned).body
+              | "now" ->
+                  if cleaned = "" then now_hhmm () ^ " "
+                  else cleaned ^ " " ^ now_hhmm () ^ " "
+              | "today" ->
+                  let t = Date.format_long st.today in
+                  if cleaned = "" then Printf.sprintf "[[%s]] " t
+                  else Printf.sprintf "%s [[%s]] " cleaned t
+              | "todos" ->
+                  if cleaned = "" then "[[Long-Term Todos]] "
+                  else cleaned ^ " [[Long-Term Todos]] "
+              | _ -> cleaned
+            in
+            let next_mode =
+              match cmd_id with
+              | "query" | "query-cat" | "query-todo" -> State.Raw
+              | _ -> (
+                  match st.focused with Some f -> f.mode | None -> State.Wysiwyg)
+            in
+            st.doc <- Ops.update_block_content ~now st.doc block_id next_content;
+            sync_pomo_duration_if_changed st ~block_id ~old_content:blk.content
+              ~new_content:next_content;
+            st.focused <-
+              Some { pane; embed_host; block_id; mode = next_mode; caret = `End };
+            save_and_render ())
+    | State.Open_link_menu menu ->
+        st.link_menu <- Some menu;
+        st.slash_menu <- None;
+        render_floating ()
+    | State.Update_link_selection sel ->
+        (match st.link_menu with
+        | Some m -> st.link_menu <- Some { m with selected = sel }
+        | None -> ());
+        render_floating ()
+    | State.Close_link_menu ->
+        st.link_menu <- None;
+        render_floating ()
+    | State.Exec_link_complete { pane; embed_host; block_id; title } -> (
+        st.link_menu <- None;
+        match Doc.get_block st.doc block_id with
+        | None -> render_floating ()
+        | Some blk ->
+            State.push_undo st;
+            let next_content = Outliner_view.complete_link_token blk.content title in
+            let doc, _ = Ops.ensure_page ~now st.doc title in
+            let cur_mode =
+              match st.focused with Some f -> f.mode | None -> State.Wysiwyg
+            in
+            st.doc <- Ops.update_block_content ~now doc block_id next_content;
+            st.focused <-
+              Some { pane; embed_host; block_id; mode = cur_mode; caret = `End };
+            save_and_render ())
+    | State.Toggle_cmd_palette ->
+        st.cmd_palette_open <- not st.cmd_palette_open;
+        st.cmd_query <- "";
+        st.cmd_selected <- 0;
+        if st.cmd_palette_open then st.shortcuts_open <- false;
+        render_modals ()
+    | State.Set_cmd_query q ->
+        st.cmd_query <- q;
+        st.cmd_selected <- 0;
+        render_modals ()
+    | State.Set_cmd_selected idx ->
+        st.cmd_selected <- idx;
+        render_modals ()
+    | State.Toggle_shortcuts ->
+        st.shortcuts_open <- not st.shortcuts_open;
+        if st.shortcuts_open then st.cmd_palette_open <- false;
+        render_modals ()
+    | State.Toggle_theme ->
+        st.theme <- (match st.theme with `Light -> `Dark | `Dark -> `Light);
+        State.persist_prefs st;
+        apply_theme st.theme;
+        render_all ()
+    | State.Undo -> (
+        match st.undo_stack with
+        | prev :: rest ->
+            let old_doc = st.doc in
+            st.redo_stack <- st.doc :: st.redo_stack;
+            st.undo_stack <- rest;
+            st.doc <- prev;
+            (match st.pomo.active_block_id with
+            | Some aid ->
+                let old_c =
+                  match Doc.get_block old_doc aid with Some b -> b.content | None -> ""
+                in
+                let new_c =
+                  match Doc.get_block prev aid with Some b -> b.content | None -> ""
+                in
+                sync_pomo_duration_if_changed st ~block_id:aid ~old_content:old_c
+                  ~new_content:new_c
+            | None -> ());
+            st.needs_undo_checkpoint <- true;
+            st.last_edit_block_id <- None;
+            st.last_edit_ts <- 0.0;
+            st.slash_menu <- None;
+            st.link_menu <- None;
+            st.focused <-
+              (match st.focused with
+              | Some f when Option.is_some (Doc.get_block prev f.block_id) ->
+                  Some { f with caret = `End }
+              | _ -> None);
+            save_and_render ();
+            show_toast "Undid last change"
+        | [] -> show_toast "Nothing to undo")
+    | State.Redo -> (
+        match st.redo_stack with
+        | next :: rest ->
+            let old_doc = st.doc in
+            st.undo_stack <- st.doc :: st.undo_stack;
+            st.redo_stack <- rest;
+            st.doc <- next;
+            (match st.pomo.active_block_id with
+            | Some aid ->
+                let old_c =
+                  match Doc.get_block old_doc aid with Some b -> b.content | None -> ""
+                in
+                let new_c =
+                  match Doc.get_block next aid with Some b -> b.content | None -> ""
+                in
+                sync_pomo_duration_if_changed st ~block_id:aid ~old_content:old_c
+                  ~new_content:new_c
+            | None -> ());
+            st.needs_undo_checkpoint <- true;
+            st.last_edit_block_id <- None;
+            st.last_edit_ts <- 0.0;
+            st.slash_menu <- None;
+            st.link_menu <- None;
+            st.focused <-
+              (match st.focused with
+              | Some f when Option.is_some (Doc.get_block next f.block_id) ->
+                  Some { f with caret = `End }
+              | _ -> None);
+            save_and_render ();
+            show_toast "Redid change"
+        | [] -> show_toast "Nothing to redo")
+    | State.Export_json ->
+        let payload = Codec.to_pretty_string st.doc in
+        let fname = Printf.sprintf "cocyrus-%s.json" (Date.to_iso st.today) in
+        download_text_file ~filename:fname ~mime:"application/json" payload;
+        show_toast ("Exported " ^ fname)
+    | State.Import_json ->
+        trigger_file_upload ~accept:".json,application/json" ~on_load:(fun raw ->
+            match Codec.of_string raw with
+            | Ok imported ->
+                State.push_undo st;
+                st.doc <- imported;
+                let doc, today_page =
+                  Ops.ensure_daily_page ~now:(now_ms ()) st.doc st.today
+                in
+                st.doc <- doc;
+                st.main_view <-
+                  State.Page_view { page_id = today_page.id; zoom_block_id = None };
+                st.right_tabs <- [ st.doc.settings.backlog_page_id ];
+                st.right_active_tab <- st.doc.settings.backlog_page_id;
+                save_and_render ();
+                show_toast "Imported cocyrus graph"
+            | Error err -> show_toast ("Import failed: " ^ err))
+    | State.Reset_demo ->
+        State.push_undo st;
+        let fresh = Seed.create_initial_doc ~today:st.today ~now:(now_ms ()) in
+        st.doc <- fresh;
+        let today_pid = State.current_today_page_id st in
+        st.main_view <- State.Page_view { page_id = today_pid; zoom_block_id = None };
+        st.right_tabs <- [ st.doc.settings.backlog_page_id ];
+        st.right_active_tab <- st.doc.settings.backlog_page_id;
+        st.focused <- None;
+        st.selection <- None;
+        save_and_render ();
+        show_toast "Reset to fresh demo workspace"
+  in
+
+  (* Install Roam-style drag-across-blocks multi-selection listeners *)
+  Outliner_view.install_drag_select_listeners st dispatch;
+
+  (* Clicking outside any block row or selection bar clears multi-block selection *)
+  ignore
+    (Dom_html.addEventListener doc Dom_html.Event.click
+       (Dom_html.handler (fun ev ->
+            (match st.selection with
+            | None -> ()
+            | Some _ -> (
+                match Js.Opt.to_option ev##.target with
+                | None -> ()
+                | Some tgt -> (
+                    match Js.Opt.to_option (Dom_html.CoerceTo.element tgt) with
+                    | None -> ()
+                    | Some el ->
+                        let keep =
+                          Js.Opt.test
+                            (el##closest
+                               (Js.string
+                                  ".selection-bar, .block-row[data-sel-block], .modal-backdrop"))
+                        in
+                        if not keep then dispatch (State.Set_selection None))));
+            Js._true))
+       Js._false);
+
+  (* Global keyboard shortcuts (including multi-block selection actions) *)
+  ignore
+    (Dom_html.addEventListener doc Dom_html.Event.keydown
+       (Dom_html.handler (fun ev ->
+            let key = event_key ev in
+            let meta_or_ctrl = Js.to_bool ev##.metaKey || Js.to_bool ev##.ctrlKey in
+            let shift = Js.to_bool ev##.shiftKey in
+            let in_input = is_any_text_input_focused () in
+            if meta_or_ctrl && (key = "k" || key = "K") then (
+              Dom.preventDefault ev;
+              dispatch State.Toggle_cmd_palette;
+              Js._false)
+            else if meta_or_ctrl && key = "\\" then (
+              Dom.preventDefault ev;
+              dispatch State.Toggle_right_pane;
+              Js._false)
+            else if
+              meta_or_ctrl && (key = "z" || key = "Z")
+              && not (is_aux_input_focused ())
+            then (
+              Dom.preventDefault ev;
+              dispatch (if shift then State.Redo else State.Undo);
+              Js._false)
+            else if
+              meta_or_ctrl && (key = "y" || key = "Y")
+              && not (is_aux_input_focused ())
+            then (
+              Dom.preventDefault ev;
+              dispatch State.Redo;
+              Js._false)
+            else if Option.is_some st.selection && not in_input then
+              match key with
+              | "Escape" ->
+                  Dom.preventDefault ev;
+                  dispatch (State.Set_selection None);
+                  Js._false
+              | "Backspace" | "Delete" ->
+                  Dom.preventDefault ev;
+                  dispatch State.Selection_delete;
+                  Js._false
+              | "Tab" ->
+                  Dom.preventDefault ev;
+                  dispatch
+                    (if shift then State.Selection_outdent
+                     else State.Selection_indent);
+                  Js._false
+              | "Enter" when meta_or_ctrl ->
+                  Dom.preventDefault ev;
+                  dispatch State.Selection_toggle_todo;
+                  Js._false
+              | ("c" | "C") when meta_or_ctrl ->
+                  Dom.preventDefault ev;
+                  dispatch (State.Selection_copy { cut = false });
+                  Js._false
+              | ("x" | "X") when meta_or_ctrl ->
+                  Dom.preventDefault ev;
+                  dispatch (State.Selection_copy { cut = true });
+                  Js._false
+              | "ArrowUp" when shift ->
+                  Dom.preventDefault ev;
+                  dispatch (State.Extend_selection_vertical (-1));
+                  Js._false
+              | "ArrowDown" when shift ->
+                  Dom.preventDefault ev;
+                  dispatch (State.Extend_selection_vertical 1);
+                  Js._false
+              | ("ArrowUp" | "ArrowLeft") when not shift -> (
+                  match st.selection with
+                  | Some s ->
+                      Dom.preventDefault ev;
+                      let target_id =
+                        match s.block_ids with
+                        | first :: _ -> first
+                        | [] -> s.anchor_id
+                      in
+                      dispatch
+                        (State.Focus_block
+                           {
+                             pane = s.pane;
+                             embed_host = s.embed_host;
+                             block_id = target_id;
+                             mode = State.Wysiwyg;
+                             caret = `Start;
+                           });
+                      Js._false
+                  | None -> Js._true)
+              | ("ArrowDown" | "ArrowRight") when not shift -> (
+                  match st.selection with
+                  | Some s ->
+                      Dom.preventDefault ev;
+                      let target_id =
+                        match List.rev s.block_ids with
+                        | last :: _ -> last
+                        | [] -> s.head_id
+                      in
+                      dispatch
+                        (State.Focus_block
+                           {
+                             pane = s.pane;
+                             embed_host = s.embed_host;
+                             block_id = target_id;
+                             mode = State.Wysiwyg;
+                             caret = `End;
+                           });
+                      Js._false
+                  | None -> Js._true)
+              | _ -> Js._true
+            else if key = "?" && not in_input then (
+              Dom.preventDefault ev;
+              dispatch State.Toggle_shortcuts;
+              Js._false)
+            else if key = "Escape" && st.shortcuts_open then (
+              Dom.preventDefault ev;
+              dispatch State.Toggle_shortcuts;
+              Js._false)
+            else Js._true))
+       Js._false);
+
+  (* 1-second Pomodoro ticker (zero outliner re-renders while ticking!) *)
+  ignore
+    (win##setInterval
+       (Js.wrap_callback (fun () ->
+            if st.pomo.running then (
+              st.pomo.remaining_secs <- st.pomo.remaining_secs - 1;
+              if st.pomo.remaining_secs <= 0 then
+                complete_pomo_session ~check_todo:false
+              else Pomo_bar.update_live_tick_dom st)))
+       (Js.number_of_float 1000.0));
+
+  render_all ()
+
+let () =
+  Dom_html.window##.onload :=
+    Dom_html.handler (fun _ ->
+        boot ();
+        Js._false)

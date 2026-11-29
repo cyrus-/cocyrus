@@ -1,0 +1,2187 @@
+(* Recursive outliner tree component used in both Main Pane and Right Split Pane.
+   Supports:
+   - Rich resting rendering & inline-editable live {{query: ...}} / {{embed: ...}} blocks
+   - Borderless click-to-edit textareas with Roam/Logseq keyboard controls
+   - 60fps HTML5 Drag & Drop (Before / Inside / After) within and across panes
+   - Compact hover actions (Mark #today toggle, Start Pomodoro)
+   - Floating Slash Command & Wiki-Link Autocomplete popups *)
+
+open Js_of_ocaml
+open Cocyrus_core
+open Dom_util
+
+(* Module-level drag state to avoid any DOM re-render during dragover *)
+type drag_tracker = {
+  mutable source_id : Doc.block_id option;
+  mutable active_row : Dom_html.divElement Js.t option;
+  mutable active_placement : Ops.drop_placement option;
+  mutable dragging_node : Dom_html.divElement Js.t option;
+}
+
+let drag =
+  {
+    source_id = None;
+    active_row = None;
+    active_placement = None;
+    dragging_node = None;
+  }
+
+let clear_row_drop_classes (row : Dom_html.divElement Js.t) =
+  row##.classList##remove (Js.string "drop-before");
+  row##.classList##remove (Js.string "drop-inside");
+  row##.classList##remove (Js.string "drop-after")
+
+let clear_all_drag_visuals () =
+  (match drag.active_row with
+  | Some r -> clear_row_drop_classes r
+  | None -> ());
+  (match drag.dragging_node with
+  | Some n -> n##.classList##remove (Js.string "is-dragging")
+  | None -> ());
+  drag.active_row <- None;
+  drag.active_placement <- None;
+  drag.dragging_node <- None
+
+let set_row_drop_visual (row : Dom_html.divElement Js.t)
+    (placement : Ops.drop_placement) =
+  (match drag.active_row with
+  | Some prev when prev != row -> clear_row_drop_classes prev
+  | _ -> ());
+  clear_row_drop_classes row;
+  let cls =
+    match placement with
+    | Ops.Before -> "drop-before"
+    | Ops.Inside -> "drop-inside"
+    | Ops.After -> "drop-after"
+  in
+  row##.classList##add (Js.string cls);
+  drag.active_row <- Some row;
+  drag.active_placement <- Some placement
+
+let detect_slash_trigger text caret =
+  let len = min caret (String.length text) in
+  let prefix = String.sub text 0 len in
+  let rec find_slash i =
+    if i < 0 then None
+    else
+      let c = prefix.[i] in
+      if c = '/' then
+        if i = 0 || prefix.[i - 1] = ' ' || prefix.[i - 1] = '\n' then
+          Some (String.sub prefix (i + 1) (len - (i + 1)))
+        else None
+      else if c = ' ' || c = '\n' || c = '\t' then None
+      else find_slash (i - 1)
+  in
+  find_slash (len - 1)
+
+let detect_link_trigger text caret =
+  let len = min caret (String.length text) in
+  let prefix = String.sub text 0 len in
+  let rec find_open i =
+    if i < 1 then None
+    else if prefix.[i] = ']' && prefix.[i - 1] = ']' then None
+    else if prefix.[i] = '[' && prefix.[i - 1] = '[' then
+      let q = String.sub prefix (i + 1) (len - (i + 1)) in
+      if String.contains q '\n' then None else Some q
+    else find_open (i - 1)
+  in
+  find_open (len - 1)
+
+let strip_trailing_slash_token text =
+  let len = String.length text in
+  let rec find_slash i =
+    if i < 0 then None
+    else
+      let c = text.[i] in
+      if c = '/' && (i = 0 || text.[i - 1] = ' ' || text.[i - 1] = '\n') then
+        Some i
+      else if c = ' ' || c = '\n' then None
+      else find_slash (i - 1)
+  in
+  match find_slash (len - 1) with
+  | Some idx -> String.trim (String.sub text 0 idx)
+  | None -> text
+
+let complete_link_token text title =
+  let len = String.length text in
+  let rec find_open i =
+    if i < 1 then None
+    else if text.[i] = ']' && text.[i - 1] = ']' then None
+    else if text.[i] = '[' && text.[i - 1] = '[' then Some (i - 1)
+    else find_open (i - 1)
+  in
+  match find_open (len - 1) with
+  | Some idx ->
+      let before = String.sub text 0 idx in
+      Printf.sprintf "%s[[%s]] " before title
+  | None -> Printf.sprintf "%s [[%s]] " text title
+
+type pane_opts = {
+  pane : State.pane_id;
+  page_id : Doc.page_id;
+  zoom_block_id : Doc.block_id option;
+  is_daily_note : bool;
+  is_template : bool;
+}
+
+let context_date_for_page (st : State.t) page_id =
+  match Doc.get_page st.doc page_id with
+  | Some { kind = Doc.Daily iso; _ } ->
+      Option.value (Date.of_iso iso) ~default:st.today
+  | _ -> st.today
+
+let host_attr = function None -> "" | Some id -> id
+
+let pane_attr = function State.Main_pane -> "main" | State.Right_pane -> "right"
+
+let is_block_selected (st : State.t) ~pane ~embed_host block_id =
+  match st.selection with
+  | Some s ->
+      s.pane = pane && s.embed_host = embed_host && List.mem block_id s.block_ids
+  | None -> false
+
+(* Roam-style drag-across-blocks selection engine.
+   Starts passively on mousedown inside any block (resting text or active textarea);
+   the instant the pointer crosses into another block, promotes seamlessly to
+   multi-block selection at 60fps with zero mid-drag DOM rebuilds. *)
+type sel_drag_state = {
+  pane : State.pane_id;
+  embed_host : Doc.block_id option;
+  page_id : Doc.page_id;
+  zoom : Doc.block_id option;
+  anchor_id : Doc.block_id;
+  start_x : float;
+  start_y : float;
+  mutable max_drag_px : float;
+  mutable started_multi : bool;
+  mutable last_head : Doc.block_id;
+  mutable last_ids : Doc.block_id list;
+}
+
+let active_sel_drag : sel_drag_state option ref = ref None
+let suppress_next_click : bool ref = ref false
+let last_pointer_drag_px : float ref = ref 0.0
+
+(* Defer blur re-renders while a mouse button is held down so switching focus
+   from block A to block B (or clicking a button) never destroys the click
+   target mid-click before mouseup/click fires! *)
+let pointer_is_down : bool ref = ref false
+
+let pending_blur :
+    (State.pane_id * Doc.block_id option * Doc.block_id) option ref =
+  ref None
+
+let list_dom_rows ~pane ~embed_host : (Doc.block_id * Dom_html.element Js.t) list =
+  let sel =
+    Printf.sprintf {|.block-row[data-sel-pane="%s"][data-sel-host="%s"]|}
+      (pane_attr pane) (host_attr embed_host)
+  in
+  let nodes = doc##querySelectorAll (Js.string sel) in
+  let acc = ref [] in
+  for i = 0 to nodes##.length - 1 do
+    match Js.Opt.to_option (nodes##item i) with
+    | Some el -> (
+        match Js.Opt.to_option (el##getAttribute (Js.string "data-sel-block")) with
+        | Some bid -> acc := (Js.to_string bid, el) :: !acc
+        | None -> ())
+    | None -> ()
+  done;
+  List.rev !acc
+
+let slice_block_range rows ~anchor_id ~head_id =
+  let ids = List.map fst rows in
+  match (Ops.list_index_of anchor_id ids, Ops.list_index_of head_id ids) with
+  | Some ia, Some ih ->
+      let lo = min ia ih in
+      let hi = max ia ih in
+      let out = ref [] in
+      List.iteri
+        (fun i id -> if i >= lo && i <= hi then out := id :: !out)
+        ids;
+      List.rev !out
+  | _ -> [ anchor_id ]
+
+let apply_dom_selection_highlight rows selected_ids =
+  let set =
+    List.fold_left (fun s id -> Doc.StringSet.add id s) Doc.StringSet.empty selected_ids
+  in
+  List.iter
+    (fun (bid, row_el) ->
+      match Js.Opt.to_option row_el##.parentNode with
+      | Some parent -> (
+          match Js.Opt.to_option (Dom_html.CoerceTo.element parent) with
+          | Some pel ->
+              if Doc.StringSet.mem bid set then
+                pel##.classList##add (Js.string "is-selected")
+              else pel##.classList##remove (Js.string "is-selected")
+          | None -> ())
+      | None -> ())
+    rows
+
+let hit_test_row_by_y rows cy =
+  match rows with
+  | [] -> None
+  | (first_id, first_el) :: _ ->
+      let first_r = first_el##getBoundingClientRect in
+      if cy < Js.to_float first_r##.top then Some first_id
+      else
+        let best = ref (first_id, Float.infinity) in
+        let exact = ref None in
+        List.iter
+          (fun (bid, el) ->
+            let r = el##getBoundingClientRect in
+            let t = Js.to_float r##.top in
+            let b = Js.to_float r##.bottom in
+            if cy >= t && cy <= b then exact := Some bid
+            else
+              let mid = (t +. b) *. 0.5 in
+              let dist = Float.abs (cy -. mid) in
+              if dist < snd !best then best := (bid, dist))
+          rows;
+        match !exact with Some id -> Some id | None -> Some (fst !best)
+
+let target_is_interactive (ev : Dom_html.mouseEvent Js.t) =
+  match Js.Opt.to_option ev##.target with
+  | None -> false
+  | Some tgt -> (
+      match Js.Opt.to_option (Dom_html.CoerceTo.element tgt) with
+      | None -> false
+      | Some el ->
+          Js.Opt.test
+            (el##closest
+               (Js.string
+                  "button, a, .wiki-link, .inline-tag, .inline-pomo, .block-ref-badge, .query-embed-hdr")))
+
+let attach_selection_mousedown (st : State.t) dispatch
+    (row : Dom_html.divElement Js.t) ~(pane : State.pane_id)
+    ~(embed_host : Doc.block_id option) ~(page_id : Doc.page_id)
+    ~(zoom : Doc.block_id option) (blk : Doc.block) =
+  set_attr row "data-sel-pane" (pane_attr pane);
+  set_attr row "data-sel-host" (host_attr embed_host);
+  set_attr row "data-sel-block" blk.id;
+  ignore
+    (Dom_html.addEventListener row Dom_html.Event.mousedown
+       (Dom_html.handler (fun ev ->
+            if ev##.button <> 0 || target_is_interactive ev then Js._true
+            else if Js.to_bool ev##.shiftKey then (
+              (* Shift+Click extends multi-block selection from current anchor/focus *)
+              let anchor_opt =
+                match st.selection with
+                | Some s when s.pane = pane && s.embed_host = embed_host ->
+                    Some s.anchor_id
+                | _ -> (
+                    match st.focused with
+                    | Some f when f.pane = pane && f.embed_host = embed_host ->
+                        Some f.block_id
+                    | _ -> None)
+              in
+              match anchor_opt with
+              | Some anchor_id ->
+                  Dom.preventDefault ev;
+                  Dom_util.clear_browser_selection ();
+                  let rows = list_dom_rows ~pane ~embed_host in
+                  let block_ids =
+                    slice_block_range rows ~anchor_id ~head_id:blk.id
+                  in
+                  suppress_next_click := true;
+                  ignore
+                    (win##setTimeout
+                       (Js.wrap_callback (fun () -> suppress_next_click := false))
+                       (Js.number_of_float 0.0));
+                  dispatch
+                    (State.Set_selection
+                       (Some
+                          {
+                            pane;
+                            embed_host;
+                            page_id;
+                            zoom;
+                            anchor_id;
+                            head_id = blk.id;
+                            block_ids;
+                          }));
+                  Js._false
+              | None -> Js._true)
+            else (
+              let sx = Js.float_of_number ev##.clientX in
+              let sy = Js.float_of_number ev##.clientY in
+              active_sel_drag :=
+                Some
+                  {
+                    pane;
+                    embed_host;
+                    page_id;
+                    zoom;
+                    anchor_id = blk.id;
+                    start_x = sx;
+                    start_y = sy;
+                    max_drag_px = 0.0;
+                    started_multi = false;
+                    last_head = blk.id;
+                    last_ids = [ blk.id ];
+                  };
+              Js._true)))
+       Js._false)
+
+let install_drag_select_listeners (st : State.t) dispatch =
+  (* Capture-phase mousedown marks pointer_is_down BEFORE any active editor's
+     blur event fires, preventing synchronous blur re-renders from detaching
+     the element the user is actively clicking on. *)
+  ignore
+    (Dom_html.addEventListener doc Dom_html.Event.mousedown
+       (Dom_html.handler (fun _ ->
+            pointer_is_down := true;
+            pending_blur := None;
+            last_pointer_drag_px := 0.0;
+            Js._true))
+       Js._true);
+
+  ignore
+    (Dom_html.addEventListener win Dom_html.Event.blur
+       (Dom_html.handler (fun _ ->
+            pointer_is_down := false;
+            Js._true))
+       Js._false);
+
+  ignore
+    (Dom_html.addEventListener doc Dom_html.Event.mousemove
+       (Dom_html.handler (fun ev ->
+            match !active_sel_drag with
+            | None -> Js._true
+            | Some d ->
+                let buttons : int = Js.Unsafe.get ev (Js.string "buttons") in
+                if buttons land 1 = 0 then (
+                  doc##.body##removeAttribute (Js.string "data-block-selecting");
+                  active_sel_drag := None;
+                  Js._true)
+                else
+                  let cx = Js.float_of_number ev##.clientX in
+                  let cy = Js.float_of_number ev##.clientY in
+                  let dx = cx -. d.start_x in
+                  let dy = cy -. d.start_y in
+                  let dist = Float.sqrt ((dx *. dx) +. (dy *. dy)) in
+                  if dist > d.max_drag_px then d.max_drag_px <- dist;
+                  let rows =
+                    list_dom_rows ~pane:d.pane ~embed_host:d.embed_host
+                  in
+                  match hit_test_row_by_y rows cy with
+                  | None -> Js._true
+                  | Some cur_id ->
+                      if (not d.started_multi) && cur_id <> d.anchor_id then (
+                        d.started_multi <- true;
+                        suppress_next_click := true;
+                        pending_blur := None;
+                        (* Blur any active editor (textarea or contenteditable) cleanly *)
+                        st.is_rendering <- true;
+                        Fun.protect
+                          ~finally:(fun () -> st.is_rendering <- false)
+                          (fun () ->
+                            match Js.Opt.to_option doc##.activeElement with
+                            | Some el ->
+                                ignore (Js.Unsafe.meth_call el "blur" [||])
+                            | None -> ());
+                        Dom_util.clear_browser_selection ();
+                        set_attr doc##.body "data-block-selecting" "true");
+                      if d.started_multi then (
+                        Dom_util.clear_browser_selection ();
+                        let range_ids =
+                          slice_block_range rows ~anchor_id:d.anchor_id
+                            ~head_id:cur_id
+                        in
+                        d.last_head <- cur_id;
+                        d.last_ids <- range_ids;
+                        apply_dom_selection_highlight rows range_ids);
+                      Js._true))
+       Js._false);
+
+  ignore
+    (Dom_html.addEventListener doc Dom_html.Event.mouseup
+       (Dom_html.handler (fun _ ->
+            pointer_is_down := false;
+            (match !active_sel_drag with
+            | None -> ()
+            | Some d ->
+                doc##.body##removeAttribute (Js.string "data-block-selecting");
+                active_sel_drag := None;
+                last_pointer_drag_px := d.max_drag_px;
+                if d.started_multi then (
+                  pending_blur := None;
+                  Dom_util.clear_browser_selection ();
+                  suppress_next_click := true;
+                  ignore
+                    (win##setTimeout
+                       (Js.wrap_callback (fun () -> suppress_next_click := false))
+                       (Js.number_of_float 0.0));
+                  dispatch
+                    (State.Set_selection
+                       (Some
+                          {
+                            pane = d.pane;
+                            embed_host = d.embed_host;
+                            page_id = d.page_id;
+                            zoom = d.zoom;
+                            anchor_id = d.anchor_id;
+                            head_id = d.last_head;
+                            block_ids = d.last_ids;
+                          }))));
+            (* Flush any deferred blur AFTER the browser delivers the click event
+               (so Focus_block / button onclick runs first on the very first click). *)
+            (match !pending_blur with
+            | Some (p, eh, bid) ->
+                ignore
+                  (win##setTimeout
+                     (Js.wrap_callback (fun () ->
+                          match !pending_blur with
+                          | Some (p2, eh2, bid2)
+                            when p2 = p && eh2 = eh && bid2 = bid ->
+                              pending_blur := None;
+                              if not st.is_rendering then
+                                dispatch
+                                  (State.Blur_block
+                                     { pane = p2; embed_host = eh2; block_id = bid2 })
+                          | _ -> ()))
+                     (Js.number_of_float 0.0))
+            | None -> ());
+            Js._true))
+       Js._false)
+
+let render_editor (st : State.t) dispatch (opts : pane_opts)
+    ~(embed_host : Doc.block_id option) ~(nav_page_id : Doc.page_id)
+    (blk : Doc.block) =
+  let ta = Dom_html.createTextarea doc in
+  let meta = Syntax.parse_block_meta blk.content in
+  let h_cls =
+    match meta.heading with
+    | 1 -> " is-h1"
+    | 2 -> " is-h2"
+    | 3 -> " is-h3"
+    | _ -> ""
+  in
+  set_classes ta ("block-editor" ^ h_cls);
+  set_attr ta "rows" "1";
+  set_attr ta "spellcheck" "true";
+  set_attr ta "data-editor-pane"
+    (match opts.pane with State.Main_pane -> "main" | State.Right_pane -> "right");
+  set_attr ta "data-editor-host" (host_attr embed_host);
+  set_attr ta "data-editor-block" blk.id;
+  ta##.value := Js.string blk.content;
+
+  ta##.oninput :=
+    Dom_html.handler (fun _ ->
+        let content = Js.to_string ta##.value in
+        auto_resize_textarea ta;
+        dispatch
+          (State.Edit_block_live { pane = opts.pane; block_id = blk.id; content });
+        let caret, _ = get_caret ta in
+        let x, top_y, bottom_y = get_rect ta in
+        (match detect_slash_trigger content caret with
+        | Some q ->
+            dispatch
+              (State.Open_slash_menu
+                 {
+                   pane = opts.pane;
+                   embed_host;
+                   block_id = blk.id;
+                   query = q;
+                   selected = 0;
+                   x;
+                   top_y;
+                   bottom_y;
+                 })
+        | None -> (
+            if Option.is_some st.slash_menu then dispatch State.Close_slash_menu;
+            match detect_link_trigger content caret with
+            | Some q ->
+                dispatch
+                  (State.Open_link_menu
+                     {
+                       pane = opts.pane;
+                       embed_host;
+                       block_id = blk.id;
+                       query = q;
+                       selected = 0;
+                       x;
+                       top_y;
+                       bottom_y;
+                     })
+            | None ->
+                if Option.is_some st.link_menu then dispatch State.Close_link_menu));
+        Js._true);
+
+  ta##.onkeydown :=
+    Dom_html.handler (fun ev ->
+        let key = event_key ev in
+        let meta_or_ctrl = Js.to_bool ev##.metaKey || Js.to_bool ev##.ctrlKey in
+        let shift = Js.to_bool ev##.shiftKey in
+        let alt = Js.to_bool ev##.altKey in
+        let sel_start, sel_end = get_caret ta in
+        let text_val = Js.to_string ta##.value in
+
+        (* 1. Intercept when Slash Menu is open *)
+        match st.slash_menu with
+        | Some sm when sm.block_id = blk.id && sm.embed_host = embed_host -> (
+            let items = State.filter_slash_items sm.query in
+            let count = List.length items in
+            match key with
+            | "ArrowDown" when count > 0 ->
+                Dom.preventDefault ev;
+                dispatch (State.Update_slash_selection ((sm.selected + 1) mod count));
+                Js._false
+            | "ArrowUp" when count > 0 ->
+                Dom.preventDefault ev;
+                dispatch
+                  (State.Update_slash_selection ((sm.selected - 1 + count) mod count));
+                Js._false
+            | ("Enter" | "Tab") when count > 0 ->
+                Dom.preventDefault ev;
+                let idx = max 0 (min (count - 1) sm.selected) in
+                let chosen = List.nth items idx in
+                dispatch
+                  (State.Exec_slash_command
+                     {
+                       pane = opts.pane;
+                       embed_host;
+                       block_id = blk.id;
+                       cmd_id = chosen.cmd_id;
+                     });
+                Js._false
+            | "Escape" ->
+                Dom.preventDefault ev;
+                dispatch State.Close_slash_menu;
+                Js._false
+            | _ -> Js._true)
+        | _ -> (
+            (* 2. Intercept when Wiki Link Autocomplete is open *)
+            match st.link_menu with
+            | Some lm when lm.block_id = blk.id && lm.embed_host = embed_host -> (
+                let pages =
+                  Doc.all_pages st.doc
+                  |> List.filter (fun (p : Doc.page) ->
+                         lm.query = "" || Doc.contains_ci ~needle:lm.query p.title)
+                in
+                let candidates =
+                  let titles = List.map (fun (p : Doc.page) -> p.title) pages in
+                  let trimmed = String.trim lm.query in
+                  if
+                    trimmed <> ""
+                    && not
+                         (List.exists
+                            (fun t ->
+                              String.lowercase_ascii t = String.lowercase_ascii trimmed)
+                            titles)
+                  then titles @ [ trimmed ]
+                  else titles
+                in
+                let count = List.length candidates in
+                match key with
+                | "ArrowDown" when count > 0 ->
+                    Dom.preventDefault ev;
+                    dispatch (State.Update_link_selection ((lm.selected + 1) mod count));
+                    Js._false
+                | "ArrowUp" when count > 0 ->
+                    Dom.preventDefault ev;
+                    dispatch
+                      (State.Update_link_selection ((lm.selected - 1 + count) mod count));
+                    Js._false
+                | ("Enter" | "Tab") when count > 0 ->
+                    Dom.preventDefault ev;
+                    let idx = max 0 (min (count - 1) lm.selected) in
+                    let title = List.nth candidates idx in
+                    dispatch
+                      (State.Exec_link_complete
+                         { pane = opts.pane; embed_host; block_id = blk.id; title });
+                    Js._false
+                | "Escape" ->
+                    Dom.preventDefault ev;
+                    dispatch State.Close_link_menu;
+                    Js._false
+                | _ -> Js._true)
+            | _ -> (
+                (* 3. Standard Outliner Shortcuts *)
+                match key with
+                | "Enter" when meta_or_ctrl ->
+                    Dom.preventDefault ev;
+                    dispatch (State.Toggle_todo blk.id);
+                    Js._false
+                | "Enter" when not shift ->
+                    Dom.preventDefault ev;
+                    dispatch
+                      (State.Split_block
+                         {
+                           pane = opts.pane;
+                           embed_host;
+                           block_id = blk.id;
+                           caret_pos = sel_start;
+                         });
+                    Js._false
+                | "Tab" when shift ->
+                    Dom.preventDefault ev;
+                    dispatch
+                      (State.Outdent_block
+                         {
+                           pane = opts.pane;
+                           embed_host;
+                           block_id = blk.id;
+                           zoom = opts.zoom_block_id;
+                           caret_pos = sel_start;
+                         });
+                    Js._false
+                | "Tab" ->
+                    Dom.preventDefault ev;
+                    dispatch
+                      (State.Indent_block
+                         {
+                           pane = opts.pane;
+                           embed_host;
+                           block_id = blk.id;
+                           caret_pos = sel_start;
+                         });
+                    Js._false
+                | "Backspace" when sel_start = 0 && sel_end = 0 ->
+                    Dom.preventDefault ev;
+                    dispatch
+                      (State.Backspace_start
+                         {
+                           pane = opts.pane;
+                           embed_host;
+                           page_id = nav_page_id;
+                           zoom = opts.zoom_block_id;
+                           block_id = blk.id;
+                         });
+                    Js._false
+                | "ArrowUp" when alt ->
+                    Dom.preventDefault ev;
+                    dispatch
+                      (State.Move_block
+                         {
+                           pane = opts.pane;
+                           embed_host;
+                           block_id = blk.id;
+                           delta = -1;
+                           caret_pos = sel_start;
+                         });
+                    Js._false
+                | "ArrowDown" when alt ->
+                    Dom.preventDefault ev;
+                    dispatch
+                      (State.Move_block
+                         {
+                           pane = opts.pane;
+                           embed_host;
+                           block_id = blk.id;
+                           delta = 1;
+                           caret_pos = sel_start;
+                         });
+                    Js._false
+                | "ArrowUp" when shift ->
+                    if sel_start = 0 then (
+                      Dom.preventDefault ev;
+                      Dom_html.stopPropagation ev;
+                      dispatch
+                        (State.Start_selection_from_editor
+                           {
+                             pane = opts.pane;
+                             embed_host;
+                             page_id = nav_page_id;
+                             zoom = opts.zoom_block_id;
+                             anchor_id = blk.id;
+                             delta = -1;
+                           });
+                      Js._false)
+                    else Js._true
+                | "ArrowDown" when shift ->
+                    if sel_end = String.length text_val then (
+                      Dom.preventDefault ev;
+                      Dom_html.stopPropagation ev;
+                      dispatch
+                        (State.Start_selection_from_editor
+                           {
+                             pane = opts.pane;
+                             embed_host;
+                             page_id = nav_page_id;
+                             zoom = opts.zoom_block_id;
+                             anchor_id = blk.id;
+                             delta = 1;
+                           });
+                      Js._false)
+                    else Js._true
+                | "ArrowUp" when not shift ->
+                    let before =
+                      String.sub text_val 0 (min sel_start (String.length text_val))
+                    in
+                    if not (String.contains before '\n') then (
+                      Dom.preventDefault ev;
+                      dispatch
+                        (State.Move_focus_vertical
+                           {
+                             pane = opts.pane;
+                             embed_host;
+                             page_id = nav_page_id;
+                             zoom = opts.zoom_block_id;
+                             block_id = blk.id;
+                             delta = -1;
+                           });
+                      Js._false)
+                    else Js._true
+                | "ArrowDown" when not shift ->
+                    let len = String.length text_val in
+                    let pos = min sel_end len in
+                    let after = String.sub text_val pos (len - pos) in
+                    if not (String.contains after '\n') then (
+                      Dom.preventDefault ev;
+                      dispatch
+                        (State.Move_focus_vertical
+                           {
+                             pane = opts.pane;
+                             embed_host;
+                             page_id = nav_page_id;
+                             zoom = opts.zoom_block_id;
+                             block_id = blk.id;
+                             delta = 1;
+                           });
+                      Js._false)
+                    else Js._true
+                | ("e" | "E") when meta_or_ctrl ->
+                    Dom.preventDefault ev;
+                    dispatch (State.Switch_edit_mode State.Wysiwyg);
+                    Js._false
+                | "." when meta_or_ctrl ->
+                    Dom.preventDefault ev;
+                    dispatch (State.Toggle_collapse blk.id);
+                    Js._false
+                | ("p" | "P") when meta_or_ctrl && shift ->
+                    Dom.preventDefault ev;
+                    dispatch
+                      (State.Insert_pomo_and_start
+                         { block_id = blk.id; minutes = st.doc.settings.default_pomo_minutes });
+                    Js._false
+                | "Escape" ->
+                    Dom.preventDefault ev;
+                    dispatch
+                      (State.Blur_block
+                         { pane = opts.pane; embed_host; block_id = blk.id });
+                    Js._false
+                | _ -> Js._true)));
+
+  ta##.onkeypress :=
+    Dom_html.handler (fun ev ->
+        let key = event_key ev in
+        let shift = Js.to_bool ev##.shiftKey in
+        if (key = "Enter" || ev##.keyCode = 13) && not shift then (
+          Dom.preventDefault ev;
+          Js._false)
+        else Js._true);
+
+  ta##.onblur :=
+    Dom_html.handler (fun _ ->
+        if not st.is_rendering then (
+          if !pointer_is_down then
+            pending_blur := Some (opts.pane, embed_host, blk.id)
+          else
+            dispatch
+              (State.Blur_block
+                 { pane = opts.pane; embed_host; block_id = blk.id }));
+        Js._true);
+  ta
+
+(* WYSIWYG contenteditable editor: preserves heading, checkbox, hidden #today,
+   live Pomodoro widget, and rich inline formatting while editing seamlessly.
+   Right-click (or ⌘E) drops into raw syntax mode whenever needed. *)
+let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
+    ~(embed_host : Doc.block_id option) ~(nav_page_id : Doc.page_id)
+    (blk : Doc.block) =
+  let parts = Syntax.decompose_wysiwyg blk.content in
+  let is_done =
+    match parts.todo with Some (Syntax.Done, _) -> true | _ -> false
+  in
+  let h_cls =
+    match parts.heading with
+    | 1 -> " is-h1"
+    | 2 -> " is-h2"
+    | 3 -> " is-h3"
+    | _ -> ""
+  in
+  let wrap =
+    div
+      ~cls:
+        (Printf.sprintf "block-wysiwyg-wrap%s%s" h_cls
+           (if is_done then " is-done" else ""))
+      ()
+  in
+  let ed = span ~cls:"block-wysiwyg" () in
+  set_attr ed "contenteditable" "true";
+  set_attr ed "spellcheck" "true";
+  set_attr ed "data-editor-mode" "wysiwyg";
+  set_attr ed "data-editor-pane" (pane_attr opts.pane);
+  set_attr ed "data-editor-host" (host_attr embed_host);
+  set_attr ed "data-editor-block" blk.id;
+  set_attr ed "data-placeholder" "Type '/' for commands, '[[' to link…";
+
+  let tokens =
+    Render_inline.clean_display_tokens (Syntax.parse_inline parts.body)
+  in
+  Render_inline.render_wysiwyg_tokens st tokens ed;
+
+  let sync_live_content () =
+    let body = Render_inline.serialize_editable_node ed in
+    let typed_meta = Syntax.parse_block_meta body in
+    let _, typed_pomo = Syntax.strip_pomo_tokens typed_meta.body in
+    let promoted =
+      (typed_meta.heading > 0 && parts.heading = 0)
+      || (Option.is_some typed_meta.todo && Option.is_none parts.todo)
+      || (Option.is_some typed_pomo && Option.is_none parts.pomo)
+    in
+    let full = Syntax.recompose_wysiwyg { parts with body } in
+    if promoted then (
+      let caret_off, _, _, _, _ = get_editable_caret_info ed in
+      let next_parts = Syntax.decompose_wysiwyg full in
+      let caret =
+        if Option.is_some typed_pomo && Option.is_none parts.pomo then `End
+        else
+          let stripped = max 0 (String.length body - String.length next_parts.body) in
+          `Pos (max 0 (caret_off - stripped))
+      in
+      dispatch
+        (State.Promote_wysiwyg_block
+           {
+             pane = opts.pane;
+             embed_host;
+             block_id = blk.id;
+             content = full;
+             caret;
+           }))
+    else (
+      dispatch
+        (State.Edit_block_live { pane = opts.pane; block_id = blk.id; content = full });
+      let before_txt = text_before_editable_caret ed in
+      let x, top_y, bottom_y = get_rect ed in
+      match detect_slash_trigger before_txt (String.length before_txt) with
+      | Some q ->
+          dispatch
+            (State.Open_slash_menu
+               {
+                 pane = opts.pane;
+                 embed_host;
+                 block_id = blk.id;
+                 query = q;
+                 selected = 0;
+                 x;
+                 top_y;
+                 bottom_y;
+               })
+      | None -> (
+          if Option.is_some st.slash_menu then dispatch State.Close_slash_menu;
+          match detect_link_trigger before_txt (String.length before_txt) with
+          | Some q ->
+              dispatch
+                (State.Open_link_menu
+                   {
+                     pane = opts.pane;
+                     embed_host;
+                     block_id = blk.id;
+                     query = q;
+                     selected = 0;
+                     x;
+                     top_y;
+                     bottom_y;
+                   })
+          | None ->
+              if Option.is_some st.link_menu then dispatch State.Close_link_menu))
+  in
+
+  ignore
+    (Dom_html.addEventListener ed (Dom.Event.make "input")
+       (Dom_html.handler (fun _ ->
+            sync_live_content ();
+            Js._true))
+       Js._false);
+
+  (* Paste as clean plain text so external HTML never pollutes the outline *)
+  ignore
+    (Dom_html.addEventListener ed (Dom.Event.make "paste")
+       (Dom_html.handler (fun ev ->
+            try
+              let cd = Js.Unsafe.get ev (Js.string "clipboardData") in
+              if Js.Optdef.test cd then (
+                Dom.preventDefault ev;
+                let plain : Js.js_string Js.t =
+                  Js.Unsafe.meth_call cd "getData"
+                    [| Js.Unsafe.inject (Js.string "text/plain") |]
+                in
+                ignore
+                  (Js.Unsafe.meth_call doc "execCommand"
+                     [|
+                       Js.Unsafe.inject (Js.string "insertText");
+                       Js.Unsafe.inject Js._false;
+                       Js.Unsafe.inject plain;
+                     |]);
+                sync_live_content ();
+                Js._false)
+              else Js._true
+            with _ -> Js._true))
+       Js._false);
+
+  ed##.onkeydown :=
+    Dom_html.handler (fun ev ->
+        let key = event_key ev in
+        let meta_or_ctrl = Js.to_bool ev##.metaKey || Js.to_bool ev##.ctrlKey in
+        let shift = Js.to_bool ev##.shiftKey in
+        let alt = Js.to_bool ev##.altKey in
+        let caret_off, sel_len, total_len, at_first, at_last =
+          get_editable_caret_info ed
+        in
+
+        (* 1. Slash Menu navigation *)
+        match st.slash_menu with
+        | Some sm when sm.block_id = blk.id && sm.embed_host = embed_host -> (
+            let items = State.filter_slash_items sm.query in
+            let count = List.length items in
+            match key with
+            | "ArrowDown" when count > 0 ->
+                Dom.preventDefault ev;
+                dispatch (State.Update_slash_selection ((sm.selected + 1) mod count));
+                Js._false
+            | "ArrowUp" when count > 0 ->
+                Dom.preventDefault ev;
+                dispatch
+                  (State.Update_slash_selection ((sm.selected - 1 + count) mod count));
+                Js._false
+            | ("Enter" | "Tab") when count > 0 ->
+                Dom.preventDefault ev;
+                let idx = max 0 (min (count - 1) sm.selected) in
+                let chosen = List.nth items idx in
+                dispatch
+                  (State.Exec_slash_command
+                     {
+                       pane = opts.pane;
+                       embed_host;
+                       block_id = blk.id;
+                       cmd_id = chosen.cmd_id;
+                     });
+                Js._false
+            | "Escape" ->
+                Dom.preventDefault ev;
+                dispatch State.Close_slash_menu;
+                Js._false
+            | _ -> Js._true)
+        | _ -> (
+            (* 2. Wiki Link Autocomplete navigation *)
+            match st.link_menu with
+            | Some lm when lm.block_id = blk.id && lm.embed_host = embed_host -> (
+                let pages =
+                  Doc.all_pages st.doc
+                  |> List.filter (fun (p : Doc.page) ->
+                         lm.query = "" || Doc.contains_ci ~needle:lm.query p.title)
+                in
+                let candidates =
+                  let titles = List.map (fun (p : Doc.page) -> p.title) pages in
+                  let trimmed = String.trim lm.query in
+                  if
+                    trimmed <> ""
+                    && not
+                         (List.exists
+                            (fun t ->
+                              String.lowercase_ascii t = String.lowercase_ascii trimmed)
+                            titles)
+                  then titles @ [ trimmed ]
+                  else titles
+                in
+                let count = List.length candidates in
+                match key with
+                | "ArrowDown" when count > 0 ->
+                    Dom.preventDefault ev;
+                    dispatch (State.Update_link_selection ((lm.selected + 1) mod count));
+                    Js._false
+                | "ArrowUp" when count > 0 ->
+                    Dom.preventDefault ev;
+                    dispatch
+                      (State.Update_link_selection ((lm.selected - 1 + count) mod count));
+                    Js._false
+                | ("Enter" | "Tab") when count > 0 ->
+                    Dom.preventDefault ev;
+                    let idx = max 0 (min (count - 1) lm.selected) in
+                    let title = List.nth candidates idx in
+                    dispatch
+                      (State.Exec_link_complete
+                         { pane = opts.pane; embed_host; block_id = blk.id; title });
+                    Js._false
+                | "Escape" ->
+                    Dom.preventDefault ev;
+                    dispatch State.Close_link_menu;
+                    Js._false
+                | _ -> Js._true)
+            | _ -> (
+                (* 3. WYSIWYG Outliner & Formatting Shortcuts *)
+                match key with
+                | ("b" | "B") when meta_or_ctrl ->
+                    Dom.preventDefault ev;
+                    ignore
+                      (Js.Unsafe.meth_call doc "execCommand"
+                         [| Js.Unsafe.inject (Js.string "bold") |]);
+                    sync_live_content ();
+                    Js._false
+                | ("i" | "I") when meta_or_ctrl ->
+                    Dom.preventDefault ev;
+                    ignore
+                      (Js.Unsafe.meth_call doc "execCommand"
+                         [| Js.Unsafe.inject (Js.string "italic") |]);
+                    sync_live_content ();
+                    Js._false
+                | ("e" | "E") when meta_or_ctrl ->
+                    Dom.preventDefault ev;
+                    dispatch (State.Switch_edit_mode State.Raw);
+                    Js._false
+                | "Enter" when meta_or_ctrl ->
+                    Dom.preventDefault ev;
+                    dispatch (State.Toggle_todo blk.id);
+                    Js._false
+                | "Enter" when not shift ->
+                    Dom.preventDefault ev;
+                    let before_body, after_body =
+                      match clone_editable_split ed with
+                      | Some (b_frag, a_frag) ->
+                          ( Render_inline.serialize_editable_node b_frag,
+                            Render_inline.serialize_editable_node a_frag )
+                      | None -> (Render_inline.serialize_editable_node ed, "")
+                    in
+                    let at_start =
+                      caret_off = 0 && sel_len = 0 && String.trim after_body <> ""
+                    in
+                    let before_content =
+                      Syntax.recompose_wysiwyg { parts with body = before_body }
+                    in
+                    dispatch
+                      (State.Split_block_explicit
+                         {
+                           pane = opts.pane;
+                           embed_host;
+                           block_id = blk.id;
+                           at_start;
+                           before_content;
+                           after_content = after_body;
+                         });
+                    Js._false
+                | "Tab" when shift ->
+                    Dom.preventDefault ev;
+                    dispatch
+                      (State.Outdent_block
+                         {
+                           pane = opts.pane;
+                           embed_host;
+                           block_id = blk.id;
+                           zoom = opts.zoom_block_id;
+                           caret_pos = caret_off;
+                         });
+                    Js._false
+                | "Tab" ->
+                    Dom.preventDefault ev;
+                    dispatch
+                      (State.Indent_block
+                         {
+                           pane = opts.pane;
+                           embed_host;
+                           block_id = blk.id;
+                           caret_pos = caret_off;
+                         });
+                    Js._false
+                | "Backspace" when caret_off = 0 && sel_len = 0 ->
+                    Dom.preventDefault ev;
+                    let body = Render_inline.serialize_editable_node ed in
+                    if parts.heading > 0 then
+                      let unwrapped =
+                        Syntax.recompose_wysiwyg { parts with heading = 0; body }
+                      in
+                      dispatch
+                        (State.Promote_wysiwyg_block
+                           {
+                             pane = opts.pane;
+                             embed_host;
+                             block_id = blk.id;
+                             content = unwrapped;
+                             caret = `Start;
+                           })
+                    else if Option.is_some parts.todo && (total_len > 0 || Option.is_none embed_host)
+                    then
+                      let unwrapped =
+                        Syntax.recompose_wysiwyg { parts with todo = None; body }
+                      in
+                      dispatch
+                        (State.Promote_wysiwyg_block
+                           {
+                             pane = opts.pane;
+                             embed_host;
+                             block_id = blk.id;
+                             content = unwrapped;
+                             caret = `Start;
+                           })
+                    else (
+                      if Option.is_some parts.todo && total_len = 0 && blk.children = []
+                      then
+                        dispatch
+                          (State.Edit_block_live
+                             { pane = opts.pane; block_id = blk.id; content = "" });
+                      dispatch
+                        (State.Backspace_start
+                           {
+                             pane = opts.pane;
+                             embed_host;
+                             page_id = nav_page_id;
+                             zoom = opts.zoom_block_id;
+                             block_id = blk.id;
+                           }));
+                    Js._false
+                | "ArrowUp" when alt ->
+                    Dom.preventDefault ev;
+                    dispatch
+                      (State.Move_block
+                         {
+                           pane = opts.pane;
+                           embed_host;
+                           block_id = blk.id;
+                           delta = -1;
+                           caret_pos = caret_off;
+                         });
+                    Js._false
+                | "ArrowDown" when alt ->
+                    Dom.preventDefault ev;
+                    dispatch
+                      (State.Move_block
+                         {
+                           pane = opts.pane;
+                           embed_host;
+                           block_id = blk.id;
+                           delta = 1;
+                           caret_pos = caret_off;
+                         });
+                    Js._false
+                | "ArrowUp" when shift ->
+                    if caret_off = 0 then (
+                      Dom.preventDefault ev;
+                      Dom_html.stopPropagation ev;
+                      dispatch
+                        (State.Start_selection_from_editor
+                           {
+                             pane = opts.pane;
+                             embed_host;
+                             page_id = nav_page_id;
+                             zoom = opts.zoom_block_id;
+                             anchor_id = blk.id;
+                             delta = -1;
+                           });
+                      Js._false)
+                    else Js._true
+                | "ArrowDown" when shift ->
+                    if caret_off + sel_len >= total_len then (
+                      Dom.preventDefault ev;
+                      Dom_html.stopPropagation ev;
+                      dispatch
+                        (State.Start_selection_from_editor
+                           {
+                             pane = opts.pane;
+                             embed_host;
+                             page_id = nav_page_id;
+                             zoom = opts.zoom_block_id;
+                             anchor_id = blk.id;
+                             delta = 1;
+                           });
+                      Js._false)
+                    else Js._true
+                | "ArrowUp" when not shift && at_first ->
+                    Dom.preventDefault ev;
+                    dispatch
+                      (State.Move_focus_vertical
+                         {
+                           pane = opts.pane;
+                           embed_host;
+                           page_id = nav_page_id;
+                           zoom = opts.zoom_block_id;
+                           block_id = blk.id;
+                           delta = -1;
+                         });
+                    Js._false
+                | "ArrowDown" when not shift && at_last ->
+                    Dom.preventDefault ev;
+                    dispatch
+                      (State.Move_focus_vertical
+                         {
+                           pane = opts.pane;
+                           embed_host;
+                           page_id = nav_page_id;
+                           zoom = opts.zoom_block_id;
+                           block_id = blk.id;
+                           delta = 1;
+                         });
+                    Js._false
+                | "." when meta_or_ctrl ->
+                    Dom.preventDefault ev;
+                    dispatch (State.Toggle_collapse blk.id);
+                    Js._false
+                | ("p" | "P") when meta_or_ctrl && shift ->
+                    Dom.preventDefault ev;
+                    dispatch
+                      (State.Insert_pomo_and_start
+                         { block_id = blk.id; minutes = st.doc.settings.default_pomo_minutes });
+                    Js._false
+                | "Escape" ->
+                    Dom.preventDefault ev;
+                    dispatch
+                      (State.Blur_block
+                         { pane = opts.pane; embed_host; block_id = blk.id });
+                    Js._false
+                | _ -> Js._true)));
+
+  ed##.onkeypress :=
+    Dom_html.handler (fun ev ->
+        let key = event_key ev in
+        let shift = Js.to_bool ev##.shiftKey in
+        if (key = "Enter" || ev##.keyCode = 13) && not shift then (
+          Dom.preventDefault ev;
+          Js._false)
+        else Js._true);
+
+  ignore
+    (Dom_html.addEventListener ed Dom_html.Event.blur
+       (Dom_html.handler (fun _ ->
+            if not st.is_rendering then (
+              if !pointer_is_down then
+                pending_blur := Some (opts.pane, embed_host, blk.id)
+              else
+                dispatch
+                  (State.Blur_block
+                     { pane = opts.pane; embed_host; block_id = blk.id }));
+            Js._true))
+       Js._false);
+
+  (* Clicking whitespace inside the active WYSIWYG wrapper (to the right of text)
+     keeps focus inside [ed] and places the caret at the end instead of blurring. *)
+  wrap##.onmousedown :=
+    Dom_html.handler (fun ev ->
+        if ev##.button <> 0 then Js._true
+        else
+          let inside_ed_or_btn =
+            match Js.Opt.to_option ev##.target with
+            | None -> false
+            | Some tgt ->
+                let in_ed : bool =
+                  Js.to_bool
+                    (Js.Unsafe.meth_call ed "contains" [| Js.Unsafe.inject tgt |])
+                in
+                let in_btn =
+                  match Js.Opt.to_option (Dom_html.CoerceTo.element tgt) with
+                  | Some el -> Js.Opt.test (el##closest (Js.string "button, .inline-pomo"))
+                  | None -> false
+                in
+                in_ed || in_btn
+          in
+          if inside_ed_or_btn then Js._true
+          else (
+            Dom.preventDefault ev;
+            focus_no_scroll ed;
+            let cx = Js.float_of_number ev##.clientX in
+            let rect = ed##getBoundingClientRect in
+            if cx <= Js.to_float rect##.left +. 2.0 then
+              place_caret_in_editable ed 0
+            else place_caret_end_editable ed;
+            Js._false));
+
+  append wrap ed;
+  let pomo_mins_opt =
+    match parts.pomo with
+    | Some mins -> Some mins
+    | None ->
+        if blk.pomo_done > 0 || State.is_block_pomo_active st blk.id then
+          Some st.doc.settings.default_pomo_minutes
+        else None
+  in
+  (match pomo_mins_opt with
+  | Some mins ->
+      if parts.body <> "" then append wrap (text " ");
+      append wrap (Render_inline.render_pomo_widget st dispatch blk mins)
+  | None -> ());
+  wrap
+
+let attach_drag_and_drop (st : State.t) dispatch
+    (node_el : Dom_html.divElement Js.t) (row : Dom_html.divElement Js.t)
+    (bullet_btn : Dom_html.buttonElement Js.t) (blk : Doc.block) =
+  set_attr bullet_btn "draggable" "true";
+
+  ignore
+    (Dom_html.addEventListener bullet_btn Dom_html.Event.dragstart
+       (Dom_html.handler (fun ev ->
+            drag.source_id <- Some blk.id;
+            drag.dragging_node <- Some node_el;
+            node_el##.classList##add (Js.string "is-dragging");
+            (try
+               let dt = Js.Unsafe.get ev (Js.string "dataTransfer") in
+               if Js.Optdef.test dt then (
+                 Js.Unsafe.set dt (Js.string "effectAllowed") (Js.string "move");
+                 ignore
+                   (Js.Unsafe.meth_call dt "setData"
+                      [|
+                        Js.Unsafe.inject (Js.string "text/plain");
+                        Js.Unsafe.inject (Js.string blk.id);
+                      |]))
+             with _ -> ());
+            Js._true))
+       Js._false);
+
+  ignore
+    (Dom_html.addEventListener bullet_btn Dom_html.Event.dragend
+       (Dom_html.handler (fun _ ->
+            clear_all_drag_visuals ();
+            drag.source_id <- None;
+            Js._true))
+       Js._false);
+
+  ignore
+    (Dom_html.addEventListener row Dom_html.Event.dragover
+       (Dom_html.handler (fun ev ->
+            match drag.source_id with
+            | Some src_id when src_id <> blk.id ->
+                let moving_ids =
+                  match st.selection with
+                  | Some s when List.mem src_id s.block_ids -> s.block_ids
+                  | _ -> [ src_id ]
+                in
+                let src_sub = Doc.subtree_ids st.doc moving_ids in
+                if List.mem blk.id src_sub then Js._true
+                else (
+                  Dom.preventDefault ev;
+                  Dom_html.stopPropagation ev;
+                  (try
+                     let dt = Js.Unsafe.get ev (Js.string "dataTransfer") in
+                     if Js.Optdef.test dt then
+                       Js.Unsafe.set dt (Js.string "dropEffect") (Js.string "move")
+                   with _ -> ());
+                  let r = row##getBoundingClientRect in
+                  let top = Js.to_float r##.top in
+                  let bottom = Js.to_float r##.bottom in
+                  let left = Js.to_float r##.left in
+                  let h = max 1.0 (bottom -. top) in
+                  let cy = Js.float_of_number ev##.clientY in
+                  let cx = Js.float_of_number ev##.clientX in
+                  let rel_y = (cy -. top) /. h in
+                  let rel_x = cx -. left in
+                  let placement =
+                    if rel_y < 0.28 then Ops.Before
+                    else if rel_y > 0.72 && rel_x < 52.0 then Ops.After
+                    else Ops.Inside
+                  in
+                  set_row_drop_visual row placement;
+                  Js._false)
+            | _ -> Js._true))
+       Js._false);
+
+  ignore
+    (Dom_html.addEventListener row Dom_html.Event.dragleave
+       (Dom_html.handler (fun _ ->
+            (match drag.active_row with
+            | Some r when r == row ->
+                clear_row_drop_classes row;
+                drag.active_row <- None
+            | _ -> ());
+            Js._true))
+       Js._false);
+
+  ignore
+    (Dom_html.addEventListener row Dom_html.Event.drop
+       (Dom_html.handler (fun ev ->
+            let src_opt =
+              match drag.source_id with
+              | Some id -> Some id
+              | None -> (
+                  try
+                    let dt = Js.Unsafe.get ev (Js.string "dataTransfer") in
+                    if Js.Optdef.test dt then
+                      let s : Js.js_string Js.t =
+                        Js.Unsafe.meth_call dt "getData"
+                          [| Js.Unsafe.inject (Js.string "text/plain") |]
+                      in
+                      let s = Js.to_string s in
+                      if s = "" then None else Some s
+                    else None
+                  with _ -> None)
+            in
+            let placement =
+              Option.value drag.active_placement ~default:Ops.After
+            in
+            clear_all_drag_visuals ();
+            drag.source_id <- None;
+            match src_opt with
+            | Some source_id when source_id <> blk.id ->
+                Dom.preventDefault ev;
+                Dom_html.stopPropagation ev;
+                dispatch
+                  (State.Drop_block { source_id; target_id = blk.id; placement });
+                Js._false
+            | _ -> Js._true))
+       Js._false)
+
+let attach_raw_contextmenu dispatch (row : #Dom_html.element Js.t)
+    ~(pane : State.pane_id) ~(embed_host : Doc.block_id option)
+    (block_id : Doc.block_id) =
+  ignore
+    (Dom_html.addEventListener row (Dom.Event.make "contextmenu")
+       (Dom_html.handler (fun ev ->
+            Dom.preventDefault ev;
+            Dom_html.stopPropagation ev;
+            pending_blur := None;
+            pointer_is_down := false;
+            dispatch
+              (State.Focus_block
+                 { pane; embed_host; block_id; mode = State.Raw; caret = `End });
+            Js._false))
+       Js._false)
+
+let make_raw_badge dispatch =
+  let b =
+    btn ~cls:"raw-mode-badge"
+      ~title:"Editing raw syntax — click or press ⌘E for WYSIWYG"
+      ~txt:"RAW"
+      ~on_click:(fun ev ->
+        Dom_html.stopPropagation ev;
+        dispatch (State.Switch_edit_mode State.Wysiwyg))
+      ()
+  in
+  b##.onmousedown :=
+    Dom_html.handler (fun ev ->
+        Dom.preventDefault ev;
+        Js._false);
+  b
+
+(* Render an embedded block (and its child sub-bullets) INLINE inside a live
+   {{query: ...}} container — left-click edits WYSIWYG in place, right-click edits raw! *)
+let rec render_embedded_node (st : State.t) dispatch (opts : pane_opts)
+    ~(query_blk_id : Doc.block_id) ~(source_page : Doc.page)
+    ~(ancestor_labels : string list) ~depth (src : Doc.block) =
+  let has_children = src.children <> [] in
+  let edit_mode =
+    match st.focused with
+    | Some f
+      when f.pane = opts.pane
+           && f.embed_host = Some query_blk_id
+           && f.block_id = src.id ->
+        Some f.mode
+    | _ -> None
+  in
+  let is_editing = Option.is_some edit_mode in
+  let is_raw_editing = edit_mode = Some State.Raw in
+  let is_pomo_active = State.is_block_pomo_active st src.id in
+  let is_sel =
+    is_block_selected st ~pane:opts.pane ~embed_host:(Some query_blk_id) src.id
+  in
+  let node_el =
+    div
+      ~cls:
+        (Printf.sprintf "embed-node%s%s%s%s"
+           (if is_editing then " is-editing" else "")
+           (if is_raw_editing then " is-raw-editing" else "")
+           (if is_pomo_active then " is-pomo-active" else "")
+           (if is_sel then " is-selected" else ""))
+      ()
+  in
+  set_attr node_el "data-embed-block-id" src.id;
+
+  let row = div ~cls:"block-row query-result-row" () in
+  attach_selection_mousedown st dispatch row ~pane:opts.pane
+    ~embed_host:(Some query_blk_id) ~page_id:source_page.id ~zoom:None src;
+  if not is_raw_editing then
+    attach_raw_contextmenu dispatch row ~pane:opts.pane
+      ~embed_host:(Some query_blk_id) src.id;
+
+  (* Collapse chevron for sub-bullets *)
+  let collapse_btn =
+    btn
+      ~cls:
+        (Printf.sprintf "block-collapse%s%s"
+           (if has_children then " has-children" else "")
+           (if src.collapsed then " is-collapsed" else ""))
+      ~title:(if src.collapsed then "Expand sub-notes" else "Collapse sub-notes")
+      ~on_click:(fun ev ->
+        Dom_html.stopPropagation ev;
+        if has_children then dispatch (State.Toggle_collapse src.id))
+      ()
+  in
+  if has_children then
+    append collapse_btn
+      (svg_icon ~cls:"icon-xxs"
+         (if src.collapsed then Icons.chevron_right else Icons.chevron_down));
+  append row collapse_btn;
+
+  (* Keep checkbox as bullet & drag handle in both resting AND WYSIWYG modes! *)
+  let eff_todo =
+    if is_raw_editing then None else Render_inline.effective_todo_of_block st src
+  in
+  let drag_handle =
+    match eff_todo with
+    | Some (st_todo, todo_target_id) ->
+        Render_inline.render_checkbox ~extra_cls:"is-bullet-handle" st dispatch
+          ~target_block_id:todo_target_id st_todo
+    | None ->
+        let b =
+          btn
+            ~cls:
+              (Printf.sprintf "block-bullet-btn%s"
+                 (if has_children && src.collapsed then " has-hidden-children" else ""))
+            ~title:"Drag to reorder or nest"
+            ~on_click:(fun ev ->
+              Dom_html.stopPropagation ev;
+              dispatch
+                (State.Focus_block
+                   {
+                     pane = opts.pane;
+                     embed_host = Some query_blk_id;
+                     block_id = src.id;
+                     mode = State.Wysiwyg;
+                     caret = `End;
+                   }))
+            ()
+        in
+        append b (span ~cls:"block-bullet-dot" ());
+        b
+  in
+  append row drag_handle;
+
+  attach_drag_and_drop st dispatch node_el row drag_handle src;
+
+  let body_wrap = div ~cls:"block-body" () in
+  (match edit_mode with
+  | Some State.Raw ->
+      append body_wrap
+        (render_editor st dispatch opts ~embed_host:(Some query_blk_id)
+           ~nav_page_id:source_page.id src)
+  | Some State.Wysiwyg ->
+      append body_wrap
+        (render_wysiwyg_editor st dispatch opts ~embed_host:(Some query_blk_id)
+           ~nav_page_id:source_page.id src)
+  | None ->
+      let display =
+        Render_inline.render_block_display ~show_checkbox:false st dispatch
+          ~pane:opts.pane src
+      in
+      display##.onclick :=
+        Dom_html.handler (fun ev ->
+            Dom_html.stopPropagation ev;
+            if
+              !suppress_next_click
+              || (!last_pointer_drag_px > 5.0
+                  && Dom_util.browser_selection_non_empty ())
+            then Js._false
+            else (
+              pending_blur := None;
+              let r = display##getBoundingClientRect in
+              let dx = Js.float_of_number ev##.clientX -. Js.to_float r##.left in
+              let dy = Js.float_of_number ev##.clientY -. Js.to_float r##.top in
+              dispatch
+                (State.Focus_block
+                   {
+                     pane = opts.pane;
+                     embed_host = Some query_blk_id;
+                     block_id = src.id;
+                     mode = State.Wysiwyg;
+                     caret = `Point (dx, dy);
+                   });
+              Js._false));
+      append body_wrap display);
+  append row body_wrap;
+
+  if is_raw_editing then append row (make_raw_badge dispatch);
+
+  (* Compact hover actions: Pomodoro, unmark #today, optional jump-to-source ↗ *)
+  let act = div ~cls:"query-result-actions" () in
+  if String.trim src.content <> "" then (
+    let mins =
+      Option.value
+        (Syntax.extract_pomo_minutes src.content)
+        ~default:st.doc.settings.default_pomo_minutes
+    in
+    let pomo_btn =
+      btn ~cls:"block-action-icon"
+        ~title:(Printf.sprintf "Start %dm Pomodoro" mins)
+        ~on_click:(fun ev ->
+          Dom_html.stopPropagation ev;
+          dispatch
+            (State.Insert_pomo_and_start { block_id = src.id; minutes = mins }))
+        ()
+    in
+    append pomo_btn (svg_icon ~cls:"icon-xs" Icons.timer);
+    append act pomo_btn);
+
+  if depth = 0 && Syntax.has_tag ~tag:"today" src.content then (
+    let untoday_btn =
+      btn ~cls:"block-action-pill is-today-on"
+        ~title:"Remove #today tag"
+        ~txt:"× today"
+        ~on_click:(fun ev ->
+          Dom_html.stopPropagation ev;
+          dispatch (State.Toggle_tag { block_id = src.id; tag = "today" }))
+        ()
+    in
+    append act untoday_btn);
+
+  if depth = 0 then (
+    let trail =
+      if ancestor_labels = [] then source_page.title
+      else source_page.title ^ " › " ^ String.concat " › " ancestor_labels
+    in
+    let src_btn =
+      btn ~cls:"query-src-link"
+        ~title:("Open source: " ^ trail)
+        ~txt:"↗"
+        ~on_click:(fun ev ->
+          Dom_html.stopPropagation ev;
+          if source_page.id = st.doc.settings.backlog_page_id && st.right_open
+          then (
+            dispatch (State.Select_right_tab source_page.id);
+            dispatch
+              (State.Focus_block
+                 {
+                   pane = State.Right_pane;
+                   embed_host = None;
+                   block_id = src.id;
+                   mode = State.Wysiwyg;
+                   caret = `End;
+                 }))
+          else
+            dispatch
+              (State.Open_page { page_id = source_page.id; zoom = None }))
+        ()
+    in
+    append act src_btn);
+
+  append row act;
+  append node_el row;
+
+  if has_children && not src.collapsed then (
+    let children_wrap = div ~cls:"block-children" () in
+    List.iter
+      (fun cid ->
+        match Doc.get_block st.doc cid with
+        | None -> ()
+        | Some child ->
+            append children_wrap
+              (render_embedded_node st dispatch opts ~query_blk_id ~source_page
+                 ~ancestor_labels ~depth:(depth + 1) child))
+      src.children;
+    append node_el children_wrap);
+
+  node_el
+
+(* Render a live {{query: ...}} / {{embed: ...}} block inline *)
+let render_query_embed (st : State.t) dispatch (opts : pane_opts)
+    (blk : Doc.block) (q : Query.t) =
+  let ctx_date = context_date_for_page st opts.page_id in
+  let raw_results =
+    Query.eval st.doc ~context_date:ctx_date ~self_block_id:blk.id q
+  in
+  let hit_set =
+    List.fold_left
+      (fun s (r : Query.result) -> Doc.StringSet.add r.block.id s)
+      Doc.StringSet.empty raw_results
+  in
+  let results =
+    List.filter
+      (fun (r : Query.result) ->
+        match Doc.find_lineage st.doc r.block.id with
+        | Some (_, ancs) ->
+            not (List.exists (fun aid -> Doc.StringSet.mem aid hit_set) ancs)
+        | None -> true)
+      raw_results
+  in
+
+  let box = div ~cls:"query-embed" () in
+  (* Right-clicking anywhere on the transclusion frame, empty state, or filter
+     icon drops into raw {{query: ...}} syntax (individual item rows call
+     stopPropagation so right-clicking an item edits that item's raw syntax). *)
+  attach_raw_contextmenu dispatch box ~pane:opts.pane ~embed_host:None blk.id;
+
+  (* Hover-only floating top-right micro controls: no raw syntax shown! *)
+  let tools = div ~cls:"query-embed-tools" () in
+  let filter_ico =
+    span ~cls:"query-filter-dot" ()
+  in
+  filter_ico##.title := Js.string "Live transclusion · Right-click to edit filter";
+  append filter_ico (svg_icon ~cls:"icon-xxs query-ico" Icons.sparkles);
+  attach_raw_contextmenu dispatch filter_ico ~pane:opts.pane ~embed_host:None blk.id;
+  append tools filter_ico;
+
+  let can_add =
+    (not opts.is_template) && Option.is_some (Query.find_insert_parent st.doc q)
+  in
+  if can_add then (
+    let add_b =
+      btn ~cls:"query-add-btn"
+        ~title:"Add a new item directly into this category"
+        ~on_click:(fun ev ->
+          Dom_html.stopPropagation ev;
+          dispatch
+            (State.Add_block_for_query
+               { pane = opts.pane; query_block_id = blk.id }))
+        ()
+    in
+    append add_b (svg_icon ~cls:"icon-xxs" Icons.plus);
+    append tools add_b);
+  append box tools;
+
+  if results = [] then (
+    let empty_row = div ~cls:"query-empty" () in
+    append empty_row
+      (span ~cls:"muted"
+         ~txt:
+           (if opts.is_template then "Live transclusion · right-click to edit"
+            else "No matching items")
+         ());
+    if can_add then (
+      let add_inline =
+        btn ~cls:"query-empty-add"
+          ~title:"Add a new item directly into this category"
+          ~txt:"+ Add"
+          ~on_click:(fun ev ->
+            Dom_html.stopPropagation ev;
+            dispatch
+              (State.Add_block_for_query
+                 { pane = opts.pane; query_block_id = blk.id }))
+          ()
+      in
+      append empty_row add_inline);
+    append box empty_row)
+  else (
+    let list_el = div ~cls:"query-results" () in
+    List.iter
+      (fun (res : Query.result) ->
+        append list_el
+          (render_embedded_node st dispatch opts ~query_blk_id:blk.id
+             ~source_page:res.source_page ~ancestor_labels:res.ancestor_labels
+             ~depth:0 res.block))
+      results;
+    append box list_el);
+  box
+
+let render_hover_actions (st : State.t) dispatch (opts : pane_opts)
+    (blk : Doc.block) =
+  let meta = Syntax.parse_block_meta blk.content in
+  let is_query = Query.is_query_block blk.content in
+  let has_today = Syntax.has_tag ~tag:"today" blk.content in
+  let tray =
+    div
+      ~cls:
+        (Printf.sprintf "block-actions%s"
+           (if has_today && not opts.is_daily_note && not opts.is_template then
+              " has-pinned-pill"
+            else ""))
+      ()
+  in
+
+  if
+    (not opts.is_daily_note) && (not opts.is_template) && (not is_query)
+    && meta.heading = 0 && String.trim blk.content <> ""
+  then (
+    let today_btn =
+      btn
+        ~cls:
+          (if has_today then "block-action-pill is-today-on"
+           else "block-action-pill is-today-off")
+        ~title:
+          (if has_today then "Unmark #today (removes from Today's live embeds)"
+           else "Mark #today (embeds live into Today's note)")
+        ~txt:(if has_today then "✓ Today" else "+ Today")
+        ~on_click:(fun ev ->
+          Dom_html.stopPropagation ev;
+          dispatch (State.Toggle_tag { block_id = blk.id; tag = "today" }))
+        ()
+    in
+    append tray today_btn);
+
+  if (not is_query) && meta.heading = 0 && String.trim blk.content <> "" then (
+    let mins =
+      Option.value
+        (Syntax.extract_pomo_minutes blk.content)
+        ~default:st.doc.settings.default_pomo_minutes
+    in
+    let pomo_btn =
+      btn ~cls:"block-action-icon"
+        ~title:(Printf.sprintf "Start %dm Pomodoro on this block" mins)
+        ~on_click:(fun ev ->
+          Dom_html.stopPropagation ev;
+          dispatch (State.Insert_pomo_and_start { block_id = blk.id; minutes = mins }))
+        ()
+    in
+    append pomo_btn (svg_icon ~cls:"icon-xs" Icons.timer);
+    append tray pomo_btn);
+
+  tray
+
+let rec render_block_node (st : State.t) dispatch (opts : pane_opts) ~depth
+    (blk : Doc.block) =
+  let has_children = blk.children <> [] in
+  let edit_mode =
+    match st.focused with
+    | Some f
+      when f.pane = opts.pane && f.embed_host = None && f.block_id = blk.id ->
+        Some f.mode
+    | _ -> None
+  in
+  let is_editing = Option.is_some edit_mode in
+  let is_raw_editing = edit_mode = Some State.Raw in
+  let is_pomo_active = State.is_block_pomo_active st blk.id in
+  let is_query = (not is_editing) && Query.is_query_block blk.content in
+  let is_sel =
+    (not is_query)
+    && is_block_selected st ~pane:opts.pane ~embed_host:None blk.id
+  in
+  let meta = Syntax.parse_block_meta blk.content in
+  let node_el =
+    div
+      ~cls:
+        (Printf.sprintf "block-node%s%s%s%s%s%s"
+           (if is_editing then " is-editing" else "")
+           (if is_raw_editing then " is-raw-editing" else "")
+           (if is_pomo_active then " is-pomo-active" else "")
+           (if meta.heading > 0 && depth = 0 then " is-section-root" else "")
+           (if is_query then " is-query-node" else "")
+           (if is_sel then " is-selected" else ""))
+      ()
+  in
+  set_attr node_el "data-block-id" blk.id;
+
+  let row = div ~cls:"block-row" () in
+  if not is_query then
+    attach_selection_mousedown st dispatch row ~pane:opts.pane ~embed_host:None
+      ~page_id:opts.page_id ~zoom:opts.zoom_block_id blk;
+  if not is_raw_editing then
+    attach_raw_contextmenu dispatch row ~pane:opts.pane ~embed_host:None blk.id;
+
+  let collapse_btn =
+    btn
+      ~cls:
+        (Printf.sprintf "block-collapse%s%s"
+           (if has_children then " has-children" else "")
+           (if blk.collapsed then " is-collapsed" else ""))
+      ~title:(if blk.collapsed then "Expand children" else "Collapse children")
+      ~on_click:(fun ev ->
+        Dom_html.stopPropagation ev;
+        if has_children then dispatch (State.Toggle_collapse blk.id))
+      ()
+  in
+  if has_children then
+    append collapse_btn
+      (svg_icon ~cls:"icon-xxs"
+         (if blk.collapsed then Icons.chevron_right else Icons.chevron_down));
+  append row collapse_btn;
+
+  (* Keep checkbox as bullet & drag handle in both resting AND WYSIWYG modes! *)
+  let eff_todo =
+    if is_raw_editing || is_query then None
+    else Render_inline.effective_todo_of_block st blk
+  in
+  let drag_handle =
+    match eff_todo with
+    | Some (st_todo, todo_target_id) ->
+        Render_inline.render_checkbox ~extra_cls:"is-bullet-handle"
+          ~on_shift_click:(fun () ->
+            dispatch (State.Open_page { page_id = opts.page_id; zoom = Some blk.id }))
+          st dispatch ~target_block_id:todo_target_id st_todo
+    | None ->
+        let b =
+          btn
+            ~cls:
+              (Printf.sprintf "block-bullet-btn%s%s"
+                 (if has_children && blk.collapsed then " has-hidden-children" else "")
+                 (if meta.heading > 0 then " is-heading-bullet" else ""))
+            ~title:"Click to zoom · Drag to reorder or nest"
+            ~on_click:(fun ev ->
+              Dom_html.stopPropagation ev;
+              dispatch
+                (State.Open_page { page_id = opts.page_id; zoom = Some blk.id }))
+            ()
+        in
+        append b (span ~cls:"block-bullet-dot" ());
+        b
+  in
+  append row drag_handle;
+
+  attach_drag_and_drop st dispatch node_el row drag_handle blk;
+
+  let body_wrap = div ~cls:"block-body" () in
+  (match edit_mode with
+  | Some State.Raw ->
+      append body_wrap
+        (render_editor st dispatch opts ~embed_host:None ~nav_page_id:opts.page_id
+           blk)
+  | Some State.Wysiwyg ->
+      append body_wrap
+        (render_wysiwyg_editor st dispatch opts ~embed_host:None
+           ~nav_page_id:opts.page_id blk)
+  | None -> (
+      match Query.parse_block blk.content with
+      | Some q ->
+          append body_wrap (render_query_embed st dispatch opts blk q);
+          let below = div ~cls:"query-below-catcher" () in
+          below##.title :=
+            Js.string "Click to place caret below this transcluded block";
+          let line = span ~cls:"query-below-line" () in
+          let hint = span ~cls:"query-below-hint" ~txt:"+ note below" () in
+          append_all below [ line; hint ];
+          below##.onclick :=
+            Dom_html.handler (fun ev ->
+                Dom_html.stopPropagation ev;
+                pending_blur := None;
+                dispatch
+                  (State.Insert_or_focus_after_block
+                     { pane = opts.pane; block_id = blk.id });
+                Js._false);
+          append body_wrap below
+      | None ->
+          let display =
+            Render_inline.render_block_display ~show_checkbox:false st dispatch
+              ~pane:opts.pane blk
+          in
+          display##.onclick :=
+            Dom_html.handler (fun ev ->
+                Dom_html.stopPropagation ev;
+                if
+                  !suppress_next_click
+                  || (!last_pointer_drag_px > 5.0
+                      && Dom_util.browser_selection_non_empty ())
+                then Js._false
+                else (
+                  pending_blur := None;
+                  let r = display##getBoundingClientRect in
+                  let dx = Js.float_of_number ev##.clientX -. Js.to_float r##.left in
+                  let dy = Js.float_of_number ev##.clientY -. Js.to_float r##.top in
+                  dispatch
+                    (State.Focus_block
+                       {
+                         pane = opts.pane;
+                         embed_host = None;
+                         block_id = blk.id;
+                         mode = State.Wysiwyg;
+                         caret = `Point (dx, dy);
+                       });
+                  Js._false));
+          append body_wrap display));
+  append row body_wrap;
+
+  if is_raw_editing then append row (make_raw_badge dispatch);
+  append row (render_hover_actions st dispatch opts blk);
+  append node_el row;
+
+  if has_children && not blk.collapsed then (
+    let children_wrap = div ~cls:"block-children" () in
+    List.iter
+      (fun cid ->
+        match Doc.get_block st.doc cid with
+        | None -> ()
+        | Some child ->
+            append children_wrap
+              (render_block_node st dispatch opts ~depth:(depth + 1) child))
+      blk.children;
+    append node_el children_wrap);
+
+  node_el
+
+let render_tree (st : State.t) dispatch (opts : pane_opts) root_ids =
+  let container = div ~cls:"outliner-tree" () in
+  List.iter
+    (fun bid ->
+      match Doc.get_block st.doc bid with
+      | None -> ()
+      | Some blk ->
+          append container (render_block_node st dispatch opts ~depth:0 blk))
+    root_ids;
+  let tail = div ~cls:"outliner-tail-click" () in
+  tail##.onclick :=
+    Dom_html.handler (fun _ ->
+        dispatch
+          (State.Append_block
+             { pane = opts.pane; page_id = opts.page_id; zoom = opts.zoom_block_id });
+        Js._false);
+  append container tail;
+  container
+
+let position_floating_menu (menu : Dom_html.divElement Js.t) ~x ~top_y ~bottom_y
+    ~item_count =
+  let vw, vh = viewport_size () in
+  let menu_w = 264.0 in
+  let est_h = min 270.0 (32.0 +. float_of_int item_count *. 28.0) in
+  let left = max 8.0 (min x (vw -. menu_w -. 8.0)) in
+  let space_below = vh -. bottom_y -. 10.0 in
+  let space_above = top_y -. 44.0 in
+  menu##.style##.left := Js.string (Printf.sprintf "%.0fpx" left);
+  if space_below >= est_h || space_below >= space_above then (
+    let top = bottom_y +. 4.0 in
+    let max_h = max 120.0 (min 270.0 (vh -. top -. 10.0)) in
+    menu##.style##.top := Js.string (Printf.sprintf "%.0fpx" top);
+    menu##.style##.maxHeight := Js.string (Printf.sprintf "%.0fpx" max_h))
+  else (
+    let max_h = max 120.0 (min 270.0 (top_y -. 46.0)) in
+    let actual_h = min est_h max_h in
+    let top = max 42.0 (top_y -. actual_h -. 4.0) in
+    menu##.style##.top := Js.string (Printf.sprintf "%.0fpx" top);
+    menu##.style##.maxHeight := Js.string (Printf.sprintf "%.0fpx" max_h))
+
+let render_floating_popups (st : State.t) dispatch =
+  let layer = div ~cls:"floating-popups" () in
+  (match st.slash_menu with
+  | Some sm ->
+      let items = State.filter_slash_items sm.query in
+      if items <> [] then (
+        let menu = div ~cls:"floating-menu" () in
+        position_floating_menu menu ~x:sm.x ~top_y:sm.top_y ~bottom_y:sm.bottom_y
+          ~item_count:(List.length items);
+        let hdr = div ~cls:"floating-menu-header" () in
+        hdr##.textContent := Js.some (Js.string "Slash Commands");
+        append menu hdr;
+        List.iteri
+          (fun idx (item : State.slash_item) ->
+            let row =
+              div
+                ~cls:
+                  (Printf.sprintf "floating-menu-item%s"
+                     (if idx = sm.selected then " is-selected" else ""))
+                ()
+            in
+            row##.onmousedown :=
+              Dom_html.handler (fun ev ->
+                  Dom.preventDefault ev;
+                  dispatch
+                    (State.Exec_slash_command
+                       {
+                         pane = sm.pane;
+                         embed_host = sm.embed_host;
+                         block_id = sm.block_id;
+                         cmd_id = item.cmd_id;
+                       });
+                  Js._false);
+            append row (span ~cls:"fm-label" ~txt:item.label ());
+            append row (span ~cls:"fm-hint" ~txt:item.hint ());
+            append menu row)
+          items;
+        append layer menu)
+  | None -> ());
+
+  (match st.link_menu with
+  | Some lm ->
+      let pages =
+        Doc.all_pages st.doc
+        |> List.filter (fun (p : Doc.page) ->
+               lm.query = "" || Doc.contains_ci ~needle:lm.query p.title)
+      in
+      let titles = List.map (fun (p : Doc.page) -> (p.title, false)) pages in
+      let trimmed = String.trim lm.query in
+      let candidates =
+        if
+          trimmed <> ""
+          && not
+               (List.exists
+                  (fun (t, _) ->
+                    String.lowercase_ascii t = String.lowercase_ascii trimmed)
+                  titles)
+        then titles @ [ (trimmed, true) ]
+        else titles
+      in
+      let rec take n xs =
+        if n <= 0 then [] else match xs with [] -> [] | h :: t -> h :: take (n - 1) t
+      in
+      let candidates = take 8 candidates in
+      if candidates <> [] then (
+        let menu = div ~cls:"floating-menu" () in
+        position_floating_menu menu ~x:lm.x ~top_y:lm.top_y ~bottom_y:lm.bottom_y
+          ~item_count:(List.length candidates);
+        let hdr = div ~cls:"floating-menu-header" () in
+        hdr##.textContent := Js.some (Js.string "Link to Page");
+        append menu hdr;
+        List.iteri
+          (fun idx (title, is_new) ->
+            let row =
+              div
+                ~cls:
+                  (Printf.sprintf "floating-menu-item%s"
+                     (if idx = lm.selected then " is-selected" else ""))
+                ()
+            in
+            row##.onmousedown :=
+              Dom_html.handler (fun ev ->
+                  Dom.preventDefault ev;
+                  dispatch
+                    (State.Exec_link_complete
+                       {
+                         pane = lm.pane;
+                         embed_host = lm.embed_host;
+                         block_id = lm.block_id;
+                         title;
+                       });
+                  Js._false);
+            append row (span ~cls:"fm-label" ~txt:title ());
+            append row
+              (span ~cls:"fm-hint"
+                 ~txt:(if is_new then "Create page" else "Page")
+                 ());
+            append menu row)
+          candidates;
+        append layer menu)
+  | None -> ());
+  layer
+
+let restore_focus (st : State.t) =
+  match st.focused with
+  | None -> ()
+  | Some f -> (
+      let pane_str = pane_attr f.pane in
+      match f.mode with
+      | State.Raw -> (
+          let selector =
+            Printf.sprintf
+              {|textarea[data-editor-pane="%s"][data-editor-host="%s"][data-editor-block="%s"]|}
+              pane_str (host_attr f.embed_host) f.block_id
+          in
+          match Js.Opt.to_option (doc##querySelector (Js.string selector)) with
+          | None -> ()
+          | Some el -> (
+              match Js.Opt.to_option (Dom_html.CoerceTo.textarea el) with
+              | None -> ()
+              | Some ta ->
+                  auto_resize_textarea ta;
+                  focus_no_scroll ta;
+                  let len = ta##.value##.length in
+                  let pos =
+                    match f.caret with
+                    | `Start -> 0
+                    | `End | `Point _ -> len
+                    | `Pos p -> max 0 (min len p)
+                  in
+                  set_caret ta pos))
+      | State.Wysiwyg -> (
+          let selector =
+            Printf.sprintf
+              {|[data-editor-mode="wysiwyg"][data-editor-pane="%s"][data-editor-host="%s"][data-editor-block="%s"]|}
+              pane_str (host_attr f.embed_host) f.block_id
+          in
+          match Js.Opt.to_option (doc##querySelector (Js.string selector)) with
+          | None -> ()
+          | Some el -> (
+              focus_no_scroll el;
+              match f.caret with
+              | `Start -> place_caret_in_editable el 0
+              | `End -> place_caret_end_editable el
+              | `Pos p -> place_caret_in_editable el p
+              | `Point (dx, dy) ->
+                  (* Resolve click point relative to the block wrapper so even if a
+                     previously-focused raw block above collapsed in height, the caret
+                     still lands on the exact character clicked! *)
+                  let ref_el =
+                    match Js.Opt.to_option el##.parentNode with
+                    | Some p -> (
+                        match Js.Opt.to_option (Dom_html.CoerceTo.element p) with
+                        | Some pel -> pel
+                        | None -> el)
+                    | None -> el
+                  in
+                  let r = ref_el##getBoundingClientRect in
+                  let top = Js.to_float r##.top in
+                  let bot = Js.to_float r##.bottom in
+                  let px = Js.to_float r##.left +. dx in
+                  let py =
+                    max (top +. 2.0) (min (bot -. 2.0) (top +. dy))
+                  in
+                  place_caret_at_point_editable el px py)))

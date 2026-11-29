@@ -1,0 +1,7 @@
+(rule
+ (target cocyrus.js)
+ (deps ../src/web/main.bc.js)
+ (mode
+  (promote (until-clean)))
+ (action
+  (copy %{deps} %{target})))

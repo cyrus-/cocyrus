@@ -1,0 +1,4 @@
+_build/
+web/cocyrus.js
+.DS_Store
+*.swp

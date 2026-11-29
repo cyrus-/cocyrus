@@ -1,0 +1,284 @@
+(* Persistent top Pomodoro Focus Bar + zero-jank 1-second live DOM ticker. *)
+
+open Js_of_ocaml
+open Cocyrus_core
+open Dom_util
+
+let ring_circumference = 2.0 *. Float.pi *. 10.0 (* r = 10 *)
+
+let progress_offset (p : State.pomo_runtime) =
+  let total = max 1 p.total_secs in
+  let frac = float_of_int (max 0 p.remaining_secs) /. float_of_int total in
+  ring_circumference *. (1.0 -. frac)
+
+let mode_label = function
+  | State.Focus -> "Focus"
+  | State.Short_break -> "Short Break"
+  | State.Long_break -> "Long Break"
+
+let sync_document_title (st : State.t) =
+  if st.pomo.running then
+    let t = format_mm_ss st.pomo.remaining_secs in
+    let lbl = State.active_pomo_label st in
+    doc##.title := Js.string (Printf.sprintf "%s · %s — cocyrus" t lbl)
+  else doc##.title := Js.string "cocyrus"
+
+(* Lightweight in-place DOM update every second while running — NEVER rebuilds the outliner! *)
+let update_live_tick_dom (st : State.t) =
+  sync_document_title st;
+  let time_str = format_mm_ss st.pomo.remaining_secs in
+  (* 1. Update top bar time & SVG progress ring *)
+  (match Js.Opt.to_option (doc##getElementById (Js.string "pomo-bar-time")) with
+  | Some el -> el##.textContent := Js.some (Js.string time_str)
+  | None -> ());
+  (match Js.Opt.to_option (doc##getElementById (Js.string "pomo-ring-fg")) with
+  | Some el ->
+      el##setAttribute (Js.string "stroke-dashoffset")
+        (Js.string (Printf.sprintf "%.2f" (progress_offset st.pomo)))
+  | None -> ());
+  (* 2. Update any inline block Pomodoro pills bound to the active block *)
+  match st.pomo.active_block_id with
+  | Some bid when st.pomo.mode = State.Focus ->
+      let sel = Printf.sprintf {|[data-pomo-time="%s"]|} bid in
+      let nodes = doc##querySelectorAll (Js.string sel) in
+      for i = 0 to nodes##.length - 1 do
+        match Js.Opt.to_option (nodes##item i) with
+        | Some el -> el##.textContent := Js.some (Js.string time_str)
+        | None -> ()
+      done
+  | _ -> ()
+
+let render_progress_ring (p : State.pomo_runtime) =
+  let offset = progress_offset p in
+  let svg_markup =
+    Printf.sprintf
+      {|<svg class="pomo-ring" viewBox="0 0 24 24">
+          <circle class="pomo-ring-bg" cx="12" cy="12" r="10" fill="none" stroke-width="2.4"/>
+          <circle id="pomo-ring-fg" class="pomo-ring-fg" cx="12" cy="12" r="10" fill="none" stroke-width="2.4"
+            stroke-dasharray="%.2f" stroke-dashoffset="%.2f" transform="rotate(-90 12 12)"/>
+        </svg>|}
+      ring_circumference offset
+  in
+  svg_icon ~cls:"pomo-ring-wrap" svg_markup
+
+let render (st : State.t) dispatch =
+  let today_stats =
+    Query.page_stats st.doc ~today:st.today (State.current_today_page_id st)
+  in
+  let p = st.pomo in
+  let is_engaged =
+    p.running || Option.is_some p.active_block_id
+    || p.remaining_secs <> p.total_secs
+    || p.mode <> State.Focus
+  in
+  let bar =
+    div
+      ~cls:
+        (Printf.sprintf "topbar%s%s"
+           (if is_engaged then " pomo-engaged" else "")
+           (if p.running then " pomo-running" else ""))
+      ()
+  in
+
+  (* Left section: sidebar toggle + subtle breadcrumb / quick search *)
+  let left = div ~cls:"topbar-left" () in
+  let left_toggle =
+    btn ~cls:"icon-btn"
+      ~title:(if st.left_open then "Hide navigation sidebar" else "Show navigation sidebar")
+      ~on_click:(fun _ -> dispatch State.Toggle_left_pane)
+      ()
+  in
+  append left_toggle (svg_icon ~cls:"icon-sm" Icons.sidebar_left);
+  append left left_toggle;
+
+  let undo_btn =
+    btn
+      ~cls:(Printf.sprintf "icon-btn%s" (if st.undo_stack = [] then " is-disabled" else ""))
+      ~title:"Undo (⌘Z)"
+      ~on_click:(fun _ -> dispatch State.Undo)
+      ()
+  in
+  undo_btn##.id := Js.string "topbar-undo-btn";
+  undo_btn##.onmousedown :=
+    Dom_html.handler (fun ev ->
+        Dom.preventDefault ev;
+        Js._false);
+  append undo_btn (svg_icon ~cls:"icon-sm" Icons.undo);
+  append left undo_btn;
+  append bar left;
+
+  (* Center section: Pomodoro Focus Dock *)
+  let center = div ~cls:"topbar-center" () in
+  if is_engaged then (
+    let dock =
+      div
+        ~cls:
+          (Printf.sprintf "pomo-dock%s%s"
+             (if p.running then " is-running" else "")
+             (match p.mode with
+             | State.Focus -> " mode-focus"
+             | State.Short_break | State.Long_break -> " mode-break"))
+        ()
+    in
+    append dock (render_progress_ring p);
+
+    let time_el =
+      span ~cls:"pomo-dock-time" ~txt:(format_mm_ss p.remaining_secs) ()
+    in
+    time_el##.id := Js.string "pomo-bar-time";
+    append dock time_el;
+
+    (* Mode pills *)
+    let mode_btn =
+      btn ~cls:"pomo-mode-pill"
+        ~title:"Switch between Focus / Short Break / Long Break"
+        ~txt:(mode_label p.mode)
+        ~on_click:(fun _ ->
+          let next =
+            match p.mode with
+            | State.Focus -> State.Short_break
+            | State.Short_break -> State.Long_break
+            | State.Long_break -> State.Focus
+          in
+          dispatch (State.Pomo_switch_mode next))
+        ()
+    in
+    append dock mode_btn;
+
+    let label_btn =
+      btn ~cls:"pomo-dock-label"
+        ~title:"Jump to focused block"
+        ~txt:(State.active_pomo_label st)
+        ~on_click:(fun _ -> dispatch State.Pomo_jump_to_block)
+        ()
+    in
+    append dock label_btn;
+
+    let play_btn =
+      btn ~cls:"pomo-ctrl-btn is-primary"
+        ~title:(if p.running then "Pause timer" else "Start timer")
+        ~on_click:(fun _ -> dispatch State.Pomo_play_pause)
+        ()
+    in
+    append play_btn
+      (svg_icon ~cls:"icon-xs" (if p.running then Icons.pause else Icons.play));
+    append dock play_btn;
+
+    let plus5 =
+      btn ~cls:"pomo-ctrl-btn" ~title:"Add 5 minutes" ~txt:"+5m"
+        ~on_click:(fun _ -> dispatch State.Pomo_add_five)
+        ()
+    in
+    append dock plus5;
+
+    let reset_btn =
+      btn ~cls:"pomo-ctrl-btn" ~title:"Reset timer"
+        ~on_click:(fun _ -> dispatch State.Pomo_reset)
+        ()
+    in
+    append reset_btn (svg_icon ~cls:"icon-xs" Icons.reset);
+    append dock reset_btn;
+
+    if p.mode = State.Focus then (
+      let done_btn =
+        btn ~cls:"pomo-ctrl-btn is-finish"
+          ~title:"Finish Pomodoro & log completion (Shift+Click to also check off task)"
+          ~on_click:(fun ev ->
+            let check_todo = Js.to_bool ev##.shiftKey in
+            dispatch (State.Pomo_finish_now { check_todo }))
+          ()
+      in
+      append done_btn (svg_icon ~cls:"icon-xs" Icons.check);
+      append dock done_btn);
+
+    let mute_btn =
+      btn ~cls:"pomo-ctrl-btn"
+        ~title:(if p.muted then "Unmute chime" else "Mute chime")
+        ~on_click:(fun _ -> dispatch State.Pomo_toggle_mute)
+        ()
+    in
+    append mute_btn
+      (svg_icon ~cls:"icon-xs"
+         (if p.muted then Icons.volume_off else Icons.volume_on));
+    append dock mute_btn;
+
+    let close_btn =
+      btn ~cls:"pomo-ctrl-btn" ~title:"Dismiss timer bar"
+        ~on_click:(fun _ -> dispatch State.Pomo_dismiss)
+        ()
+    in
+    append close_btn (svg_icon ~cls:"icon-xs" Icons.x_mark);
+    append dock close_btn;
+
+    append center dock)
+  else (
+    (* Compact idle Pomodoro launcher *)
+    let idle = div ~cls:"pomo-idle" () in
+    idle##.title :=
+      Js.string
+        (Printf.sprintf "%d Pomodoro(s) completed today" today_stats.pomos_done);
+    append idle (svg_icon ~cls:"icon-xs pomo-idle-icon" Icons.timer);
+    append idle
+      (span ~cls:"pomo-idle-text"
+         ~txt:(Printf.sprintf "%d today" today_stats.pomos_done)
+         ());
+    List.iter
+      (fun mins ->
+        let b =
+          btn ~cls:"pomo-quick-btn"
+            ~title:(Printf.sprintf "Start a %d-minute focus timer" mins)
+            ~txt:(Printf.sprintf "%dm" mins)
+            ~on_click:(fun _ -> dispatch (State.Pomo_start_free mins))
+            ()
+        in
+        append idle b)
+      [ 15; 25; 50 ];
+    append center idle);
+  append bar center;
+
+  (* Right section: Theme Toggle + Quick Switcher + Long-Term Todos Split Pane toggle *)
+  let right = div ~cls:"topbar-right" () in
+  let theme_btn =
+    btn ~cls:"icon-btn"
+      ~title:
+        (match st.theme with
+        | `Light -> "Switch to Dark Mode"
+        | `Dark -> "Switch to Light Mode")
+      ~on_click:(fun _ -> dispatch State.Toggle_theme)
+      ()
+  in
+  theme_btn##.id := Js.string "topbar-theme-btn";
+  theme_btn##.onmousedown :=
+    Dom_html.handler (fun ev ->
+        Dom.preventDefault ev;
+        Js._false);
+  append theme_btn
+    (svg_icon ~cls:"icon-xs"
+       (match st.theme with `Light -> Icons.moon | `Dark -> Icons.sun));
+  append right theme_btn;
+
+  let cmd_btn =
+    btn ~cls:"topbar-pill-btn" ~title:"Search & Quick Switcher (⌘K)"
+      ~on_click:(fun _ -> dispatch State.Toggle_cmd_palette)
+      ()
+  in
+  append cmd_btn (svg_icon ~cls:"icon-xs" Icons.search);
+  append cmd_btn (span ~cls:"topbar-btn-label" ~txt:"Search" ());
+  append cmd_btn (span ~cls:"kbd-hint" ~txt:"⌘K" ());
+  append right cmd_btn;
+
+  let todos_toggle =
+    btn
+      ~cls:
+        (Printf.sprintf "topbar-pill-btn%s"
+           (if st.right_open then " is-active" else ""))
+      ~title:"Toggle Long-Term Todos pane (⌘\\)"
+      ~on_click:(fun _ -> dispatch State.Toggle_right_pane)
+      ()
+  in
+  append todos_toggle (svg_icon ~cls:"icon-xs" Icons.sidebar_right);
+  append todos_toggle (span ~cls:"topbar-btn-label" ~txt:"Todos" ());
+  append right todos_toggle;
+
+  append bar right;
+  bar

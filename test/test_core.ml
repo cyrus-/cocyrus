@@ -1,0 +1,301 @@
+open Cocyrus_core
+
+let test_date () =
+  let d = Date.make ~year:2026 ~month:11 ~day:28 in
+  Alcotest.(check string) "iso" "2026-11-28" (Date.to_iso d);
+  Alcotest.(check int) "dow Saturday" 6 (Date.day_of_week d);
+  Alcotest.(check string) "long" "Saturday, November 28, 2026" (Date.format_long d);
+  let next = Date.add_days d 3 in
+  Alcotest.(check string) "cross month" "2026-12-01" (Date.to_iso next);
+  let prev = Date.add_days (Date.make ~year:2024 ~month:3 ~day:1) (-1) in
+  Alcotest.(check string) "leap year Feb 29" "2024-02-29" (Date.to_iso prev);
+  Alcotest.(check int) "calendar grid 42" 42
+    (List.length (Date.month_calendar_grid ~year:2026 ~month:11))
+
+let test_syntax () =
+  let m1 = Syntax.parse_block_meta "TODO Ship [[cocyrus]] #high {{pomo:25}}" in
+  Alcotest.(check bool) "is todo" true
+    (m1.todo = Some (Syntax.Todo, Syntax.Logseq_style));
+  Alcotest.(check (option int)) "pomo 25" (Some 25)
+    (Syntax.extract_pomo_minutes "TODO Ship [[cocyrus]] {{pomo:25}}");
+  Alcotest.(check (option int)) "roam pomo" (Some 15)
+    (Syntax.extract_pomo_minutes "{{[[TODO]]}} Focus {{[[POMO]]:15}}");
+  Alcotest.(check string) "toggle roam todo" "{{[[DONE]]}} Task"
+    (Syntax.toggle_todo "{{[[TODO]]}} Task");
+  Alcotest.(check string) "toggle plain to todo" "TODO Hello"
+    (Syntax.toggle_todo "Hello");
+  Alcotest.(check string) "toggle todo to done" "DONE Hello"
+    (Syntax.toggle_todo "TODO Hello");
+  Alcotest.(check (list string)) "extract page links"
+    [ "cocyrus"; "high" ]
+    (Syntax.extract_page_links "TODO Ship [[cocyrus]] #high");
+  Alcotest.(check (list string)) "extract block refs"
+    [ "b_1abc" ]
+    (Syntax.extract_block_refs "((b_1abc)) {{pomo:25}}");
+  let tagged = Syntax.toggle_tag ~tag:"today" "TODO Ship feature #high" in
+  Alcotest.(check bool) "has #today after add" true
+    (Syntax.has_tag ~tag:"today" tagged);
+  let untagged = Syntax.toggle_tag ~tag:"today" tagged in
+  Alcotest.(check bool) "removed #today" false
+    (Syntax.has_tag ~tag:"today" untagged);
+  Alcotest.(check string) "clean untagged string" "TODO Ship feature #high" untagged;
+  (* WYSIWYG decompose / recompose lossless roundtrip *)
+  let raw_full = "TODO Design [[Automerge Sync]] schema #cocyrus #today {{pomo:25}}" in
+  let parts = Syntax.decompose_wysiwyg raw_full in
+  Alcotest.(check string) "wysiwyg body strips TODO, #today, pomo"
+    "Design [[Automerge Sync]] schema #cocyrus" parts.body;
+  Alcotest.(check bool) "wysiwyg preserves has_today" true parts.has_today;
+  Alcotest.(check (option int)) "wysiwyg preserves pomo" (Some 25) parts.pomo;
+  Alcotest.(check string) "wysiwyg recompose lossless" raw_full
+    (Syntax.recompose_wysiwyg parts);
+  let edited = Syntax.recompose_wysiwyg { parts with body = "Refine [[Automerge Sync]] schema #cocyrus" } in
+  Alcotest.(check string) "wysiwyg edit keeps TODO/#today/pomo"
+    "TODO Refine [[Automerge Sync]] schema #cocyrus #today {{pomo:25}}" edited
+
+let test_outliner_ops () =
+  Id.set_deterministic_seed 42;
+  let now = 1700000000.0 in
+  let today = Date.make ~year:2026 ~month:11 ~day:28 in
+  let doc = Seed.create_initial_doc ~today ~now in
+  let today_id = Id.daily_page_id "2026-11-28" in
+  let page = Option.get (Doc.get_page doc today_id) in
+  Alcotest.(check bool) "today has sections" true (List.length page.children >= 4);
+
+  (* Split a block *)
+  let doc, new_id =
+    Ops.append_block_to_page ~now ~content:"Hello World" doc ~page_id:today_id
+      ~zoom_block_id:None
+  in
+  let doc, focus = Ops.split_block ~now doc ~block_id:new_id ~caret_pos:5 in
+  let b1 = Option.get (Doc.get_block doc new_id) in
+  Alcotest.(check string) "split before" "Hello" b1.content;
+  let b2_id = (Option.get focus).block_id in
+  let b2 = Option.get (Doc.get_block doc b2_id) in
+  Alcotest.(check string) "split after" " World" b2.content;
+
+  (* Indent b2 under b1, then outdent back *)
+  let doc = Ops.indent_block ~now doc b2_id in
+  let b1_after = Option.get (Doc.get_block doc new_id) in
+  Alcotest.(check (list string)) "indented child" [ b2_id ] b1_after.children;
+  let doc = Ops.outdent_block ~now doc b2_id in
+  let b1_out = Option.get (Doc.get_block doc new_id) in
+  Alcotest.(check (list string)) "outdented child" [] b1_out.children;
+
+  (* Backspace at start merges b2 back into b1 *)
+  let doc, mfocus =
+    Ops.backspace_at_start ~now doc ~page_id:today_id ~zoom_block_id:None
+      ~block_id:b2_id
+  in
+  let b1_merged = Option.get (Doc.get_block doc new_id) in
+  Alcotest.(check string) "merged text" "Hello World" b1_merged.content;
+  Alcotest.(check bool) "merged caret" true
+    (mfocus = Some { Ops.block_id = new_id; caret = `Pos 5 });
+
+  (* Drag-and-drop move_block_to: Inside, Before, After, and cycle guard *)
+  let doc, drag_a =
+    Ops.append_block_to_page ~now ~content:"Drag A" doc ~page_id:today_id
+      ~zoom_block_id:None
+  in
+  let doc, drag_b =
+    Ops.append_block_to_page ~now ~content:"Drag B" doc ~page_id:today_id
+      ~zoom_block_id:None
+  in
+  let doc =
+    Ops.move_block_to ~now doc ~source_id:drag_b ~target_id:drag_a
+      ~placement:Ops.Inside
+  in
+  let a_blk = Option.get (Doc.get_block doc drag_a) in
+  Alcotest.(check (list string)) "drag B inside A" [ drag_b ] a_blk.children;
+  (* Cycle guard: moving A inside its own child B must be a no-op *)
+  let doc =
+    Ops.move_block_to ~now doc ~source_id:drag_a ~target_id:drag_b
+      ~placement:Ops.Inside
+  in
+  let b_blk = Option.get (Doc.get_block doc drag_b) in
+  Alcotest.(check (list string)) "cycle guard blocks moving parent into child" [] b_blk.children;
+  (* Drag B before A *)
+  let doc =
+    Ops.move_block_to ~now doc ~source_id:drag_b ~target_id:drag_a
+      ~placement:Ops.Before
+  in
+  let page_after = Option.get (Doc.get_page doc today_id) in
+  let idx_b = Option.get (Ops.list_index_of drag_b page_after.children) in
+  let idx_a = Option.get (Ops.list_index_of drag_a page_after.children) in
+  Alcotest.(check bool) "drag B before A" true (idx_b + 1 = idx_a);
+
+  (* Multi-block batch operations: todo toggle, tag toggle, markdown export, delete *)
+  let doc, m1 =
+    Ops.append_block_to_page ~now ~content:"TODO Batch 1" doc ~page_id:today_id
+      ~zoom_block_id:None
+  in
+  let doc, m2 =
+    Ops.append_block_to_page ~now ~content:"TODO Batch 2" doc ~page_id:today_id
+      ~zoom_block_id:None
+  in
+  let doc = Ops.toggle_todo_blocks ~now doc [ m1; m2 ] in
+  Alcotest.(check string) "batch toggle marks both DONE (1)" "DONE Batch 1"
+    (Option.get (Doc.get_block doc m1)).content;
+  Alcotest.(check string) "batch toggle marks both DONE (2)" "DONE Batch 2"
+    (Option.get (Doc.get_block doc m2)).content;
+  let doc = Ops.toggle_tag_blocks ~now ~tag:"today" doc [ m1; m2 ] in
+  Alcotest.(check bool) "batch tag adds #today to both" true
+    (Syntax.has_tag ~tag:"today" (Option.get (Doc.get_block doc m1)).content
+    && Syntax.has_tag ~tag:"today" (Option.get (Doc.get_block doc m2)).content);
+  let md = Ops.export_blocks_markdown doc [ m1; m2 ] in
+  Alcotest.(check bool) "markdown export contains both" true
+    (Doc.contains_ci ~needle:"Batch 1" md && Doc.contains_ci ~needle:"Batch 2" md);
+  let doc = Ops.delete_blocks ~now doc [ m1; m2 ] in
+  Alcotest.(check bool) "batch delete removes both" true
+    (Option.is_none (Doc.get_block doc m1) && Option.is_none (Doc.get_block doc m2));
+
+  (* Enter on a TODO or DONE item defaults the new sibling to TODO *)
+  let doc, td1 =
+    Ops.append_block_to_page ~now ~content:"DONE Finished task" doc
+      ~page_id:today_id ~zoom_block_id:None
+  in
+  let doc, f_td =
+    Ops.split_block_explicit ~now ~at_start:false doc ~block_id:td1
+      ~before_content:"DONE Finished task" ~after_content:""
+  in
+  let td2 = (Option.get f_td).block_id in
+  Alcotest.(check string) "Enter after DONE defaults to TODO" "TODO "
+    (Option.get (Doc.get_block doc td2)).content;
+
+  (* Enter at beginning of an item with subitems inserts new item BEFORE it
+     and keeps ALL subitems beneath the original item! *)
+  let doc, parent_item =
+    Ops.append_block_to_page ~now ~content:"TODO Parent task" doc
+      ~page_id:today_id ~zoom_block_id:None
+  in
+  let doc, sub_item =
+    Ops.append_block_to_parent ~now ~content:"Subitem note" doc
+      (Doc.Block_parent parent_item)
+  in
+  let doc, f_start =
+    Ops.split_block_explicit ~now ~at_start:true doc ~block_id:parent_item
+      ~before_content:"TODO " ~after_content:"Parent task"
+  in
+  let orig_after = Option.get (Doc.get_block doc parent_item) in
+  Alcotest.(check string) "original item keeps full content" "TODO Parent task"
+    orig_after.content;
+  Alcotest.(check (list string)) "original item keeps all subitems" [ sub_item ]
+    orig_after.children;
+  let page_kids = (Option.get (Doc.get_page doc today_id)).children in
+  let orig_idx = Option.get (Ops.list_index_of parent_item page_kids) in
+  let inserted_above_id = List.nth page_kids (orig_idx - 1) in
+  Alcotest.(check string) "focus moves to newly inserted entry above"
+    inserted_above_id (Option.get f_start).block_id;
+  let inserted_above = Option.get (Doc.get_block doc inserted_above_id) in
+  Alcotest.(check string) "new item inserted above inherits TODO" "TODO "
+    inserted_above.content;
+  Alcotest.(check (list string)) "new item inserted above has NO subitems" []
+    inserted_above.children;
+
+  (* insert_or_focus_after_block inserts a regular block below, and reuses empty *)
+  let doc, below1 = Ops.insert_or_focus_after_block ~now doc parent_item in
+  let below1_id = Option.get below1 in
+  Alcotest.(check string) "inserted below is empty" ""
+    (Option.get (Doc.get_block doc below1_id)).content;
+  let doc, below2 = Ops.insert_or_focus_after_block ~now doc parent_item in
+  Alcotest.(check (option string)) "second call reuses existing empty sibling"
+    (Some below1_id) below2;
+  ignore doc
+
+let test_queries () =
+  Id.set_deterministic_seed 99;
+  let now = 1700000000.0 in
+  let today = Date.make ~year:2026 ~month:11 ~day:28 in
+  let doc = Seed.create_initial_doc ~today ~now in
+
+  let q1 =
+    Option.get (Query.parse_block {|{{query: under:"Professional Popcorn" todo}}|} )
+  in
+  let res1 = Query.eval doc ~context_date:today ~self_block_id:"none" q1 in
+  Alcotest.(check int) "Professional Popcorn todo matches 3 items" 3
+    (List.length res1);
+
+  let q2 =
+    Option.get (Query.parse_block {|{{query: under:"Personal Projects" #today}}|} )
+  in
+  let res2 = Query.eval doc ~context_date:today ~self_block_id:"none" q2 in
+  Alcotest.(check int) "Personal Projects #today matches 2 items" 2
+    (List.length res2);
+
+  let q3 =
+    Option.get
+      (Query.parse_block {|{{embed: from:[[Long-Term Todos]] under:"Personal Projects" todo}}|})
+  in
+  let res3 = Query.eval doc ~context_date:today ~self_block_id:"none" q3 in
+  Alcotest.(check int) "from + under + todo matches 3 open items" 3 (List.length res3);
+
+  (* find_insert_parent locates the matching category heading *)
+  let target_parent = Query.find_insert_parent doc q1 in
+  Alcotest.(check bool) "insert parent resolves to Professional Popcorn heading" true
+    (match target_parent with Some (Doc.Block_parent _) -> true | _ -> false);
+
+  (* seed_affixes pre-seeds TODO + #today for new embedded items *)
+  let pref, suff = Query.seed_affixes q2 in
+  Alcotest.(check string) "seed prefix for #today" "" pref;
+  Alcotest.(check string) "seed suffix for #today" " #today" suff;
+  let pref3, _ = Query.seed_affixes q3 in
+  Alcotest.(check string) "seed prefix for todo" "TODO " pref3;
+
+  (* Enter inside a live transcluded query seeds TODO + required filter tags
+     (both at end AND mid-line!) so the new item stays inside Query.eval *)
+  let second_res = List.nth res2 1 in
+  let ensure_q2 = Query.ensure_matches_query ~context_date:today q2 in
+  let doc, f_mid =
+    Ops.split_block_explicit ~now ~ensure_query:ensure_q2 ~at_start:false doc
+      ~block_id:second_res.block.id
+      ~before_content:"TODO Export existing #today"
+      ~after_content:"Roam graph"
+  in
+  let mid_id = (Option.get f_mid).block_id in
+  let mid_blk = Option.get (Doc.get_block doc mid_id) in
+  Alcotest.(check bool) "mid-line split inside query keeps TODO and #today" true
+    (Option.is_some (Syntax.parse_block_meta mid_blk.content).todo
+    && Syntax.has_tag ~tag:"today" mid_blk.content);
+  let res2_mid = Query.eval doc ~context_date:today ~self_block_id:"none" q2 in
+  Alcotest.(check bool) "newly split block still matches query filter" true
+    (List.exists (fun (r : Query.result) -> r.block.id = mid_id) res2_mid);
+
+  (* Toggling #today dynamically updates query results *)
+  let first_res = List.hd res2 in
+  let doc = Ops.toggle_block_tag ~now ~tag:"today" doc first_res.block.id in
+  let res2_after = Query.eval doc ~context_date:today ~self_block_id:"none" q2 in
+  Alcotest.(check int) "untagging #today removes item from query live" 2
+    (List.length res2_after);
+
+  (* Query.page_stats includes todos embedded via {{query: ...}} *)
+  let today_id = Id.daily_page_id "2026-11-28" in
+  let stats = Query.page_stats doc ~today today_id in
+  Alcotest.(check bool) "page_stats includes embedded todos" true
+    (stats.todos_open >= 5)
+
+let test_codec_roundtrip () =
+  Id.set_deterministic_seed 7;
+  let now = 1700000000.0 in
+  let today = Date.make ~year:2026 ~month:11 ~day:28 in
+  let doc = Seed.create_initial_doc ~today ~now in
+  let serialized = Codec.to_string doc in
+  match Codec.of_string serialized with
+  | Error e -> Alcotest.fail ("Codec decode failed: " ^ e)
+  | Ok doc2 ->
+      Alcotest.(check int) "page count matches"
+        (Doc.StringMap.cardinal doc.pages)
+        (Doc.StringMap.cardinal doc2.pages);
+      Alcotest.(check int) "block count matches"
+        (Doc.StringMap.cardinal doc.blocks)
+        (Doc.StringMap.cardinal doc2.blocks);
+      Alcotest.(check string) "todos page setting matches"
+        doc.settings.backlog_page_id doc2.settings.backlog_page_id
+
+let () =
+  Alcotest.run "cocyrus_core"
+    [
+      ("date", [ Alcotest.test_case "arithmetic & format" `Quick test_date ]);
+      ("syntax", [ Alcotest.test_case "roam/logseq parsing & tags" `Quick test_syntax ]);
+      ("ops", [ Alcotest.test_case "outliner operations & drag-drop" `Quick test_outliner_ops ]);
+      ("queries", [ Alcotest.test_case "general live query embeds" `Quick test_queries ]);
+      ("codec", [ Alcotest.test_case "json roundtrip" `Quick test_codec_roundtrip ]);
+    ]

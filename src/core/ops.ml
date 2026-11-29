@@ -1,0 +1,836 @@
+(* Pure document mutations and outliner tree operations.
+
+   Every mutation takes a Doc.t and returns an updated Doc.t (plus optional
+   focus instruction for the UI). This separation keeps the tree logic 100%
+   testable in native OCaml and isolates the exact boundary that Phase 2
+   Automerge CRDT operations will hook into. *)
+
+open Doc
+
+type focus_hint = {
+  block_id : block_id;
+  caret : [ `Start | `End | `Pos of int ];
+}
+
+let list_index_of x xs =
+  let rec go i = function
+    | [] -> None
+    | y :: tl -> if y = x then Some i else go (i + 1) tl
+  in
+  go 0 xs
+
+let list_insert_at idx x xs =
+  let rec go i = function
+    | [] -> [ x ]
+    | hd :: tl as l -> if i <= 0 then x :: l else hd :: go (i - 1) tl
+  in
+  go idx xs
+
+let list_remove x xs = List.filter (fun y -> y <> x) xs
+
+let list_replace_children doc parent new_children =
+  match parent with
+  | Page_root pid -> (
+      match get_page doc pid with
+      | None -> doc
+      | Some p ->
+          { doc with pages = StringMap.add pid { p with children = new_children } doc.pages })
+  | Block_parent bid -> (
+      match get_block doc bid with
+      | None -> doc
+      | Some b ->
+          { doc with blocks = StringMap.add bid { b with children = new_children } doc.blocks })
+
+let get_children doc = function
+  | Page_root pid -> (
+      match get_page doc pid with Some p -> p.children | None -> [])
+  | Block_parent bid -> (
+      match get_block doc bid with Some b -> b.children | None -> [])
+
+let make_block ~now ?(id = Id.fresh ()) ?(collapsed = false) ?(pomo_done = 0)
+    ?(children = []) content =
+  { id; content; children; collapsed; pomo_done; created_at = now; updated_at = now }
+
+let put_block doc (blk : block) =
+  { doc with blocks = StringMap.add blk.id blk doc.blocks }
+
+let put_page doc (page : page) =
+  { doc with pages = StringMap.add page.id page doc.pages }
+
+(* Ensure a named page exists; create with one empty block if missing *)
+let ensure_page ~now ?(kind = Normal) ?(pinned = false) doc title =
+  let title = String.trim title in
+  match find_page_by_title doc title with
+  | Some p -> (doc, p)
+  | None ->
+      let pid = Id.page_id_of_title title in
+      let pid =
+        if StringMap.mem pid doc.pages then pid ^ "-" ^ Id.fresh ~prefix:"p" ()
+        else pid
+      in
+      let first_blk = make_block ~now "" in
+      let page =
+        {
+          id = pid;
+          title;
+          kind;
+          children = [ first_blk.id ];
+          pinned;
+          created_at = now;
+        }
+      in
+      let doc = put_block doc first_blk in
+      let doc = put_page doc page in
+      (doc, page)
+
+(* Deep clone a list of root block IDs with fresh IDs *)
+let clone_blocks ~now doc src_ids =
+  let rec clone_one acc_doc bid =
+    match get_block acc_doc bid with
+    | None -> (acc_doc, None)
+    | Some src ->
+        let acc_doc, new_children = clone_list acc_doc src.children in
+        let fresh_blk =
+          make_block ~now ~collapsed:false ~pomo_done:0 ~children:new_children
+            src.content
+        in
+        (put_block acc_doc fresh_blk, Some fresh_blk.id)
+  and clone_list acc_doc ids =
+    let acc_doc, rev_ids =
+      List.fold_left
+        (fun (d, acc) bid ->
+          let d, maybe_id = clone_one d bid in
+          match maybe_id with Some id -> (d, id :: acc) | None -> (d, acc))
+        (acc_doc, []) ids
+    in
+    (acc_doc, List.rev rev_ids)
+  in
+  clone_list doc src_ids
+
+(* Apply a template page to a target page.
+   If the target page only has a single empty block, replace it cleanly;
+   otherwise append cloned template blocks at the bottom of the target page. *)
+let apply_template ~now doc ~template_id ~target_page_id =
+  match (get_page doc template_id, get_page doc target_page_id) with
+  | Some tmpl, Some target when tmpl.children <> [] ->
+      let doc, cloned_ids = clone_blocks ~now doc tmpl.children in
+      let is_trivially_empty =
+        match target.children with
+        | [] -> true
+        | [ single_id ] -> (
+            match get_block doc single_id with
+            | Some b -> String.trim b.content = "" && b.children = []
+            | None -> true)
+        | _ -> false
+      in
+      let doc, final_children =
+        if is_trivially_empty then
+          let doc =
+            List.fold_left
+              (fun d bid -> { d with blocks = StringMap.remove bid d.blocks })
+              doc target.children
+          in
+          (doc, cloned_ids)
+        else (doc, target.children @ cloned_ids)
+      in
+      let doc = put_page doc { target with children = final_children } in
+      (doc, List.nth_opt cloned_ids 0)
+  | _ -> (doc, None)
+
+(* Ensure a daily note for [date] exists. If newly created and
+   [auto_apply_daily_template] is enabled, instantiates the daily template. *)
+let ensure_daily_page ~now doc (date : Date.t) =
+  let iso = Date.to_iso date in
+  let pid = Id.daily_page_id iso in
+  match get_page doc pid with
+  | Some p -> (doc, p)
+  | None ->
+      let first_blk = make_block ~now "" in
+      let page =
+        {
+          id = pid;
+          title = Date.format_long date;
+          kind = Daily iso;
+          children = [ first_blk.id ];
+          pinned = false;
+          created_at = now;
+        }
+      in
+      let doc = put_block doc first_blk in
+      let doc = put_page doc page in
+      let doc =
+        if doc.settings.auto_apply_daily_template then
+          let d, _ =
+            apply_template ~now doc ~template_id:doc.settings.daily_template_id
+              ~target_page_id:pid
+          in
+          d
+        else doc
+      in
+      let page = Option.get (get_page doc pid) in
+      (doc, page)
+
+let update_block_content ~now doc block_id content =
+  match get_block doc block_id with
+  | None -> doc
+  | Some b ->
+      if b.content = content then doc
+      else put_block doc { b with content; updated_at = now }
+
+let toggle_collapse doc block_id =
+  match get_block doc block_id with
+  | None -> doc
+  | Some b ->
+      if b.children = [] then doc
+      else put_block doc { b with collapsed = not b.collapsed }
+
+let toggle_todo ~now doc block_id =
+  match get_block doc block_id with
+  | None -> doc
+  | Some b ->
+      (* If this block is a pure ((block_id)) reference, toggle the referenced block! *)
+      let target =
+        match resolved_ref_block doc b with Some t -> t | None -> b
+      in
+      let next_content = Syntax.toggle_todo target.content in
+      put_block doc { target with content = next_content; updated_at = now }
+
+let set_todo_done ~now doc block_id =
+  match get_block doc block_id with
+  | None -> doc
+  | Some b ->
+      let target =
+        match resolved_ref_block doc b with Some t -> t | None -> b
+      in
+      let next_content = Syntax.set_todo_state target.content Syntax.Done in
+      put_block doc { target with content = next_content; updated_at = now }
+
+let add_pomo_to_block ~now ~minutes doc block_id =
+  match get_block doc block_id with
+  | None -> doc
+  | Some b ->
+      let next_content = Syntax.ensure_pomo ~minutes b.content in
+      put_block doc { b with content = next_content; updated_at = now }
+
+let increment_pomo_done ~now doc block_id =
+  match get_block doc block_id with
+  | None -> doc
+  | Some b ->
+      put_block doc { b with pomo_done = b.pomo_done + 1; updated_at = now }
+
+let toggle_block_tag ~now ~tag doc block_id =
+  match get_block doc block_id with
+  | None -> doc
+  | Some b ->
+      let target =
+        match resolved_ref_block doc b with Some t -> t | None -> b
+      in
+      let next_content = Syntax.toggle_tag ~tag target.content in
+      put_block doc { target with content = next_content; updated_at = now }
+
+type drop_placement =
+  | Before
+  | Inside
+  | After
+
+(* Drag-and-drop move: relocates [source_id] (with its entire subtree) before,
+   inside (as first child), or after [target_id]. Cycle-safe and works across
+   pages; guarantees the source page never ends up with zero blocks. *)
+let move_block_to ~now doc ~source_id ~target_id ~placement =
+  if source_id = target_id then doc
+  else
+    let src_subtree = subtree_ids doc [ source_id ] in
+    if List.mem target_id src_subtree then doc
+    else
+      match (find_parent doc source_id, get_block doc source_id, get_block doc target_id) with
+      | Some src_parent, Some src_blk, Some tgt_blk -> (
+          (* Remove from old parent *)
+          let src_siblings = get_children doc src_parent in
+          let remaining_src = list_remove source_id src_siblings in
+          let doc = list_replace_children doc src_parent remaining_src in
+          (* Insert at new location *)
+          let doc_opt =
+            match placement with
+            | Inside ->
+                let tgt = Option.get (get_block doc target_id) in
+                let updated_tgt =
+                  {
+                    tgt with
+                    collapsed = false;
+                    children = source_id :: list_remove source_id tgt.children;
+                    updated_at = now;
+                  }
+                in
+                Some (put_block doc updated_tgt)
+            | Before | After -> (
+                match find_parent doc target_id with
+                | None -> None
+                | Some tgt_parent -> (
+                    let tgt_siblings = get_children doc tgt_parent in
+                    match list_index_of target_id tgt_siblings with
+                    | None -> None
+                    | Some idx ->
+                        let ins_idx =
+                          match placement with Before -> idx | After -> idx + 1 | Inside -> idx
+                        in
+                        let new_siblings = list_insert_at ins_idx source_id tgt_siblings in
+                        Some (list_replace_children doc tgt_parent new_siblings)))
+          in
+          match doc_opt with
+          | None -> doc
+          | Some doc ->
+              let doc = put_block doc { src_blk with updated_at = now } in
+              ignore tgt_blk;
+              (* Ensure source page still has at least one root block if emptied *)
+              match src_parent with
+              | Page_root pid when get_children doc (Page_root pid) = [] ->
+                  let fresh = make_block ~now "" in
+                  let doc = put_block doc fresh in
+                  list_replace_children doc (Page_root pid) [ fresh.id ]
+              | _ -> doc)
+      | _ -> doc
+
+let toggle_pin_page doc page_id =
+  match get_page doc page_id with
+  | None -> doc
+  | Some p -> put_page doc { p with pinned = not p.pinned }
+
+let rename_page doc page_id new_title =
+  let new_title = String.trim new_title in
+  if new_title = "" then doc
+  else
+    match get_page doc page_id with
+    | None -> doc
+    | Some p -> put_page doc { p with title = new_title }
+
+let update_settings doc settings = { doc with settings }
+
+(* Delete a block and all its descendants. If deleting leaves a page with 0
+   blocks, inserts a fresh empty block so the page stays editable. *)
+let delete_block ~now doc block_id =
+  match find_parent doc block_id with
+  | None -> (doc, None)
+  | Some parent ->
+      let siblings = get_children doc parent in
+      let idx = Option.value (list_index_of block_id siblings) ~default:0 in
+      let remaining = list_remove block_id siblings in
+      let to_delete = subtree_ids doc [ block_id ] in
+      let doc =
+        List.fold_left
+          (fun d bid -> { d with blocks = StringMap.remove bid d.blocks })
+          doc to_delete
+      in
+      let doc = list_replace_children doc parent remaining in
+      (* Ensure page root always has at least one block *)
+      match parent with
+      | Page_root pid when remaining = [] ->
+          let fresh = make_block ~now "" in
+          let doc = put_block doc fresh in
+          let doc = list_replace_children doc (Page_root pid) [ fresh.id ] in
+          (doc, Some { block_id = fresh.id; caret = `Start })
+      | _ ->
+          let next_focus =
+            if idx > 0 then
+              match List.nth_opt remaining (idx - 1) with
+              | Some prev_id -> Some { block_id = prev_id; caret = `End }
+              | None -> None
+            else
+              match remaining with
+              | hd :: _ -> Some { block_id = hd; caret = `Start }
+              | [] -> (
+                  match parent with
+                  | Block_parent pid -> Some { block_id = pid; caret = `End }
+                  | Page_root _ -> None)
+          in
+          (doc, next_focus)
+
+let first_child_is_todo doc (blk : block) =
+  match blk.children with
+  | cid :: _ -> (
+      match get_block doc cid with
+      | Some c -> Option.is_some (Syntax.parse_block_meta c.content).todo
+      | None -> false)
+  | [] -> false
+
+let seed_sibling_content ~inherit_todo ~(ensure_query : string -> string)
+    (raw_after : string) =
+  let base =
+    if inherit_todo && Option.is_none (Syntax.parse_block_meta raw_after).todo
+    then "TODO " ^ raw_after
+    else raw_after
+  in
+  ensure_query base
+
+(* Raw-mode split at [caret_pos]:
+   - If caret is at end AND block has visible children: insert first child.
+   - If caret is at 0 AND text is non-empty: insert sibling BEFORE this block,
+     keeping this block and all of its children intact, focus stays at start.
+   - Otherwise: split text at caret_pos, create new sibling AFTER this block
+     (inheriting TODO prefix if current block is TODO/DOING/DONE). *)
+let split_block ~now ?(ensure_query = fun s -> s) doc ~block_id ~caret_pos =
+  match (get_block doc block_id, find_parent doc block_id) with
+  | Some blk, Some parent ->
+      let len = String.length blk.content in
+      let pos = max 0 (min len caret_pos) in
+      let before = String.sub blk.content 0 pos in
+      let after = String.sub blk.content pos (len - pos) in
+      let is_todo = Option.is_some (Syntax.parse_block_meta blk.content).todo in
+      if pos = len && blk.children <> [] && not blk.collapsed then
+        let child_content = if first_child_is_todo doc blk then "TODO " else "" in
+        let fresh = make_block ~now child_content in
+        let updated_blk =
+          { blk with children = fresh.id :: blk.children; updated_at = now }
+        in
+        let doc = put_block (put_block doc fresh) updated_blk in
+        let caret = if child_content = "" then `Start else `End in
+        (doc, Some { block_id = fresh.id; caret })
+      else if pos = 0 && len > 0 then
+        (* Insert new sibling ABOVE, keeping current block and ALL subitems intact,
+           and move focus straight into the new entry so the user can type right away *)
+        let siblings = get_children doc parent in
+        let idx = Option.value (list_index_of block_id siblings) ~default:0 in
+        let above_content =
+          seed_sibling_content ~inherit_todo:is_todo ~ensure_query ""
+        in
+        let caret = if is_todo then `Pos 5 else `Start in
+        let fresh = make_block ~now above_content in
+        let new_siblings = list_insert_at idx fresh.id siblings in
+        let doc = put_block doc fresh in
+        let doc = list_replace_children doc parent new_siblings in
+        (doc, Some { block_id = fresh.id; caret })
+      else
+        let siblings = get_children doc parent in
+        let idx = Option.value (list_index_of block_id siblings) ~default:0 in
+        let new_content =
+          seed_sibling_content ~inherit_todo:is_todo ~ensure_query after
+        in
+        let caret =
+          if is_todo && Option.is_none (Syntax.parse_block_meta after).todo then
+            `Pos 5
+          else `Start
+        in
+        let fresh = make_block ~now new_content in
+        let updated_blk = { blk with content = before; updated_at = now } in
+        let new_siblings = list_insert_at (idx + 1) fresh.id siblings in
+        let doc = put_block (put_block doc updated_blk) fresh in
+        let doc = list_replace_children doc parent new_siblings in
+        (doc, Some { block_id = fresh.id; caret })
+  | _ -> (doc, None)
+
+(* WYSIWYG split using explicit (before_content, after_content) strings so
+   splitting preserves hidden metadata on the current block, inherits TODO on
+   new siblings, guarantees query filter clauses stay satisfied, and keeps
+   subitems attached to the original block when splitting at offset 0. *)
+let split_block_explicit ~now ?(ensure_query = fun s -> s) ?(at_start = false)
+    doc ~block_id ~before_content ~after_content =
+  match (get_block doc block_id, find_parent doc block_id) with
+  | Some blk, Some parent ->
+      let is_todo = Option.is_some (Syntax.parse_block_meta blk.content).todo in
+      if at_start then
+        (* Caret at start of non-empty item: insert new sibling ABOVE while
+           keeping [blk] and ALL of its subitems completely intact, and move
+           focus straight into the newly inserted entry! *)
+        let siblings = get_children doc parent in
+        let idx = Option.value (list_index_of block_id siblings) ~default:0 in
+        let above_content =
+          seed_sibling_content ~inherit_todo:is_todo ~ensure_query ""
+        in
+        let fresh = make_block ~now above_content in
+        let new_siblings = list_insert_at idx fresh.id siblings in
+        let doc = put_block doc fresh in
+        let doc = list_replace_children doc parent new_siblings in
+        (doc, Some { block_id = fresh.id; caret = `Start })
+      else if String.trim after_content = "" && blk.children <> [] && not blk.collapsed
+      then
+        let child_content = if first_child_is_todo doc blk then "TODO " else "" in
+        let fresh = make_block ~now child_content in
+        let updated_blk =
+          {
+            blk with
+            content = before_content;
+            children = fresh.id :: blk.children;
+            updated_at = now;
+          }
+        in
+        let doc = put_block (put_block doc fresh) updated_blk in
+        (doc, Some { block_id = fresh.id; caret = `Start })
+      else
+        let siblings = get_children doc parent in
+        let idx = Option.value (list_index_of block_id siblings) ~default:0 in
+        let new_content =
+          seed_sibling_content ~inherit_todo:is_todo ~ensure_query after_content
+        in
+        let fresh = make_block ~now new_content in
+        let updated_blk = { blk with content = before_content; updated_at = now } in
+        let new_siblings = list_insert_at (idx + 1) fresh.id siblings in
+        let doc = put_block (put_block doc updated_blk) fresh in
+        let doc = list_replace_children doc parent new_siblings in
+        (doc, Some { block_id = fresh.id; caret = `Start })
+  | _ -> (doc, None)
+
+(* Insert or focus an empty sibling block directly after [block_id] (used to
+   place the caret cleanly below a filtered/transcluded query block). *)
+let insert_or_focus_after_block ~now doc block_id =
+  match find_parent doc block_id with
+  | None -> (doc, None)
+  | Some parent -> (
+      let siblings = get_children doc parent in
+      match list_index_of block_id siblings with
+      | None -> (doc, None)
+      | Some idx -> (
+          let existing_empty_next =
+            match List.nth_opt siblings (idx + 1) with
+            | Some nid -> (
+                match get_block doc nid with
+                | Some nb when String.trim nb.content = "" -> Some nid
+                | _ -> None)
+            | None -> None
+          in
+          match existing_empty_next with
+          | Some nid -> (doc, Some nid)
+          | None ->
+              let fresh = make_block ~now "" in
+              let new_siblings = list_insert_at (idx + 1) fresh.id siblings in
+              let doc = put_block doc fresh in
+              let doc = list_replace_children doc parent new_siblings in
+              (doc, Some fresh.id)))
+
+(* Add a new block at the end of a page or zoom root *)
+let append_block_to_page ~now ?(content = "") doc ~page_id ~zoom_block_id =
+  let parent =
+    match zoom_block_id with
+    | Some zid -> Block_parent zid
+    | None -> Page_root page_id
+  in
+  let fresh = make_block ~now content in
+  let children = get_children doc parent in
+  let doc = put_block doc fresh in
+  let doc = list_replace_children doc parent (children @ [ fresh.id ]) in
+  (doc, fresh.id)
+
+let append_block_to_parent ~now ~content doc parent =
+  let doc =
+    match parent with
+    | Block_parent pid -> (
+        match get_block doc pid with
+        | Some b -> put_block doc { b with collapsed = false }
+        | None -> doc)
+    | Page_root _ -> doc
+  in
+  let fresh = make_block ~now content in
+  let children = get_children doc parent in
+  let doc = put_block doc fresh in
+  let doc = list_replace_children doc parent (children @ [ fresh.id ]) in
+  (doc, fresh.id)
+
+(* Split a block while inside a live query embed in Raw mode. *)
+let split_block_in_query ~now ~ensure_query doc ~block_id ~caret_pos =
+  split_block ~now ~ensure_query doc ~block_id ~caret_pos
+
+(* Tab: indent block under its immediately preceding sibling *)
+let indent_block ~now doc block_id =
+  match find_parent doc block_id with
+  | None -> doc
+  | Some parent -> (
+      let siblings = get_children doc parent in
+      match list_index_of block_id siblings with
+      | Some idx when idx > 0 -> (
+          let prev_sib_id = List.nth siblings (idx - 1) in
+          match get_block doc prev_sib_id with
+          | None -> doc
+          | Some prev_sib ->
+              let new_siblings = list_remove block_id siblings in
+              let doc = list_replace_children doc parent new_siblings in
+              let updated_prev =
+                {
+                  prev_sib with
+                  collapsed = false;
+                  children = prev_sib.children @ [ block_id ];
+                  updated_at = now;
+                }
+              in
+              put_block doc updated_prev)
+      | _ -> doc)
+
+(* Shift+Tab: outdent block one level up (after its parent).
+   Does not outdent past [zoom_block_id] if zoomed in. *)
+let outdent_block ~now ?zoom_block_id doc block_id =
+  match find_parent doc block_id with
+  | Some (Block_parent parent_bid) -> (
+      if zoom_block_id = Some parent_bid then doc
+      else
+        match find_parent doc parent_bid with
+        | None -> doc
+        | Some grandparent -> (
+            let parent_children = get_children doc (Block_parent parent_bid) in
+            let gp_children = get_children doc grandparent in
+            match
+              (list_index_of block_id parent_children, list_index_of parent_bid gp_children)
+            with
+            | Some _, Some p_idx ->
+                let new_parent_children = list_remove block_id parent_children in
+                let new_gp_children =
+                  list_insert_at (p_idx + 1) block_id gp_children
+                in
+                let doc =
+                  list_replace_children doc (Block_parent parent_bid)
+                    new_parent_children
+                in
+                let doc = list_replace_children doc grandparent new_gp_children in
+                (* Touch updated_at on moved block *)
+                let doc =
+                  match get_block doc block_id with
+                  | Some b -> put_block doc { b with updated_at = now }
+                  | None -> doc
+                in
+                doc
+            | _ -> doc))
+  | _ -> doc
+
+(* Reorder block among siblings *)
+let move_block_sibling doc block_id ~delta =
+  match find_parent doc block_id with
+  | None -> doc
+  | Some parent -> (
+      let siblings = get_children doc parent in
+      match list_index_of block_id siblings with
+      | None -> doc
+      | Some idx ->
+          let target = idx + delta in
+          if target < 0 || target >= List.length siblings then doc
+          else
+            let without = list_remove block_id siblings in
+            let updated = list_insert_at target block_id without in
+            list_replace_children doc parent updated)
+
+(* Backspace at caret position 0:
+   - If block is empty and has no children: delete it and focus previous visible block
+   - If block is non-empty and previous visible block exists and current block has no
+     children (or previous block is its direct previous sibling): merge text into
+     previous visible block at join point! *)
+let backspace_at_start ~now doc ~page_id ~zoom_block_id ~block_id =
+  let visible = visible_block_ids doc ~page_id ~zoom_block_id in
+  match (get_block doc block_id, list_index_of block_id visible) with
+  | Some blk, Some idx ->
+      if blk.content = "" && blk.children = [] then
+        (* Don't delete the very last remaining block on the page *)
+        if List.length visible <= 1 then (doc, None)
+        else
+          let prev_id = if idx > 0 then List.nth_opt visible (idx - 1) else None in
+          let doc, fallback_focus = delete_block ~now doc block_id in
+          let focus =
+            match prev_id with
+            | Some pid -> Some { block_id = pid; caret = `End }
+            | None -> fallback_focus
+          in
+          (doc, focus)
+      else if idx > 0 && blk.children = [] then
+        let prev_id = List.nth visible (idx - 1) in
+        match get_block doc prev_id with
+        | Some prev_blk ->
+            let join_pos = String.length prev_blk.content in
+            let merged_content = prev_blk.content ^ blk.content in
+            let doc =
+              put_block doc
+                { prev_blk with content = merged_content; updated_at = now }
+            in
+            let doc, _ = delete_block ~now doc block_id in
+            (doc, Some { block_id = prev_id; caret = `Pos join_pos })
+        | None -> (doc, None)
+      else (doc, None)
+  | _ -> (doc, None)
+
+(* Pull a block from Long-Term Todos (or any page) into a Daily Note (or chosen section)
+   as a live block reference ((block_id)) with an optional Pomodoro timer!
+   Completing the reference in Today automatically completes the source block. *)
+let pull_block_to_page ~now ?section_block_id ?(with_pomo_minutes = None) doc
+    ~source_block_id ~target_page_id =
+  match get_block doc source_block_id with
+  | None -> (doc, None)
+  | Some _ ->
+      let content =
+        match with_pomo_minutes with
+        | Some m -> Printf.sprintf "((%s)) {{pomo:%d}}" source_block_id m
+        | None -> Printf.sprintf "((%s))" source_block_id
+      in
+      let fresh = make_block ~now content in
+      let doc = put_block doc fresh in
+      let parent =
+        match section_block_id with
+        | Some sid when Option.is_some (get_block doc sid) ->
+            (* Uncollapse the target section so the pulled task is immediately visible *)
+            Block_parent sid
+        | _ -> Page_root target_page_id
+      in
+      let doc =
+        match parent with
+        | Block_parent sid -> (
+            match get_block doc sid with
+            | Some s -> put_block doc { s with collapsed = false }
+            | None -> doc)
+        | Page_root _ -> doc
+      in
+      let children = get_children doc parent in
+      let doc = list_replace_children doc parent (children @ [ fresh.id ]) in
+      (doc, Some fresh.id)
+
+(* Filter a block selection down to top-level roots (drops blocks whose ancestor
+   is already included in [ids], preserving original order). *)
+let top_level_selection doc ids =
+  let id_set =
+    List.fold_left (fun s id -> StringSet.add id s) StringSet.empty ids
+  in
+  let seen = Hashtbl.create 16 in
+  List.filter
+    (fun id ->
+      if Hashtbl.mem seen id then false
+      else (
+        Hashtbl.add seen id ();
+        match find_lineage doc id with
+        | Some (_, ancs) ->
+            not (List.exists (fun aid -> StringSet.mem aid id_set) ancs)
+        | None -> true))
+    ids
+
+let delete_blocks ~now doc ids =
+  let roots = top_level_selection doc ids in
+  List.fold_left
+    (fun d bid ->
+      let d', _ = delete_block ~now d bid in
+      d')
+    doc roots
+
+let toggle_todo_blocks ~now doc ids =
+  let targets =
+    List.filter_map
+      (fun bid ->
+        match get_block doc bid with
+        | None -> None
+        | Some b -> Some (Option.value (resolved_ref_block doc b) ~default:b))
+      ids
+  in
+  let any_open =
+    List.exists
+      (fun (b : block) ->
+        match (Syntax.parse_block_meta b.content).todo with
+        | Some (Syntax.Todo, _) | Some (Syntax.Doing, _) -> true
+        | _ -> false)
+      targets
+  in
+  let any_done =
+    List.exists
+      (fun (b : block) ->
+        match (Syntax.parse_block_meta b.content).todo with
+        | Some (Syntax.Done, _) -> true
+        | _ -> false)
+      targets
+  in
+  let next_state =
+    if any_open then Syntax.Done
+    else if any_done then Syntax.Todo
+    else Syntax.Todo
+  in
+  List.fold_left
+    (fun d (b : block) ->
+      match get_block d b.id with
+      | None -> d
+      | Some cur ->
+          let next_content = Syntax.set_todo_state cur.content next_state in
+          put_block d { cur with content = next_content; updated_at = now })
+    doc targets
+
+let toggle_tag_blocks ~now ~tag doc ids =
+  let blocks = List.filter_map (get_block doc) ids in
+  let all_have =
+    blocks <> []
+    && List.for_all (fun (b : block) -> Syntax.has_tag ~tag b.content) blocks
+  in
+  List.fold_left
+    (fun d (b : block) ->
+      match get_block d b.id with
+      | None -> d
+      | Some cur ->
+          let next_content =
+            if all_have then Syntax.remove_tag ~tag cur.content
+            else Syntax.add_tag ~tag cur.content
+          in
+          put_block d { cur with content = next_content; updated_at = now })
+    doc blocks
+
+let indent_blocks ~now doc ids =
+  let roots = top_level_selection doc ids in
+  List.fold_left (fun d bid -> indent_block ~now d bid) doc roots
+
+let outdent_blocks ~now ?zoom_block_id doc ids =
+  let roots = top_level_selection doc ids in
+  (* Reverse order preserves relative sibling order when lifting consecutive siblings *)
+  List.fold_left
+    (fun d bid -> outdent_block ~now ?zoom_block_id d bid)
+    doc (List.rev roots)
+
+let move_blocks_to ~now doc ~source_ids ~target_id ~placement =
+  let roots = top_level_selection doc source_ids in
+  if List.mem target_id roots then doc
+  else
+    match placement with
+    | Before ->
+        List.fold_left
+          (fun d sid -> move_block_to ~now d ~source_id:sid ~target_id ~placement:Before)
+          doc roots
+    | Inside ->
+        List.fold_left
+          (fun d sid -> move_block_to ~now d ~source_id:sid ~target_id ~placement:Inside)
+          doc (List.rev roots)
+    | After ->
+        List.fold_left
+          (fun d sid -> move_block_to ~now d ~source_id:sid ~target_id ~placement:After)
+          doc (List.rev roots)
+
+let export_blocks_markdown doc ids =
+  let roots = top_level_selection doc ids in
+  let buf = Buffer.create 256 in
+  let rec emit depth visited bs =
+    List.iter
+      (fun bid ->
+        if not (StringSet.mem bid visited) then
+          let visited = StringSet.add bid visited in
+          match get_block doc bid with
+          | None -> ()
+          | Some blk ->
+              Buffer.add_string buf (String.make (depth * 2) ' ');
+              Buffer.add_string buf "- ";
+              Buffer.add_string buf blk.content;
+              Buffer.add_char buf '\n';
+              emit (depth + 1) visited blk.children)
+      bs
+  in
+  emit 0 StringSet.empty roots;
+  String.trim (Buffer.contents buf)
+let add_to_backlog ~now doc ?section_block_id text =
+  let text = String.trim text in
+  if text = "" then (doc, None)
+  else
+    let content =
+      match (Syntax.parse_block_meta text).todo with
+      | Some _ -> text
+      | None -> "TODO " ^ text
+    in
+    let fresh = make_block ~now content in
+    let doc = put_block doc fresh in
+    let backlog_id = doc.settings.backlog_page_id in
+    let parent =
+      match section_block_id with
+      | Some sid when Option.is_some (get_block doc sid) -> Block_parent sid
+      | _ -> Page_root backlog_id
+    in
+    let doc =
+      match parent with
+      | Block_parent sid -> (
+          match get_block doc sid with
+          | Some s -> put_block doc { s with collapsed = false }
+          | None -> doc)
+      | Page_root _ -> doc
+    in
+    let children = get_children doc parent in
+    let doc = list_replace_children doc parent (children @ [ fresh.id ]) in
+    (doc, Some fresh.id)

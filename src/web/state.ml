@@ -1,0 +1,418 @@
+(* Application UI state, Pomodoro runtime, and Action definitions. *)
+
+open Cocyrus_core
+
+type pane_id =
+  | Main_pane
+  | Right_pane
+
+type main_view =
+  | Page_view of {
+      page_id : Doc.page_id;
+      zoom_block_id : Doc.block_id option;
+    }
+  | All_pages_view
+  | Templates_view of { selected_template_id : Doc.page_id option }
+
+type edit_mode =
+  | Wysiwyg
+  | Raw
+
+type caret_pos =
+  [ `Start
+  | `End
+  | `Pos of int
+  | `Point of float * float
+  ]
+
+type focus_state = {
+  pane : pane_id;
+  embed_host : Doc.block_id option;
+  block_id : Doc.block_id;
+  mode : edit_mode;
+  caret : caret_pos;
+}
+
+type block_selection = {
+  pane : pane_id;
+  embed_host : Doc.block_id option;
+  page_id : Doc.page_id;
+  zoom : Doc.block_id option;
+  anchor_id : Doc.block_id;
+  head_id : Doc.block_id;
+  block_ids : Doc.block_id list;
+}
+
+type pomo_mode =
+  | Focus
+  | Short_break
+  | Long_break
+
+type pomo_runtime = {
+  mutable active_block_id : Doc.block_id option;
+  mutable mode : pomo_mode;
+  mutable total_secs : int;
+  mutable remaining_secs : int;
+  mutable running : bool;
+  mutable muted : bool;
+  block_remaining : (Doc.block_id, int) Hashtbl.t;
+  mutable completed_banner : string option;
+}
+
+type popup_menu = {
+  pane : pane_id;
+  embed_host : Doc.block_id option;
+  block_id : Doc.block_id;
+  query : string;
+  selected : int;
+  x : float;
+  top_y : float;
+  bottom_y : float;
+}
+
+type t = {
+  mutable doc : Doc.t;
+  mutable undo_stack : Doc.t list;
+  mutable redo_stack : Doc.t list;
+  mutable today : Date.t;
+  mutable cal_year : int;
+  mutable cal_month : int;
+  mutable main_view : main_view;
+  mutable focused : focus_state option;
+  mutable selection : block_selection option;
+  mutable left_open : bool;
+  mutable right_open : bool;
+  mutable right_width : int;
+  mutable right_tabs : Doc.page_id list;
+  mutable right_active_tab : Doc.page_id;
+  mutable all_pages_search : string;
+  mutable theme : [ `Light | `Dark ];
+  mutable cmd_palette_open : bool;
+  mutable cmd_query : string;
+  mutable cmd_selected : int;
+  mutable shortcuts_open : bool;
+  mutable slash_menu : popup_menu option;
+  mutable link_menu : popup_menu option;
+  mutable toast : string option;
+  mutable needs_undo_checkpoint : bool;
+  mutable last_edit_block_id : Doc.block_id option;
+  mutable last_edit_ts : float;
+  mutable is_rendering : bool;
+  pomo : pomo_runtime;
+}
+
+type action =
+  | Open_daily of Date.t
+  | Open_page of { page_id : Doc.page_id; zoom : Doc.block_id option }
+  | Open_page_by_title of { title : string; in_right_pane : bool }
+  | Open_all_pages
+  | Open_templates
+  | Select_template of Doc.page_id
+  | Create_new_page of { title : string; kind : Doc.page_kind }
+  | Calendar_month of int * int
+  | Set_all_pages_search of string
+  | Toggle_left_pane
+  | Toggle_right_pane
+  | Set_right_width of int
+  | Select_right_tab of Doc.page_id
+  | Close_right_tab of Doc.page_id
+  | Focus_block of {
+      pane : pane_id;
+      embed_host : Doc.block_id option;
+      block_id : Doc.block_id;
+      mode : edit_mode;
+      caret : caret_pos;
+    }
+  | Switch_edit_mode of edit_mode
+  | Blur_block of {
+      pane : pane_id;
+      embed_host : Doc.block_id option;
+      block_id : Doc.block_id;
+    }
+  | Edit_block_live of {
+      pane : pane_id;
+      block_id : Doc.block_id;
+      content : string;
+    }
+  | Promote_wysiwyg_block of {
+      pane : pane_id;
+      embed_host : Doc.block_id option;
+      block_id : Doc.block_id;
+      content : string;
+      caret : caret_pos;
+    }
+  | Split_block of {
+      pane : pane_id;
+      embed_host : Doc.block_id option;
+      block_id : Doc.block_id;
+      caret_pos : int;
+    }
+  | Split_block_explicit of {
+      pane : pane_id;
+      embed_host : Doc.block_id option;
+      block_id : Doc.block_id;
+      at_start : bool;
+      before_content : string;
+      after_content : string;
+    }
+  | Insert_or_focus_after_block of {
+      pane : pane_id;
+      block_id : Doc.block_id;
+    }
+  | Backspace_start of {
+      pane : pane_id;
+      embed_host : Doc.block_id option;
+      page_id : Doc.page_id;
+      zoom : Doc.block_id option;
+      block_id : Doc.block_id;
+    }
+  | Indent_block of {
+      pane : pane_id;
+      embed_host : Doc.block_id option;
+      block_id : Doc.block_id;
+      caret_pos : int;
+    }
+  | Outdent_block of {
+      pane : pane_id;
+      embed_host : Doc.block_id option;
+      block_id : Doc.block_id;
+      zoom : Doc.block_id option;
+      caret_pos : int;
+    }
+  | Move_block of {
+      pane : pane_id;
+      embed_host : Doc.block_id option;
+      block_id : Doc.block_id;
+      delta : int;
+      caret_pos : int;
+    }
+  | Drop_block of {
+      source_id : Doc.block_id;
+      target_id : Doc.block_id;
+      placement : Ops.drop_placement;
+    }
+  | Move_focus_vertical of {
+      pane : pane_id;
+      embed_host : Doc.block_id option;
+      page_id : Doc.page_id;
+      zoom : Doc.block_id option;
+      block_id : Doc.block_id;
+      delta : int;
+    }
+  | Add_block_for_query of {
+      pane : pane_id;
+      query_block_id : Doc.block_id;
+    }
+  | Set_selection of block_selection option
+  | Start_selection_from_editor of {
+      pane : pane_id;
+      embed_host : Doc.block_id option;
+      page_id : Doc.page_id;
+      zoom : Doc.block_id option;
+      anchor_id : Doc.block_id;
+      delta : int;
+    }
+  | Extend_selection_vertical of int
+  | Selection_delete
+  | Selection_toggle_todo
+  | Selection_toggle_tag of string
+  | Selection_indent
+  | Selection_outdent
+  | Selection_copy of { cut : bool }
+  | Toggle_collapse of Doc.block_id
+  | Toggle_todo of Doc.block_id
+  | Toggle_tag of { block_id : Doc.block_id; tag : string }
+  | Delete_block of { pane : pane_id; block_id : Doc.block_id }
+  | Append_block of {
+      pane : pane_id;
+      page_id : Doc.page_id;
+      zoom : Doc.block_id option;
+    }
+  | Insert_pomo_and_start of { block_id : Doc.block_id; minutes : int }
+  | Apply_template of { template_id : Doc.page_id; target_page_id : Doc.page_id }
+  | Toggle_auto_template
+  | Toggle_pin_page of Doc.page_id
+  | Rename_page of { page_id : Doc.page_id; title : string }
+  | Export_page_md of Doc.page_id
+  | Pomo_toggle_block of { block_id : Doc.block_id; minutes : int }
+  | Pomo_start_free of int
+  | Pomo_play_pause
+  | Pomo_reset
+  | Pomo_add_five
+  | Pomo_switch_mode of pomo_mode
+  | Pomo_finish_now of { check_todo : bool }
+  | Pomo_dismiss
+  | Pomo_toggle_mute
+  | Pomo_jump_to_block
+  | Open_slash_menu of popup_menu
+  | Update_slash_selection of int
+  | Close_slash_menu
+  | Exec_slash_command of {
+      pane : pane_id;
+      embed_host : Doc.block_id option;
+      block_id : Doc.block_id;
+      cmd_id : string;
+    }
+  | Open_link_menu of popup_menu
+  | Update_link_selection of int
+  | Close_link_menu
+  | Exec_link_complete of {
+      pane : pane_id;
+      embed_host : Doc.block_id option;
+      block_id : Doc.block_id;
+      title : string;
+    }
+  | Toggle_cmd_palette
+  | Set_cmd_query of string
+  | Set_cmd_selected of int
+  | Toggle_shortcuts
+  | Toggle_theme
+  | Undo
+  | Redo
+  | Export_json
+  | Import_json
+  | Reset_demo
+
+let current_today_page_id st = Id.daily_page_id (Date.to_iso st.today)
+
+let init ~doc ~prefs ~today =
+  let now = Dom_util.now_ms () in
+  let doc, today_page = Ops.ensure_daily_page ~now doc today in
+  let todos_id = doc.settings.backlog_page_id in
+  let doc =
+    if Option.is_some (Doc.get_page doc todos_id) then doc
+    else
+      let d, _ =
+        Ops.ensure_page ~now ~pinned:true doc Doc.default_backlog_title
+      in
+      d
+  in
+  let pomo =
+    {
+      active_block_id = None;
+      mode = Focus;
+      total_secs = doc.settings.default_pomo_minutes * 60;
+      remaining_secs = doc.settings.default_pomo_minutes * 60;
+      running = false;
+      muted = prefs.Storage.muted;
+      block_remaining = Hashtbl.create 16;
+      completed_banner = None;
+    }
+  in
+  {
+    doc;
+    undo_stack = [];
+    redo_stack = [];
+    today;
+    cal_year = today.Date.year;
+    cal_month = today.Date.month;
+    main_view = Page_view { page_id = today_page.id; zoom_block_id = None };
+    focused = None;
+    selection = None;
+    left_open = prefs.Storage.left_open;
+    right_open = prefs.Storage.right_open;
+    right_width = prefs.Storage.right_width;
+    right_tabs = [ todos_id ];
+    right_active_tab = todos_id;
+    all_pages_search = "";
+    theme = prefs.Storage.theme;
+    cmd_palette_open = false;
+    cmd_query = "";
+    cmd_selected = 0;
+    shortcuts_open = false;
+    slash_menu = None;
+    link_menu = None;
+    toast = None;
+    needs_undo_checkpoint = true;
+    last_edit_block_id = None;
+    last_edit_ts = 0.0;
+    is_rendering = false;
+    pomo;
+  }
+
+let push_undo st =
+  let rec take n xs =
+    if n <= 0 then []
+    else match xs with [] -> [] | hd :: tl -> hd :: take (n - 1) tl
+  in
+  st.undo_stack <- take 80 (st.doc :: st.undo_stack);
+  st.redo_stack <- []
+
+let persist_prefs st =
+  Storage.save_prefs
+    {
+      Storage.theme = st.theme;
+      right_open = st.right_open;
+      right_width = st.right_width;
+      left_open = st.left_open;
+      muted = st.pomo.muted;
+    }
+
+let block_pomo_display_secs st (blk : Doc.block) default_mins =
+  match st.pomo.active_block_id with
+  | Some aid when aid = blk.id && st.pomo.mode = Focus -> st.pomo.remaining_secs
+  | _ -> (
+      match Hashtbl.find_opt st.pomo.block_remaining blk.id with
+      | Some rem -> rem
+      | None -> default_mins * 60)
+
+let is_block_pomo_running st block_id =
+  st.pomo.running && st.pomo.mode = Focus
+  && st.pomo.active_block_id = Some block_id
+
+let is_block_pomo_active st block_id =
+  st.pomo.mode = Focus && st.pomo.active_block_id = Some block_id
+
+let active_pomo_label st =
+  match st.pomo.active_block_id with
+  | None -> (
+      match st.pomo.mode with
+      | Focus -> "Free Focus Session"
+      | Short_break -> "Short Break"
+      | Long_break -> "Long Break")
+  | Some bid -> (
+      match st.pomo.mode with
+      | Short_break -> "Short Break"
+      | Long_break -> "Long Break"
+      | Focus -> (
+          match Doc.get_block st.doc bid with
+          | None -> "Focus Session"
+          | Some blk -> (
+              match Doc.resolved_ref_block st.doc blk with
+              | Some target -> Syntax.plain_label target.content
+              | None -> Syntax.plain_label blk.content)))
+
+type slash_item = {
+  cmd_id : string;
+  label : string;
+  hint : string;
+  category : string;
+}
+
+let all_slash_items =
+  [
+    { cmd_id = "todo"; label = "TODO Checkbox"; hint = "Toggle task checkbox"; category = "Tasks" };
+    { cmd_id = "today-tag"; label = "Mark #today"; hint = "Tag item for Today"; category = "Tasks" };
+    { cmd_id = "query"; label = "Embed #today Query"; hint = "{{query: #today}} live list"; category = "Embed" };
+    { cmd_id = "query-cat"; label = "Embed Category Todos"; hint = "{{query: under:\"Category\" todo}}"; category = "Embed" };
+    { cmd_id = "query-todo"; label = "Embed Open Tag Todos"; hint = "{{query: #tag todo}}"; category = "Embed" };
+    { cmd_id = "pomo25"; label = "Pomodoro 25m"; hint = "Insert {{pomo:25}} timer"; category = "Focus" };
+    { cmd_id = "pomo15"; label = "Short Sprint 15m"; hint = "Insert {{pomo:15}} timer"; category = "Focus" };
+    { cmd_id = "pomo50"; label = "Deep Work 50m"; hint = "Insert {{pomo:50}} timer"; category = "Focus" };
+    { cmd_id = "h2"; label = "Section Heading"; hint = "Format as ## Heading"; category = "Structure" };
+    { cmd_id = "h3"; label = "Subheading"; hint = "Format as ### Subheading"; category = "Structure" };
+    { cmd_id = "now"; label = "Current Time"; hint = "Insert HH:MM timestamp"; category = "Insert" };
+    { cmd_id = "today"; label = "Link to Today"; hint = "Insert [[Today's Date]]"; category = "Insert" };
+    { cmd_id = "todos"; label = "Link to Long-Term Todos"; hint = "Insert [[Long-Term Todos]]"; category = "Insert" };
+  ]
+
+let filter_slash_items query =
+  let q = String.trim query in
+  if q = "" then all_slash_items
+  else
+    List.filter
+      (fun item ->
+        Doc.contains_ci ~needle:q item.cmd_id
+        || Doc.contains_ci ~needle:q item.label
+        || Doc.contains_ci ~needle:q item.hint)
+      all_slash_items

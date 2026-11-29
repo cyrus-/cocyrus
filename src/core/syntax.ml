@@ -1,0 +1,567 @@
+(* Roam / Logseq inline syntax parser & text transformers.
+   Supports:
+   - Todos: "TODO ", "DOING ", "DONE ", "{{[[TODO]]}} ", "{{[[DONE]]}} ", "[ ] ", "[x] "
+   - Headings: "# ", "## ", "### "
+   - Pomodoros: "{{pomo}}", "{{pomo:25}}", "{{[[POMO]]}}", "{{[[POMO]]:25}}"
+   - Page links: "[[Page Title]]"
+   - Tags: "#tag", "#[[Multi Word Tag]]"
+   - Block refs: "((block_id))"
+   - Inline formatting: **bold**, *italic*, `code`, ~~strike~~, [label](url), https://...
+*)
+
+type todo_state =
+  | Todo
+  | Doing
+  | Done
+
+type todo_style =
+  | Logseq_style   (* TODO / DOING / DONE *)
+  | Roam_style     (* {{[[TODO]]}} / {{[[DONE]]}} *)
+  | Markdown_style (* [ ] / [x] *)
+
+type block_meta = {
+  heading : int; (* 0 = normal, 1..3 = H1..H3 *)
+  todo : (todo_state * todo_style) option;
+  body : string;
+}
+
+type token =
+  | Text of string
+  | Page_link of string
+  | Tag of string
+  | Block_ref of string
+  | Pomo of int (* minutes *)
+  | Bold of string
+  | Italic of string
+  | Code of string
+  | Strike of string
+  | Ext_link of { label : string; url : string }
+
+let starts_with ~prefix s =
+  let plen = String.length prefix in
+  String.length s >= plen && String.sub s 0 plen = prefix
+
+let drop_prefix n s =
+  let len = String.length s in
+  if n >= len then "" else String.sub s n (len - n)
+
+let parse_block_meta raw =
+  (* First check headings: "# ", "## ", "### " *)
+  let heading, rest =
+    if starts_with ~prefix:"### " raw then (3, drop_prefix 4 raw)
+    else if starts_with ~prefix:"## " raw then (2, drop_prefix 3 raw)
+    else if starts_with ~prefix:"# " raw then (1, drop_prefix 2 raw)
+    else (0, raw)
+  in
+  (* Then check todo prefixes *)
+  let todo, body =
+    if starts_with ~prefix:"{{[[TODO]]}} " rest then
+      (Some (Todo, Roam_style), drop_prefix 13 rest)
+    else if rest = "{{[[TODO]]}}" then
+      (Some (Todo, Roam_style), "")
+    else if starts_with ~prefix:"{{[[DONE]]}} " rest then
+      (Some (Done, Roam_style), drop_prefix 13 rest)
+    else if rest = "{{[[DONE]]}}" then
+      (Some (Done, Roam_style), "")
+    else if starts_with ~prefix:"TODO " rest then
+      (Some (Todo, Logseq_style), drop_prefix 5 rest)
+    else if rest = "TODO" then
+      (Some (Todo, Logseq_style), "")
+    else if starts_with ~prefix:"DOING " rest then
+      (Some (Doing, Logseq_style), drop_prefix 6 rest)
+    else if rest = "DOING" then
+      (Some (Doing, Logseq_style), "")
+    else if starts_with ~prefix:"DONE " rest then
+      (Some (Done, Logseq_style), drop_prefix 5 rest)
+    else if rest = "DONE" then
+      (Some (Done, Logseq_style), "")
+    else if starts_with ~prefix:"[ ] " rest then
+      (Some (Todo, Markdown_style), drop_prefix 4 rest)
+    else if starts_with ~prefix:"[x] " rest || starts_with ~prefix:"[X] " rest then
+      (Some (Done, Markdown_style), drop_prefix 4 rest)
+    else (None, rest)
+  in
+  { heading; todo; body }
+
+let heading_prefix = function
+  | 1 -> "# "
+  | 2 -> "## "
+  | 3 -> "### "
+  | _ -> ""
+
+let format_todo_prefix state style =
+  match (state, style) with
+  | Todo, Roam_style -> "{{[[TODO]]}} "
+  | Doing, Roam_style -> "DOING "
+  | Done, Roam_style -> "{{[[DONE]]}} "
+  | Todo, Logseq_style -> "TODO "
+  | Doing, Logseq_style -> "DOING "
+  | Done, Logseq_style -> "DONE "
+  | Todo, Markdown_style -> "[ ] "
+  | Doing, Markdown_style -> "DOING "
+  | Done, Markdown_style -> "[x] "
+
+let toggle_todo raw =
+  let meta = parse_block_meta raw in
+  let h = heading_prefix meta.heading in
+  match meta.todo with
+  | None -> h ^ "TODO " ^ meta.body
+  | Some (Todo, style) | Some (Doing, style) ->
+      h ^ format_todo_prefix Done style ^ meta.body
+  | Some (Done, style) ->
+      h ^ format_todo_prefix Todo style ^ meta.body
+
+let cycle_todo raw =
+  let meta = parse_block_meta raw in
+  let h = heading_prefix meta.heading in
+  match meta.todo with
+  | None -> h ^ "TODO " ^ meta.body
+  | Some (Todo, style) -> h ^ format_todo_prefix Done style ^ meta.body
+  | Some (Doing, style) -> h ^ format_todo_prefix Done style ^ meta.body
+  | Some (Done, _) -> h ^ meta.body
+
+let set_todo_state raw target =
+  let meta = parse_block_meta raw in
+  let h = heading_prefix meta.heading in
+  let style =
+    match meta.todo with Some (_, st) -> st | None -> Logseq_style
+  in
+  h ^ format_todo_prefix target style ^ meta.body
+
+let find_substring ~needle s start =
+  let slen = String.length s in
+  let nlen = String.length needle in
+  if nlen = 0 then Some start
+  else
+    let rec loop i =
+      if i + nlen > slen then None
+      else if String.sub s i nlen = needle then Some i
+      else loop (i + 1)
+    in
+    loop start
+
+let is_tag_char c =
+  (c >= 'a' && c <= 'z')
+  || (c >= 'A' && c <= 'Z')
+  || (c >= '0' && c <= '9')
+  || c = '-' || c = '_' || c = '/'
+
+let is_url_char c =
+  c > ' ' && c <> ')' && c <> ']' && c <> '<' && c <> '>' && c <> '"'
+
+let parse_pomo_inner inner =
+  let s = String.trim inner in
+  let sl = String.lowercase_ascii s in
+  if sl = "pomo" || sl = "[[pomo]]" then Some 25
+  else if starts_with ~prefix:"pomo:" sl then
+    let num = String.trim (drop_prefix 5 sl) in
+    match int_of_string_opt num with
+    | Some m when m >= 1 && m <= 180 -> Some m
+    | _ -> Some 25
+  else if starts_with ~prefix:"[[pomo]]:" sl then
+    let num = String.trim (drop_prefix 9 sl) in
+    match int_of_string_opt num with
+    | Some m when m >= 1 && m <= 180 -> Some m
+    | _ -> Some 25
+  else None
+
+let parse_inline s =
+  let len = String.length s in
+  let text_buf = Buffer.create 32 in
+  let acc = ref [] in
+  let flush_text () =
+    if Buffer.length text_buf > 0 then (
+      acc := Text (Buffer.contents text_buf) :: !acc;
+      Buffer.clear text_buf)
+  in
+  let push tok =
+    flush_text ();
+    acc := tok :: !acc
+  in
+  let rec loop i =
+    if i >= len then flush_text ()
+    else
+      let c = s.[i] in
+      (* 1. Pomodoro: {{...}} *)
+      if c = '{' && i + 1 < len && s.[i + 1] = '{' then
+        match find_substring ~needle:"}}" s (i + 2) with
+        | Some close -> (
+            let inner = String.sub s (i + 2) (close - (i + 2)) in
+            match parse_pomo_inner inner with
+            | Some mins ->
+                push (Pomo mins);
+                loop (close + 2)
+            | None ->
+                Buffer.add_string text_buf "{{";
+                loop (i + 2))
+        | None ->
+            Buffer.add_char text_buf c;
+            loop (i + 1)
+      (* 2. Wiki page link: [[...]] *)
+      else if c = '[' && i + 1 < len && s.[i + 1] = '[' then
+        match find_substring ~needle:"]]" s (i + 2) with
+        | Some close when close > i + 2 ->
+            let target = String.trim (String.sub s (i + 2) (close - (i + 2))) in
+            if target <> "" then push (Page_link target)
+            else Buffer.add_string text_buf (String.sub s i (close + 2 - i));
+            loop (close + 2)
+        | _ ->
+            Buffer.add_char text_buf c;
+            loop (i + 1)
+      (* 3. Block reference: ((...)) *)
+      else if c = '(' && i + 1 < len && s.[i + 1] = '(' then
+        match find_substring ~needle:"))" s (i + 2) with
+        | Some close when close > i + 2 ->
+            let target = String.trim (String.sub s (i + 2) (close - (i + 2))) in
+            if target <> "" then push (Block_ref target)
+            else Buffer.add_string text_buf (String.sub s i (close + 2 - i));
+            loop (close + 2)
+        | _ ->
+            Buffer.add_char text_buf c;
+            loop (i + 1)
+      (* 4. Markdown external link: [label](url) *)
+      else if c = '[' then
+        match find_substring ~needle:"](" s (i + 1) with
+        | Some mid -> (
+            match find_substring ~needle:")" s (mid + 2) with
+            | Some close ->
+                let label = String.sub s (i + 1) (mid - (i + 1)) in
+                let url = String.sub s (mid + 2) (close - (mid + 2)) in
+                if label <> "" && url <> "" then (
+                  push (Ext_link { label; url });
+                  loop (close + 1))
+                else (
+                  Buffer.add_char text_buf c;
+                  loop (i + 1))
+            | None ->
+                Buffer.add_char text_buf c;
+                loop (i + 1))
+        | None ->
+            Buffer.add_char text_buf c;
+            loop (i + 1)
+      (* 5. Tag: #[[Multi Word]] or #word (only at start or preceded by whitespace) *)
+      else if
+        c = '#'
+        && (i = 0 || s.[i - 1] = ' ' || s.[i - 1] = '\t' || s.[i - 1] = '(')
+      then
+        if i + 2 < len && s.[i + 1] = '[' && s.[i + 2] = '[' then
+          match find_substring ~needle:"]]" s (i + 3) with
+          | Some close when close > i + 3 ->
+              let tag = String.trim (String.sub s (i + 3) (close - (i + 3))) in
+              if tag <> "" then push (Tag tag)
+              else Buffer.add_char text_buf c;
+              loop (close + 2)
+          | _ ->
+              Buffer.add_char text_buf c;
+              loop (i + 1)
+        else
+          let j = ref (i + 1) in
+          while !j < len && is_tag_char s.[!j] do
+            incr j
+          done;
+          if !j > i + 1 then (
+            let tag = String.sub s (i + 1) (!j - (i + 1)) in
+            push (Tag tag);
+            loop !j)
+          else (
+            Buffer.add_char text_buf c;
+            loop (i + 1))
+      (* 6. Bold: **...** *)
+      else if c = '*' && i + 1 < len && s.[i + 1] = '*' then
+        match find_substring ~needle:"**" s (i + 2) with
+        | Some close when close > i + 2 ->
+            push (Bold (String.sub s (i + 2) (close - (i + 2))));
+            loop (close + 2)
+        | _ ->
+            Buffer.add_char text_buf c;
+            loop (i + 1)
+      (* 7. Strike: ~~...~~ *)
+      else if c = '~' && i + 1 < len && s.[i + 1] = '~' then
+        match find_substring ~needle:"~~" s (i + 2) with
+        | Some close when close > i + 2 ->
+            push (Strike (String.sub s (i + 2) (close - (i + 2))));
+            loop (close + 2)
+        | _ ->
+            Buffer.add_char text_buf c;
+            loop (i + 1)
+      (* 8. Inline code: `...` *)
+      else if c = '`' then
+        match find_substring ~needle:"`" s (i + 1) with
+        | Some close when close > i + 1 ->
+            push (Code (String.sub s (i + 1) (close - (i + 1))));
+            loop (close + 1)
+        | _ ->
+            Buffer.add_char text_buf c;
+            loop (i + 1)
+      (* 9. Italic: *...* *)
+      else if c = '*' && i + 1 < len && s.[i + 1] <> ' ' then
+        match find_substring ~needle:"*" s (i + 1) with
+        | Some close when close > i + 1 && s.[close - 1] <> ' ' ->
+            push (Italic (String.sub s (i + 1) (close - (i + 1))));
+            loop (close + 1)
+        | _ ->
+            Buffer.add_char text_buf c;
+            loop (i + 1)
+      (* 10. Bare https:// or http:// URL *)
+      else if
+        (starts_with ~prefix:"https://" (String.sub s i (len - i))
+        || starts_with ~prefix:"http://" (String.sub s i (len - i)))
+        && (i = 0 || s.[i - 1] = ' ' || s.[i - 1] = '\t' || s.[i - 1] = '(')
+      then (
+        let j = ref i in
+        while !j < len && is_url_char s.[!j] do
+          incr j
+        done;
+        let url = String.sub s i (!j - i) in
+        push (Ext_link { label = url; url });
+        loop !j)
+      else (
+        Buffer.add_char text_buf c;
+        loop (i + 1))
+  in
+  loop 0;
+  List.rev !acc
+
+let extract_pomo_minutes raw =
+  let meta = parse_block_meta raw in
+  let tokens = parse_inline meta.body in
+  List.find_map (function Pomo m -> Some m | _ -> None) tokens
+
+let ensure_pomo ~minutes raw =
+  match extract_pomo_minutes raw with
+  | Some _ -> raw
+  | None ->
+      let trimmed = String.trim raw in
+      if trimmed = "" then Printf.sprintf "{{pomo:%d}} " minutes
+      else Printf.sprintf "%s {{pomo:%d}}" trimmed minutes
+
+let extract_page_links raw =
+  let meta = parse_block_meta raw in
+  let tokens = parse_inline meta.body in
+  let seen = Hashtbl.create 8 in
+  let out = ref [] in
+  List.iter
+    (function
+      | Page_link p | Tag p ->
+          let key = String.lowercase_ascii p in
+          if not (Hashtbl.mem seen key) then (
+            Hashtbl.add seen key ();
+            out := p :: !out)
+      | _ -> ())
+    tokens;
+  List.rev !out
+
+let extract_tags raw =
+  let meta = parse_block_meta raw in
+  let tokens = parse_inline meta.body in
+  let seen = Hashtbl.create 8 in
+  let out = ref [] in
+  List.iter
+    (function
+      | Tag t ->
+          let key = String.lowercase_ascii t in
+          if not (Hashtbl.mem seen key) then (
+            Hashtbl.add seen key ();
+            out := t :: !out)
+      | _ -> ())
+    tokens;
+  List.rev !out
+
+let has_tag ~tag raw =
+  let needle = String.lowercase_ascii (String.trim tag) in
+  List.exists
+    (fun t -> String.lowercase_ascii t = needle)
+    (extract_tags raw)
+
+let collapse_spaces s =
+  let buf = Buffer.create (String.length s) in
+  let prev_sp = ref false in
+  String.iter
+    (fun c ->
+      if c = ' ' || c = '\t' then (
+        if not !prev_sp then Buffer.add_char buf ' ';
+        prev_sp := true)
+      else (
+        Buffer.add_char buf c;
+        prev_sp := false))
+    s;
+  String.trim (Buffer.contents buf)
+
+let remove_tag ~tag raw =
+  let needle = String.lowercase_ascii (String.trim tag) in
+  let len = String.length raw in
+  let buf = Buffer.create len in
+  let rec loop i =
+    if i >= len then ()
+    else if
+      raw.[i] = '#'
+      && (i = 0 || raw.[i - 1] = ' ' || raw.[i - 1] = '\t' || raw.[i - 1] = '(')
+    then
+      if i + 2 < len && raw.[i + 1] = '[' && raw.[i + 2] = '[' then
+        match find_substring ~needle:"]]" raw (i + 3) with
+        | Some close when close > i + 3 ->
+            let t = String.trim (String.sub raw (i + 3) (close - (i + 3))) in
+            if String.lowercase_ascii t = needle then loop (close + 2)
+            else (
+              Buffer.add_string buf (String.sub raw i (close + 2 - i));
+              loop (close + 2))
+        | _ ->
+            Buffer.add_char buf raw.[i];
+            loop (i + 1)
+      else
+        let j = ref (i + 1) in
+        while !j < len && is_tag_char raw.[!j] do
+          incr j
+        done;
+        if !j > i + 1 then
+          let t = String.sub raw (i + 1) (!j - (i + 1)) in
+          if String.lowercase_ascii t = needle then loop !j
+          else (
+            Buffer.add_string buf (String.sub raw i (!j - i));
+            loop !j)
+        else (
+          Buffer.add_char buf raw.[i];
+          loop (i + 1))
+    else (
+      Buffer.add_char buf raw.[i];
+      loop (i + 1))
+  in
+  loop 0;
+  collapse_spaces (Buffer.contents buf)
+
+let add_tag ~tag raw =
+  if has_tag ~tag raw then raw
+  else
+    let tag_str =
+      if String.contains tag ' ' then Printf.sprintf "#[[%s]]" tag
+      else "#" ^ tag
+    in
+    let trimmed = String.trim raw in
+    if trimmed = "" then tag_str else trimmed ^ " " ^ tag_str
+
+let toggle_tag ~tag raw =
+  if has_tag ~tag raw then remove_tag ~tag raw else add_tag ~tag raw
+
+(* Strip {{pomo...}} tokens from text while returning the first duration found *)
+let strip_pomo_tokens s =
+  let len = String.length s in
+  let buf = Buffer.create len in
+  let found = ref None in
+  let rec loop i =
+    if i >= len then ()
+    else if s.[i] = '{' && i + 1 < len && s.[i + 1] = '{' then
+      match find_substring ~needle:"}}" s (i + 2) with
+      | Some close -> (
+          let inner = String.sub s (i + 2) (close - (i + 2)) in
+          match parse_pomo_inner inner with
+          | Some mins ->
+              if Option.is_none !found then found := Some mins;
+              loop (close + 2)
+          | None ->
+              Buffer.add_string buf "{{";
+              loop (i + 2))
+      | None ->
+          Buffer.add_char buf s.[i];
+          loop (i + 1)
+    else (
+      Buffer.add_char buf s.[i];
+      loop (i + 1))
+  in
+  loop 0;
+  (collapse_spaces (Buffer.contents buf), !found)
+
+type wysiwyg_parts = {
+  heading : int;
+  todo : (todo_state * todo_style) option;
+  has_today : bool;
+  pomo : int option;
+  body : string;
+}
+
+let decompose_wysiwyg raw =
+  let meta = parse_block_meta raw in
+  let has_today = has_tag ~tag:"today" meta.body in
+  let without_today =
+    if has_today then remove_tag ~tag:"today" meta.body else meta.body
+  in
+  let body, pomo = strip_pomo_tokens without_today in
+  { heading = meta.heading; todo = meta.todo; has_today; pomo; body }
+
+let recompose_wysiwyg (parts : wysiwyg_parts) =
+  (* Allow typing "## ", "TODO ", "#today", or "{{pomo:N}}" directly inside WYSIWYG *)
+  let typed_meta = parse_block_meta parts.body in
+  let heading =
+    if typed_meta.heading > 0 then typed_meta.heading else parts.heading
+  in
+  let todo =
+    match typed_meta.todo with Some _ as t -> t | None -> parts.todo
+  in
+  let typed_today = has_tag ~tag:"today" typed_meta.body in
+  let has_today = parts.has_today || typed_today in
+  let body_no_today =
+    if typed_today then remove_tag ~tag:"today" typed_meta.body
+    else typed_meta.body
+  in
+  let clean_body, typed_pomo = strip_pomo_tokens body_no_today in
+  let pomo = match typed_pomo with Some _ as p -> p | None -> parts.pomo in
+  let h_pref = heading_prefix heading in
+  let t_pref =
+    match todo with
+    | Some (st, style) -> format_todo_prefix st style
+    | None -> ""
+  in
+  let base = h_pref ^ t_pref ^ clean_body in
+  let with_today =
+    if has_today then
+      if String.trim base = "" then "#today"
+      else if String.length base > 0 && base.[String.length base - 1] = ' ' then
+        base ^ "#today"
+      else base ^ " #today"
+    else base
+  in
+  match pomo with
+  | None -> with_today
+  | Some mins ->
+      if String.trim with_today = "" then Printf.sprintf "{{pomo:%d}}" mins
+      else if
+        String.length with_today > 0
+        && with_today.[String.length with_today - 1] = ' '
+      then Printf.sprintf "%s{{pomo:%d}}" with_today mins
+      else Printf.sprintf "%s {{pomo:%d}}" with_today mins
+
+let extract_block_refs raw =
+  let meta = parse_block_meta raw in
+  let tokens = parse_inline meta.body in
+  List.filter_map (function Block_ref id -> Some id | _ -> None) tokens
+
+let plain_label raw =
+  let meta = parse_block_meta raw in
+  let tokens = parse_inline meta.body in
+  let buf = Buffer.create 32 in
+  List.iter
+    (function
+      | Text s | Bold s | Italic s | Code s | Strike s -> Buffer.add_string buf s
+      | Page_link p -> Buffer.add_string buf p
+      | Tag t ->
+          if String.lowercase_ascii t <> "today" then (
+            Buffer.add_char buf '#';
+            Buffer.add_string buf t)
+      | Block_ref _ -> ()
+      | Pomo _ -> ()
+      | Ext_link { label; _ } -> Buffer.add_string buf label)
+    tokens;
+  (* Collapse multiple spaces *)
+  let s = String.trim (Buffer.contents buf) in
+  let out = Buffer.create (String.length s) in
+  let prev_sp = ref false in
+  String.iter
+    (fun c ->
+      if c = ' ' || c = '\n' || c = '\t' then (
+        if not !prev_sp then Buffer.add_char out ' ';
+        prev_sp := true)
+      else (
+        Buffer.add_char out c;
+        prev_sp := false))
+    s;
+  let result = String.trim (Buffer.contents out) in
+  if result = "" then "Untitled task" else result
