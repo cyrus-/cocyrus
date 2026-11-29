@@ -533,7 +533,7 @@ let boot () =
               }
         | State.All_pages_view -> None)
 
-  and render_focus_change ~prev_focus ~prev_had_sel () =
+  and render_focus_change ~(prev_focus : State.focus_state option) ~prev_had_sel () =
     (* Defer pending Automerge/localStorage flush to next macrotask so caret
        movement paints in < 1ms BEFORE any storage commit runs! *)
     ignore
