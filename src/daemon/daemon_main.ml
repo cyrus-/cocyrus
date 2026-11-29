@@ -60,6 +60,7 @@ let mime_type_of_path p =
   else if ends ".css" then "text/css; charset=utf-8"
   else if ends ".wasm" then "application/wasm"
   else if ends ".json" then "application/json; charset=utf-8"
+  else if ends ".webmanifest" then "application/manifest+json; charset=utf-8"
   else if ends ".svg" then "image/svg+xml"
   else if ends ".png" then "image/png"
   else if ends ".ico" then "image/x-icon"
@@ -468,6 +469,11 @@ let main () =
                    run_git_commit ~and_push:true (fun _ -> ())
                  else if !needs_git_push then run_git_push (fun _ -> ())))));
 
+    let compute_build_version () =
+      let m f = int_of_float (file_mtime_ms (path_join [ app_dir; f ])) in
+      Printf.sprintf "%d-%d-%d" (m "cocyrus.js") (m "styles.css") (m "index.html")
+    in
+
     (* Start HTTP + WebSocket server *)
     let server =
       Js.Unsafe.meth_call (http_mod ()) "createServer"
@@ -495,6 +501,7 @@ let main () =
                            ("docUrl", `String doc_url);
                            ("wsPath", `String "/sync");
                            ("dataDir", `String data_dir);
+                           ("buildVersion", `String (compute_build_version ()));
                          ])
                  | "GET", "/api/status" ->
                      let d = !last_doc in
@@ -504,6 +511,7 @@ let main () =
                            ("ok", `Bool true);
                            ("mode", `String "prod");
                            ("docUrl", `String doc_url);
+                           ("buildVersion", `String (compute_build_version ()));
                            ("dataDir", `String data_dir);
                            ("appDir", `String app_dir);
                            ("pages", `Int (Doc.StringMap.cardinal d.pages));

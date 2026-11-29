@@ -11,6 +11,7 @@ open Cocyrus_sync
 
 let doc_key = "cocyrus:doc:v1"
 let prefs_key = "cocyrus:prefs:v1"
+let sync_config_key = "cocyrus:sync-config:v1"
 
 type sync_mode =
   | Dev_local
@@ -121,87 +122,189 @@ let build_ws_url (ws_path : string) =
   let ws_proto = if proto = "https:" then "wss:" else "ws:" in
   ws_proto ^ "//" ^ host ^ ws_path
 
-let init_sync ~(on_doc : Doc.t -> unit) ~(on_status : sync_mode -> unit) =
+let save_cached_sync_config ~doc_url ~ws_path ~build_version =
+  match get_storage () with
+  | None -> ()
+  | Some ls -> (
+      try
+        let json =
+          `Assoc
+            [
+              ("docUrl", `String doc_url);
+              ("wsPath", `String ws_path);
+              ("buildVersion", `String build_version);
+            ]
+        in
+        ls##setItem (Js.string sync_config_key)
+          (Js.string (Yojson.Safe.to_string json))
+      with _ -> ())
+
+let load_cached_sync_config () : (string * string * string) option =
+  match get_storage () with
+  | None -> None
+  | Some ls -> (
+      match Js.Opt.to_option (ls##getItem (Js.string sync_config_key)) with
+      | None -> None
+      | Some raw -> (
+          try
+            match Yojson.Safe.from_string (Js.to_string raw) with
+            | `Assoc fields -> (
+                let str k d =
+                  match List.assoc_opt k fields with
+                  | Some (`String s) -> s
+                  | _ -> d
+                in
+                let doc_url = str "docUrl" "" in
+                let ws_path = str "wsPath" "/sync" in
+                let bv = str "buildVersion" "" in
+                if doc_url <> "" then Some (doc_url, ws_path, bv) else None)
+            | _ -> None
+          with _ -> None))
+
+let register_service_worker () =
+  try
+    let nav = Js.Unsafe.get Js.Unsafe.global (Js.string "navigator") in
+    if Js.Optdef.test nav then
+      let sw = Js.Unsafe.get nav (Js.string "serviceWorker") in
+      if Js.Optdef.test sw then
+        ignore
+          (Js.Unsafe.meth_call sw "register"
+             [| Js.Unsafe.inject (Js.string "sw.js") |])
+  with _ -> ()
+
+let parse_build_version_from_json (body : string) : string option =
+  try
+    match Yojson.Safe.from_string body with
+    | `Assoc fields -> (
+        match List.assoc_opt "buildVersion" fields with
+        | Some (`String s) when s <> "" -> Some s
+        | _ -> None)
+    | _ -> None
+  with _ -> None
+
+let init_sync ~(on_doc : Doc.t -> unit) ~(on_status : sync_mode -> unit)
+    ~(on_update_available : unit -> unit) =
   let set_mode m =
     current_mode := m;
     on_status m
   in
+  let update_fired = ref false in
+  let start_prod ~doc_url ~ws_path ~initial_bv ~started_offline =
+    register_service_worker ();
+    let loaded_bv = ref initial_bv in
+    set_mode
+      (if started_offline then
+         Prod_offline "Offline (using local IndexedDB cache)"
+       else Prod_connecting);
+    let check_daemon_status () =
+      fetch_text "/api/status" (function
+        | Ok (200, body) ->
+            if !current_mode <> Prod_synced then set_mode Prod_synced;
+            (match parse_build_version_from_json body with
+            | Some server_bv ->
+                if !loaded_bv = "" then (
+                  loaded_bv := server_bv;
+                  save_cached_sync_config ~doc_url ~ws_path
+                    ~build_version:server_bv)
+                else if server_bv <> !loaded_bv && not !update_fired then (
+                  update_fired := true;
+                  save_cached_sync_config ~doc_url ~ws_path
+                    ~build_version:server_bv;
+                  on_update_available ())
+            | None -> ())
+        | _ ->
+            if !current_mode = Prod_synced then
+              set_mode (Prod_offline "Offline (saved locally in IndexedDB)"))
+    in
+    Automerge_ffi.init_browser_wasm ~wasm_url:"automerge.wasm"
+      ~on_err:(fun err -> set_mode (Prod_offline err))
+      ~on_ready:(fun () ->
+        let ws_url = build_ws_url ws_path in
+        let storage = Automerge_ffi.create_browser_idb_storage () in
+        let ws_adapter = Automerge_ffi.create_browser_ws_adapter ws_url in
+        let repo =
+          Automerge_ffi.create_repo ~storage ~network:[ ws_adapter ]
+        in
+        let handle = Automerge_ffi.repo_find repo doc_url in
+        Automerge_ffi.when_ready handle
+          ~on_err:(fun err -> set_mode (Prod_offline err))
+          ~on_ready:(fun () ->
+            active_handle := Some handle;
+            (match Automerge_ffi.doc_of_handle handle with
+            | Some d ->
+                last_synced_doc := Some d;
+                on_doc d
+            | None -> ());
+            if not started_offline then set_mode Prod_synced;
+            Automerge_ffi.on_handle_change handle (fun () ->
+                if not !is_local_commit then
+                  match Automerge_ffi.doc_of_handle handle with
+                  | Some d ->
+                      let changed =
+                        match !last_synced_doc with
+                        | Some prev -> prev <> d
+                        | None -> true
+                      in
+                      if changed then (
+                        last_synced_doc := Some d;
+                        on_doc d)
+                  | None -> ());
+            (* Lightweight periodic health + live-reload version check *)
+            ignore
+              (Dom_html.window##setInterval
+                 (Js.wrap_callback (fun () -> check_daemon_status ()))
+                 (Js.number_of_float 4000.0));
+            (* Also check immediately when returning to tab or coming back online *)
+            ignore
+              (Dom_html.addEventListener Dom_html.document
+                 (Dom.Event.make "visibilitychange")
+                 (Dom_html.handler (fun _ ->
+                      let hidden : bool =
+                        Js.to_bool
+                          (Js.Unsafe.get Dom_html.document (Js.string "hidden"))
+                      in
+                      if not hidden then check_daemon_status ();
+                      Js._true))
+                 Js._false);
+            ignore
+              (Dom_html.addEventListener Dom_html.window
+                 (Dom.Event.make "online")
+                 (Dom_html.handler (fun _ ->
+                      check_daemon_status ();
+                      Js._true))
+                 Js._false);
+            if started_offline then check_daemon_status ()))
+      ()
+  in
   fetch_text "/api/config" (function
-    | Error _ -> set_mode Dev_local
+    | Error _ -> (
+        (* Network unavailable (e.g. Android offline or Mac asleep):
+           if we previously connected to a Prod daemon, boot from IndexedDB! *)
+        match load_cached_sync_config () with
+        | Some (doc_url, ws_path, cached_bv) ->
+            start_prod ~doc_url ~ws_path ~initial_bv:cached_bv
+              ~started_offline:true
+        | None -> set_mode Dev_local)
     | Ok (status, body) ->
         if status <> 200 then set_mode Dev_local
         else (
           try
             match Yojson.Safe.from_string body with
-            | `Assoc fields -> (
-                let mode_s =
-                  match List.assoc_opt "mode" fields with
+            | `Assoc fields ->
+                let str k d =
+                  match List.assoc_opt k fields with
                   | Some (`String s) -> s
-                  | _ -> ""
+                  | _ -> d
                 in
-                let doc_url =
-                  match List.assoc_opt "docUrl" fields with
-                  | Some (`String s) -> s
-                  | _ -> ""
-                in
-                let ws_path =
-                  match List.assoc_opt "wsPath" fields with
-                  | Some (`String s) -> s
-                  | _ -> "/sync"
-                in
+                let mode_s = str "mode" "" in
+                let doc_url = str "docUrl" "" in
+                let ws_path = str "wsPath" "/sync" in
+                let bv = str "buildVersion" "" in
                 if mode_s <> "prod" || doc_url = "" then set_mode Dev_local
                 else (
-                  set_mode Prod_connecting;
-                  Automerge_ffi.init_browser_wasm ~wasm_url:"automerge.wasm"
-                    ~on_err:(fun err -> set_mode (Prod_offline err))
-                    ~on_ready:(fun () ->
-                      let ws_url = build_ws_url ws_path in
-                      let storage = Automerge_ffi.create_browser_idb_storage () in
-                      let ws_adapter =
-                        Automerge_ffi.create_browser_ws_adapter ws_url
-                      in
-                      let repo =
-                        Automerge_ffi.create_repo ~storage
-                          ~network:[ ws_adapter ]
-                      in
-                      let handle = Automerge_ffi.repo_find repo doc_url in
-                      Automerge_ffi.when_ready handle
-                        ~on_err:(fun err -> set_mode (Prod_offline err))
-                        ~on_ready:(fun () ->
-                          active_handle := Some handle;
-                          (match Automerge_ffi.doc_of_handle handle with
-                          | Some d ->
-                              last_synced_doc := Some d;
-                              on_doc d
-                          | None -> ());
-                          set_mode Prod_synced;
-                          Automerge_ffi.on_handle_change handle (fun () ->
-                              if not !is_local_commit then
-                                match Automerge_ffi.doc_of_handle handle with
-                                | Some d ->
-                                    let changed =
-                                      match !last_synced_doc with
-                                      | Some prev -> prev <> d
-                                      | None -> true
-                                    in
-                                    if changed then (
-                                      last_synced_doc := Some d;
-                                      on_doc d)
-                                | None -> ());
-                          (* Periodic lightweight daemon health check *)
-                          ignore
-                            (Dom_html.window##setInterval
-                               (Js.wrap_callback (fun () ->
-                                    fetch_text "/api/status" (function
-                                      | Ok (200, _) ->
-                                          if !current_mode <> Prod_synced then
-                                            set_mode Prod_synced
-                                      | _ ->
-                                          set_mode
-                                            (Prod_offline
-                                               "Daemon disconnected (saved in IndexedDB)"))))
-                               (Js.number_of_float 12000.0))))
-                    ()))
+                  save_cached_sync_config ~doc_url ~ws_path ~build_version:bv;
+                  start_prod ~doc_url ~ws_path ~initial_bv:bv
+                    ~started_offline:false)
             | _ -> set_mode Dev_local
           with _ -> set_mode Dev_local))
 

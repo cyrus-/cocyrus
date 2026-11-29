@@ -56,6 +56,15 @@ let exists_sync (p : string) : bool =
   Js.to_bool
     (Js.Unsafe.meth_call (fs_mod ()) "existsSync" [| Js.Unsafe.inject (Js.string p) |])
 
+let file_mtime_ms (p : string) : float =
+  try
+    let st =
+      Js.Unsafe.meth_call (fs_mod ()) "statSync"
+        [| Js.Unsafe.inject (Js.string p) |]
+    in
+    Js.float_of_number (Js.Unsafe.get st (Js.string "mtimeMs"))
+  with _ -> 0.0
+
 let mkdir_p (p : string) =
   let opts = Js.Unsafe.obj [| ("recursive", Js.Unsafe.inject Js._true) |] in
   ignore

@@ -2749,26 +2749,40 @@ button {
   }
 }
 
-/* Phone screens (<= 680px): stacked bottom Backlog split */
+/* Phone / Z Fold cover screen (<= 680px): full-height Today | Todos switcher */
 @media (max-width: 680px) {
   .workspace-body {
-    flex-direction: column;
+    flex-direction: row;
   }
 
   .main-pane {
     flex: 1;
     width: 100%;
-    padding: 4px 4px 28px 1px;
+    padding: 8px 10px 72px 6px;
+  }
+
+  .workspace-body.mobile-show-right > .main-pane-slot,
+  .workspace-body.mobile-show-right > #main-pane-scroll,
+  .workspace-body.mobile-show-right .main-pane {
+    display: none;
   }
 
   .right-pane {
     width: 100% !important;
     max-width: 100%;
     min-width: 0;
-    height: 45vh;
+    flex: 1;
+    height: auto;
     border-left: none;
-    border-top: 1.5px solid var(--border);
-    box-shadow: 0 -4px 14px rgba(0, 0, 0, 0.06);
+    box-shadow: none;
+  }
+
+  .right-pane.is-collapsed {
+    display: none;
+  }
+
+  .right-pane-body {
+    padding-bottom: 72px;
   }
 
   .split-resize-handle {
@@ -2777,7 +2791,7 @@ button {
 
   .page-title,
   .page-title-input {
-    font-size: 18px;
+    font-size: 19px;
   }
 
   .action-label {
@@ -2796,8 +2810,81 @@ button {
   }
 
   .block-children {
-    margin-left: 8px;
+    margin-left: 10px;
     padding-left: 2px;
+  }
+}
+
+/* Mobile / Touch Keyboard Accessory Toolbar */
+.mobile-kbd-toolbar {
+  display: none;
+}
+
+@media (max-width: 768px), (pointer: coarse) {
+  button,
+  .todo-checkbox,
+  .block-bullet-btn,
+  .block-collapse {
+    touch-action: manipulation;
+  }
+
+  .mobile-kbd-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: calc(var(--kbd-inset, 0px) + env(safe-area-inset-bottom, 0px));
+    z-index: 800;
+    padding: 6px 8px;
+    background: var(--bg-panel);
+    border-top: 1px solid var(--border);
+    box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.12);
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .mkbd-btn {
+    flex-shrink: 0;
+    height: 34px;
+    min-width: 36px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-subtle);
+    color: var(--text-primary);
+    font-size: 13px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .mkbd-btn.is-active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .mkbd-btn.mkbd-done {
+    margin-left: auto;
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+    font-weight: 600;
+  }
+}
+
+@media (pointer: coarse) {
+  .todo-checkbox {
+    width: 18px;
+    height: 18px;
+  }
+
+  .block-wysiwyg,
+  .block-editor {
+    font-size: 15px;
   }
 }
 

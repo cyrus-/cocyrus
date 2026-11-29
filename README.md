@@ -83,6 +83,20 @@ make install-service
 
 Because `crdt/` is absent on the new machine, the daemon automatically hydrates a fresh Automerge CRDT store from `~/cocyrus-data/snapshot.json` (or directly from `~/cocyrus-data/pages/**/*.md` if `snapshot.json` isn't present), preserving all pages, blocks, and Pomodoro counts.
 
+### 4. Android Mobile Access (Offline-First PWA via Tailscale)
+
+Because cocyrus uses Automerge + IndexedDB + a Service Worker (`sw.js`), you can install it as a standalone Android PWA with zero third-party cloud:
+
+```bash
+# On your host machine running the cocyrus daemon (port 4242):
+tailscale serve --bg --https=443 http://127.0.0.1:4242
+```
+
+Then open `https://<your-machine>.<your-tailnet>.ts.net` in Chrome on Android and tap **Install app** (Add to Home Screen):
+- Works offline even when your host machine is asleep (edits save to IndexedDB and CRDT-merge automatically when reconnected).
+- Narrow phone screens (`<= 680px`) switch cleanly full-height between `Today` and `Todos` and display a touch keyboard toolbar (`Indent`, `Outdent`, `TODO`, `^^`, `Today`, `↑/↓`, `Raw`, `Done`); unfolded foldables/tablets show the side-by-side split pane.
+- Deploying updates via `make deploy-web` or `make deploy-local` automatically reloads all connected desktop and Android clients.
+
 ---
 
 ## Development Workflow (Safe Sandbox vs. Daily Driver)
@@ -95,8 +109,11 @@ make test
 # Uses browser localStorage ONLY — shows a "DEV" badge and cannot touch ~/cocyrus-data
 make serve
 
-# When you're happy with changes and want to update your daily driver (~/.cocyrus):
-# Runs release build + unit tests, deploys to ~/.cocyrus, and restarts the background daemon
+# Fast hot-deploy for UI/web changes (does not restart daemon; all connected
+# desktop & Android PWA clients automatically detect the new build and reload!)
+make deploy-web
+
+# Full deploy of tested release bundle (app + daemon) to ~/.cocyrus and restart daemon
 make deploy-local
 
 # Manual immediate backup & git push

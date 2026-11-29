@@ -2259,6 +2259,142 @@ let render_floating_popups (st : State.t) dispatch =
           candidates;
         append layer menu)
   | None -> ());
+  (* Mobile / touch keyboard accessory toolbar — hidden on desktop via CSS,
+     shown right above the virtual keyboard on Android / coarse-pointer devices. *)
+  (match (st.focused, st.selection) with
+  | Some f, None ->
+      let active_zoom =
+        match (f.pane, st.main_view) with
+        | State.Main_pane, State.Page_view { zoom_block_id; _ } -> zoom_block_id
+        | _ -> None
+      in
+      let current_caret () =
+        match Js.Opt.to_option doc##.activeElement with
+        | Some el -> (
+            match f.mode with
+            | State.Wysiwyg ->
+                let off, _, _, _, _ = get_editable_caret_info el in
+                off
+            | State.Raw -> (
+                match Js.Opt.to_option (Dom_html.CoerceTo.textarea el) with
+                | Some ta -> fst (get_caret ta)
+                | None -> 0))
+        | None -> 0
+      in
+      let bar = div ~cls:"mobile-kbd-toolbar" () in
+      let mk_btn ?(cls = "mkbd-btn") ~label ~title on_press =
+        let b = btn ~cls ~txt:label ~title () in
+        b##.onmousedown :=
+          Dom_html.handler (fun ev ->
+              Dom.preventDefault ev;
+              Dom_html.stopPropagation ev;
+              on_press ();
+              Js._false);
+        b
+      in
+      let blk_opt = Doc.get_block st.doc f.block_id in
+      let has_today =
+        match blk_opt with
+        | Some b -> Syntax.has_tag ~tag:"today" b.content
+        | None -> false
+      in
+      let is_todo =
+        match blk_opt with
+        | Some b -> Option.is_some (Syntax.parse_block_meta b.content).todo
+        | None -> false
+      in
+      append bar
+        (mk_btn ~label:"⇤" ~title:"Outdent" (fun () ->
+             dispatch
+               (State.Outdent_block
+                  {
+                    pane = f.pane;
+                    embed_host = f.embed_host;
+                    block_id = f.block_id;
+                    zoom = active_zoom;
+                    caret_pos = current_caret ();
+                  })));
+      append bar
+        (mk_btn ~label:"⇥" ~title:"Indent" (fun () ->
+             dispatch
+               (State.Indent_block
+                  {
+                    pane = f.pane;
+                    embed_host = f.embed_host;
+                    block_id = f.block_id;
+                    caret_pos = current_caret ();
+                  })));
+      append bar
+        (mk_btn
+           ~cls:(if is_todo then "mkbd-btn is-active" else "mkbd-btn")
+           ~label:"☑" ~title:"Toggle TODO / DONE" (fun () ->
+             dispatch (State.Toggle_todo f.block_id)));
+      if f.mode = State.Wysiwyg then
+        append bar
+          (mk_btn ~label:"^^" ~title:"Highlight selection" (fun () ->
+               match Js.Opt.to_option doc##.activeElement with
+               | Some el ->
+                   if toggle_selection_highlight el then (
+                     let ev =
+                       Js.Unsafe.new_obj
+                         (Js.Unsafe.get Js.Unsafe.global (Js.string "Event"))
+                         [|
+                           Js.Unsafe.inject (Js.string "input");
+                           Js.Unsafe.inject
+                             (Js.Unsafe.obj
+                                [| ("bubbles", Js.Unsafe.inject Js._true) |]);
+                         |]
+                     in
+                     ignore (Js.Unsafe.meth_call el "dispatchEvent" [| ev |]))
+               | None -> ()));
+      append bar
+        (mk_btn
+           ~cls:(if has_today then "mkbd-btn is-active" else "mkbd-btn")
+           ~label:"Today" ~title:"Toggle #today" (fun () ->
+             dispatch
+               (State.Toggle_tag { block_id = f.block_id; tag = "today" })));
+      append bar
+        (mk_btn ~label:"↑" ~title:"Move block up" (fun () ->
+             dispatch
+               (State.Move_block
+                  {
+                    pane = f.pane;
+                    embed_host = f.embed_host;
+                    block_id = f.block_id;
+                    delta = -1;
+                    caret_pos = current_caret ();
+                  })));
+      append bar
+        (mk_btn ~label:"↓" ~title:"Move block down" (fun () ->
+             dispatch
+               (State.Move_block
+                  {
+                    pane = f.pane;
+                    embed_host = f.embed_host;
+                    block_id = f.block_id;
+                    delta = 1;
+                    caret_pos = current_caret ();
+                  })));
+      append bar
+        (mk_btn
+           ~cls:(if f.mode = State.Raw then "mkbd-btn is-active" else "mkbd-btn")
+           ~label:(if f.mode = State.Raw then "Rich" else "Raw")
+           ~title:"Toggle WYSIWYG / Raw syntax" (fun () ->
+             dispatch
+               (State.Switch_edit_mode
+                  (if f.mode = State.Raw then State.Wysiwyg else State.Raw))));
+      append bar
+        (mk_btn ~cls:"mkbd-btn mkbd-done" ~label:"Done" ~title:"Dismiss keyboard"
+           (fun () ->
+             dispatch
+               (State.Blur_block
+                  {
+                    pane = f.pane;
+                    embed_host = f.embed_host;
+                    block_id = f.block_id;
+                  })));
+      append layer bar
+  | _ -> ());
   layer
 
 let restore_focus (st : State.t) =

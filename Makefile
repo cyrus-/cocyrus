@@ -13,7 +13,7 @@ else
 DUNE := opam exec -- dune
 endif
 
-.PHONY: sync-install vendor build release test serve daemon deploy-local install-service uninstall-service backup-now import-snapshot import-roam clean
+.PHONY: sync-install vendor build release test serve daemon deploy-web deploy-local install-service uninstall-service backup-now import-snapshot import-roam clean
 
 sync-install:
 	cd sync && npm install
@@ -41,11 +41,19 @@ daemon: release
 	COCYRUS_PORT=$(DAEMON_PORT) COCYRUS_DATA_DIR=$(COCYRUS_DATA_DIR) COCYRUS_APP_DIR=$(COCYRUS_APP_DIR) \
 		node sync/run_daemon.mjs
 
+# Fast hot-deploy for UI/web changes (does not restart daemon; all connected desktop & Android clients auto-reload!)
+deploy-web: release
+	@mkdir -p "$(COCYRUS_APP_DIR)"
+	@cp web/index.html web/styles.css web/cocyrus.js web/automerge_vendor.js web/automerge.wasm \
+	    web/manifest.webmanifest web/sw.js web/icon.svg web/icon-192.png web/icon-512.png "$(COCYRUS_APP_DIR)/"
+	@echo "Hot-deployed web bundle to $(COCYRUS_APP_DIR) (connected clients will auto-reload)"
+
 # Atomically deploy a tested, known-good release bundle (app + daemon) to ~/.cocyrus
 # completely isolated from this dev checkout.
 deploy-local: release test
 	@mkdir -p "$(COCYRUS_APP_DIR)" "$(COCYRUS_DAEMON_DIR)"
-	@cp web/index.html web/styles.css web/cocyrus.js web/automerge_vendor.js web/automerge.wasm "$(COCYRUS_APP_DIR)/"
+	@cp web/index.html web/styles.css web/cocyrus.js web/automerge_vendor.js web/automerge.wasm \
+	    web/manifest.webmanifest web/sw.js web/icon.svg web/icon-192.png web/icon-512.png "$(COCYRUS_APP_DIR)/"
 	@NEED_NPM=0; \
 	if [ ! -d "$(COCYRUS_DAEMON_DIR)/node_modules" ] || ! cmp -s sync/package-lock.json "$(COCYRUS_DAEMON_DIR)/package-lock.json"; then \
 	  NEED_NPM=1; \

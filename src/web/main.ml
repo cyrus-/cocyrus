@@ -9,7 +9,12 @@ let toast_timer : Dom_html.timeout_id option ref = ref None
 let apply_theme (theme : [ `Light | `Dark ]) =
   let root = doc##.documentElement in
   set_attr root "data-theme"
-    (match theme with `Dark -> "dark" | `Light -> "light")
+    (match theme with `Dark -> "dark" | `Light -> "light");
+  match Js.Opt.to_option (doc##querySelector (Js.string "meta[name=\"theme-color\"]")) with
+  | Some meta ->
+      set_attr meta "content"
+        (match theme with `Dark -> "#0f171a" | `Light -> "#f8f6f2")
+  | None -> ()
 
 let get_scroll_top id =
   match Js.Opt.to_option (doc##getElementById (Js.string id)) with
@@ -424,6 +429,9 @@ let boot () =
         apply_theme st.theme;
         render_loading_slot ();
         if not st.is_loading then (
+          set_classes body_slot
+            (if st.right_open then "workspace-body mobile-show-right"
+             else "workspace-body");
           render_topbar ();
           render_left_slot ();
           render_main_slot ();
@@ -490,8 +498,10 @@ let boot () =
 
   and dispatch (action : State.action) =
     let now = now_ms () in
-    let maybe_close_mobile_rail () =
-      if win##.innerWidth <= 920 && st.left_open then st.left_open <- false
+    let maybe_close_mobile_rail ?(close_right = true) () =
+      if win##.innerWidth <= 920 && st.left_open then st.left_open <- false;
+      if close_right && win##.innerWidth <= 680 && st.right_open then
+        st.right_open <- false
     in
     match action with
     | State.Open_daily date ->
@@ -513,7 +523,7 @@ let boot () =
         st.link_menu <- None;
         render_all ()
     | State.Open_page_by_title { title; in_right_pane } ->
-        maybe_close_mobile_rail ();
+        maybe_close_mobile_rail ~close_right:(not in_right_pane) ();
         let doc, page = Ops.ensure_page ~now st.doc title in
         st.doc <- doc;
         Storage.save_doc st.doc;
@@ -1810,13 +1820,61 @@ let boot () =
               else Pomo_bar.update_live_tick_dom st)))
        (Js.number_of_float 1000.0));
 
+  (* Keep mobile keyboard accessory toolbar anchored right above Android soft keyboard *)
+  (try
+     let vv = Js.Unsafe.get win (Js.string "visualViewport") in
+     if Js.Optdef.test vv then (
+       let sync_vv () =
+         try
+           let ih = float_of_int win##.innerHeight in
+           let vh = Js.float_of_number (Js.Unsafe.get vv (Js.string "height")) in
+           let ot = Js.float_of_number (Js.Unsafe.get vv (Js.string "offsetTop")) in
+           let kbd = max 0.0 (ih -. vh -. ot) in
+           let style = doc##.documentElement##.style in
+           ignore
+             (Js.Unsafe.meth_call style "setProperty"
+                [|
+                  Js.Unsafe.inject (Js.string "--kbd-inset");
+                  Js.Unsafe.inject (Js.string (Printf.sprintf "%.0fpx" kbd));
+                |])
+         with _ -> ()
+       in
+       sync_vv ();
+       ignore
+         (Js.Unsafe.meth_call vv "addEventListener"
+            [|
+              Js.Unsafe.inject (Js.string "resize");
+              Js.Unsafe.inject (Js.wrap_callback (fun _ -> sync_vv ()));
+            |]);
+       ignore
+         (Js.Unsafe.meth_call vv "addEventListener"
+            [|
+              Js.Unsafe.inject (Js.string "scroll");
+              Js.Unsafe.inject (Js.wrap_callback (fun _ -> sync_vv ()));
+            |]))
+   with _ -> ());
+
   render_all ();
 
   (* Connect to local Automerge sync daemon if served from daily-driver port,
-     or stay safely isolated in localStorage Dev sandbox otherwise. *)
+     or stay safely isolated in localStorage Dev sandbox otherwise.
+     When a new app bundle is deployed, auto-reload cleanly across all clients! *)
+  let rec schedule_safe_reload () =
+    let since_edit = now_ms () -. st.last_edit_ts in
+    let delay = if since_edit < 1000.0 then 1000.0 else 350.0 in
+    ignore
+      (win##setTimeout
+         (Js.wrap_callback (fun () ->
+              if now_ms () -. st.last_edit_ts < 900.0 then schedule_safe_reload ()
+              else win##.location##reload))
+         (Js.number_of_float delay))
+  in
   Storage.init_sync
     ~on_doc:(fun d -> dispatch (State.Sync_remote_doc d))
     ~on_status:(fun s -> dispatch (State.Sync_status_changed s))
+    ~on_update_available:(fun () ->
+      show_toast "Updating cocyrus…";
+      schedule_safe_reload ())
 
 let () =
   Dom_html.window##.onload :=
