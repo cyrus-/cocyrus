@@ -83,23 +83,34 @@ make install-service
 
 Because `crdt/` is absent on the new machine, the daemon automatically hydrates a fresh Automerge CRDT store from `~/cocyrus-data/snapshot.json` (or directly from `~/cocyrus-data/pages/**/*.md` if `snapshot.json` isn't present), preserving all pages, blocks, and Pomodoro counts.
 
-### 4. Android Mobile Access (Offline-First PWA via Tailscale)
+### 4. Remote Always-On Linux Server & Android PWA
 
-Because cocyrus uses Automerge + IndexedDB + a Service Worker (`sw.js`), you can install it as a standalone Android PWA with zero third-party cloud:
+Because cocyrus compiles both its UI (`web/cocyrus.js`) and Node.js sync daemon (`sync/daemon.bc.js`) to JavaScript via `js_of_ocaml`, an always-on Linux server only needs **Node.js (>= 20)** (no OCaml/opam toolchain required on the server):
 
-```bash
-# On your host machine running the cocyrus daemon (port 4242):
-tailscale serve --bg --https=443 http://127.0.0.1:4242
-```
-
-Then open `https://<your-machine>.<your-tailnet>.ts.net` in Chrome on Android and tap **Install app** (Add to Home Screen):
-- Works offline even when your host machine is asleep (edits save to IndexedDB and CRDT-merge automatically when reconnected).
-- Narrow phone screens (`<= 680px`) switch cleanly full-height between `Today` and `Todos` and display a touch keyboard toolbar (`Indent`, `Outdent`, `TODO`, `^^`, `Today`, `↑/↓`, `Raw`, `Done`); unfolded foldables/tablets show the side-by-side split pane.
-- Deploying updates via `make deploy-web` or `make deploy-local` automatically reloads all connected desktop and Android clients.
+1. **Deploy from your dev machine:**
+   ```bash
+   make deploy-remote REMOTE=<your-server>
+   ```
+2. **Enable authentication** (required before exposing cocyrus publicly behind HTTPS):
+   ```bash
+   # On the remote server (chmod 600 — loaded via systemd EnvironmentFile):
+   mkdir -p ~/.cocyrus && umask 077
+   printf "COCYRUS_AUTH_TOKEN=%s\nCOCYRUS_COOKIE_SECURE=true\n" "$(openssl rand -hex 32)" > ~/.cocyrus/daemon.env
+   ```
+   When `COCYRUS_AUTH_TOKEN` is set, cocyrus enforces constant-time token auth + per-IP brute-force rate limiting on `POST /api/login`, sets an `HttpOnly; SameSite=Strict; Secure` session cookie (1-year TTL), and rejects all unauthenticated `/api/*` requests and WebSocket `/sync` upgrades with `401 Unauthorized`.
+3. **Install the auto-start `systemd --user` service** (and enable `loginctl enable-linger $USER` so it runs across reboots):
+   ```bash
+   ssh <your-server> 'bash -s' < scripts/install-service.sh
+   ```
+4. **Place behind HTTPS (nginx + Let's Encrypt, or Caddy)** proxying `/` and WebSocket `/sync` to `http://127.0.0.1:4242` with `X-Forwarded-Proto https` and `X-Real-IP`.
+5. **Install on Android:** open your `https://...` URL in Chrome on Android, unlock once with your access token, and tap **Install app** (Add to Home Screen):
+   - Works offline via Service Worker (`sw.js`) + Automerge IndexedDB and CRDT-merges automatically on reconnect.
+   - Narrow screens (`<= 680px`) switch cleanly full-height between `Today` and `Todos` with a sticky touch keyboard toolbar (`⇤`, `⇥`, `☑`, `^^`, `Today`, `↑/↓`, `Raw`, `Done`); unfolded foldables/tablets show the side-by-side split pane.
+   - Hot-deploy UI updates anytime with `make deploy-web-remote REMOTE=<your-server>` — all connected desktop and Android clients automatically detect the new `buildVersion` and reload!
 
 ---
 
-## Development Workflow (Safe Sandbox vs. Daily Driver)
+## Development Workflow (Safe Sandbox vs. Production)
 
 ```bash
 # Run pure OCaml unit tests (core + Markdown bidirectional reconciler)
@@ -150,6 +161,8 @@ All paths and intervals are configurable (override in your shell or before runni
 | `COCYRUS_GIT_ENABLED` | `true` | Enable/disable periodic auto-commit & push in `COCYRUS_DATA_DIR` |
 | `COCYRUS_GIT_COMMIT_SECS` | `300` | Auto-commit interval in seconds |
 | `COCYRUS_GIT_PUSH_SECS` | `900` | Auto-push interval in seconds |
+| `COCYRUS_AUTH_TOKEN` | *(empty)* | Optional secret token; enables cookie/Bearer auth & WS `/sync` gate |
+| `COCYRUS_COOKIE_SECURE` | `false` | Force `; Secure` cookie flag (also auto-enabled via `X-Forwarded-Proto: https`) |
 | `OPAM_SWITCH` | *(auto)* | Optional opam switch override |
 
 ---

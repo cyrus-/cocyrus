@@ -16,6 +16,7 @@ let sync_config_key = "cocyrus:sync-config:v1"
 type sync_mode =
   | Dev_local
   | Prod_connecting
+  | Prod_auth_required
   | Prod_synced
   | Prod_offline of string
 
@@ -58,7 +59,7 @@ let save_doc (doc : Doc.t) =
           (fun () ->
             Automerge_ffi.commit_doc_diff ~prev ~next:doc h;
             last_synced_doc := Some doc))
-  | Prod_connecting, _ ->
+  | (Prod_connecting | Prod_auth_required), _ ->
       (* Wait for canonical Automerge doc before committing any writes *)
       ()
   | Dev_local, _ | _, None -> (
@@ -85,7 +86,10 @@ let fetch_text ?(method_ = "GET") ?body (url : string)
     (cb : (int * string, string) result -> unit) =
   try
     let opts_fields =
-      [ ("method", Js.Unsafe.inject (Js.string method_)) ]
+      [
+        ("method", Js.Unsafe.inject (Js.string method_));
+        ("credentials", Js.Unsafe.inject (Js.string "same-origin"));
+      ]
       @
       match body with
       | Some b ->
@@ -161,6 +165,21 @@ let load_cached_sync_config () : (string * string * string) option =
             | _ -> None
           with _ -> None))
 
+let clear_cached_sync_config () =
+  match get_storage () with
+  | None -> ()
+  | Some ls -> ( try ls##removeItem (Js.string sync_config_key) with _ -> ())
+
+let login_with_token (token : string) (cb : (unit, string) result -> unit) =
+  let body = Yojson.Safe.to_string (`Assoc [ ("token", `String token) ]) in
+  fetch_text ~method_:"POST" ~body "/api/login" (function
+    | Error e -> cb (Error e)
+    | Ok (200, _) -> cb (Ok ())
+    | Ok (429, _) ->
+        cb (Error "Too many failed attempts — wait 15 minutes and try again.")
+    | Ok (401, _) -> cb (Error "Invalid access token.")
+    | Ok (code, _) -> cb (Error (Printf.sprintf "Login failed (HTTP %d)" code)))
+
 let register_service_worker () =
   try
     let nav = Js.Unsafe.get Js.Unsafe.global (Js.string "navigator") in
@@ -198,6 +217,9 @@ let init_sync ~(on_doc : Doc.t -> unit) ~(on_status : sync_mode -> unit)
        else Prod_connecting);
     let check_daemon_status () =
       fetch_text "/api/status" (function
+        | Ok (401, _) ->
+            clear_cached_sync_config ();
+            set_mode Prod_auth_required
         | Ok (200, body) ->
             if !current_mode <> Prod_synced then set_mode Prod_synced;
             (match parse_build_version_from_json body with
@@ -285,6 +307,9 @@ let init_sync ~(on_doc : Doc.t -> unit) ~(on_status : sync_mode -> unit)
             start_prod ~doc_url ~ws_path ~initial_bv:cached_bv
               ~started_offline:true
         | None -> set_mode Dev_local)
+    | Ok (401, _) ->
+        clear_cached_sync_config ();
+        set_mode Prod_auth_required
     | Ok (status, body) ->
         if status <> 200 then set_mode Dev_local
         else (

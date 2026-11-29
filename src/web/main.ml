@@ -346,6 +346,45 @@ let boot () =
       append brand (span ~cls:"boot-loading-title" ~txt:"cocyrus" ());
       append card brand;
       (match st.sync_status with
+      | Storage.Prod_auth_required ->
+          append card
+            (div ~cls:"boot-loading-status"
+               ~children:[ text "Enter your access token to unlock this workspace" ]
+               ());
+          let form = Dom_html.createForm doc in
+          set_classes form "boot-login-form";
+          let inp = Dom_html.createInput ~_type:(Js.string "password") doc in
+          set_classes inp "boot-login-input";
+          inp##.placeholder := Js.string "Access token";
+          set_attr inp "autocomplete" "current-password";
+          set_attr inp "autofocus" "true";
+          let err_el = div ~cls:"boot-login-error" () in
+          let submit_btn = btn ~cls:"primary-btn boot-login-btn" ~txt:"Unlock" () in
+          set_attr submit_btn "type" "submit";
+          append form inp;
+          append form submit_btn;
+          append form err_el;
+          form##.onsubmit :=
+            Dom_html.handler (fun ev ->
+                Dom.preventDefault ev;
+                let tok = String.trim (Js.to_string inp##.value) in
+                if tok = "" then
+                  err_el##.textContent := Js.some (Js.string "Please enter your access token.")
+                else (
+                  submit_btn##.disabled := Js._true;
+                  err_el##.textContent := Js.some (Js.string "");
+                  Storage.login_with_token tok (function
+                    | Ok () -> Dom_html.window##.location##reload
+                    | Error msg ->
+                        submit_btn##.disabled := Js._false;
+                        err_el##.textContent := Js.some (Js.string msg);
+                        inp##focus));
+                Js._false);
+          append card form;
+          ignore
+            (win##setTimeout
+               (Js.wrap_callback (fun () -> inp##focus))
+               (Js.number_of_float 30.0))
       | Storage.Prod_offline err ->
           append card
             (div ~cls:"boot-loading-status is-error"
@@ -1620,7 +1659,10 @@ let boot () =
         render_all ()
     | State.Sync_status_changed mode ->
         st.sync_status <- mode;
-        if st.is_loading then (
+        if mode = Storage.Prod_auth_required then (
+          st.is_loading <- true;
+          render_loading_slot ())
+        else if st.is_loading then (
           match mode with
           | Storage.Dev_local ->
               let now = now_ms () in

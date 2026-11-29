@@ -10,7 +10,43 @@ let fs_mod () = Js.Unsafe.get (deps ()) (Js.string "fs")
 let path_mod () = Js.Unsafe.get (deps ()) (Js.string "path")
 let http_mod () = Js.Unsafe.get (deps ()) (Js.string "http")
 let os_mod () = Js.Unsafe.get (deps ()) (Js.string "os")
+let crypto_mod () = Js.Unsafe.get (deps ()) (Js.string "crypto")
 let chokidar_mod () = Js.Unsafe.get (deps ()) (Js.string "chokidar")
+
+let sha256_hex (s : string) : string =
+  let h =
+    Js.Unsafe.meth_call (crypto_mod ()) "createHash"
+      [| Js.Unsafe.inject (Js.string "sha256") |]
+  in
+  ignore (Js.Unsafe.meth_call h "update" [| Js.Unsafe.inject (Js.string s) |]);
+  Js.to_string
+    (Js.Unsafe.meth_call h "digest" [| Js.Unsafe.inject (Js.string "hex") |])
+
+let hmac_sha256_hex ~(key : string) ~(msg : string) : string =
+  let h =
+    Js.Unsafe.meth_call (crypto_mod ()) "createHmac"
+      [| Js.Unsafe.inject (Js.string "sha256"); Js.Unsafe.inject (Js.string key) |]
+  in
+  ignore (Js.Unsafe.meth_call h "update" [| Js.Unsafe.inject (Js.string msg) |]);
+  Js.to_string
+    (Js.Unsafe.meth_call h "digest" [| Js.Unsafe.inject (Js.string "hex") |])
+
+let timing_safe_equal_hex (a : string) (b : string) : bool =
+  if String.length a <> String.length b || String.length a = 0 then false
+  else
+    try
+      let buf_ctor = Js.Unsafe.get Js.Unsafe.global (Js.string "Buffer") in
+      let ba =
+        Js.Unsafe.meth_call buf_ctor "from"
+          [| Js.Unsafe.inject (Js.string a); Js.Unsafe.inject (Js.string "utf8") |]
+      in
+      let bb =
+        Js.Unsafe.meth_call buf_ctor "from"
+          [| Js.Unsafe.inject (Js.string b); Js.Unsafe.inject (Js.string "utf8") |]
+      in
+      Js.to_bool
+        (Js.Unsafe.meth_call (crypto_mod ()) "timingSafeEqual" [| ba; bb |])
+    with _ -> false
 
 let process_obj () = Js.Unsafe.get Js.Unsafe.global (Js.string "process")
 

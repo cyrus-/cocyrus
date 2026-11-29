@@ -115,10 +115,10 @@ let render (st : State.t) dispatch =
       dev_badge##.title :=
         Js.string "Dev sandbox (localStorage only — isolated from ~/cocyrus-data)";
       append left dev_badge
-  | Storage.Prod_connecting ->
+  | Storage.Prod_connecting | Storage.Prod_auth_required ->
       let sync_btn =
         btn ~cls:"sync-dot-btn is-connecting"
-          ~title:"Connecting to local Automerge sync daemon…"
+          ~title:"Connecting to Automerge sync server…"
           ~on_click:(fun _ -> ())
           ()
       in

@@ -190,6 +190,7 @@ let render_left_rail (st : State.t) dispatch =
       match st.sync_status with
       | Storage.Dev_local -> ("sync-dot is-dev", "Dev Sandbox · localStorage")
       | Storage.Prod_connecting -> ("sync-dot is-connecting", "Automerge · Connecting…")
+      | Storage.Prod_auth_required -> ("sync-dot is-offline", "Sign-in required")
       | Storage.Prod_synced -> ("sync-dot is-synced", "Automerge · Live")
       | Storage.Prod_offline _ -> ("sync-dot is-offline", "Automerge · Offline")
     in

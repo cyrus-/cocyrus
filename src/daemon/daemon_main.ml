@@ -66,17 +66,59 @@ let mime_type_of_path p =
   else if ends ".ico" then "image/x-icon"
   else "application/octet-stream"
 
-let send_json res status (json : Yojson.Safe.t) =
+let send_json ?(extra_headers = []) res status (json : Yojson.Safe.t) =
   let body = Yojson.Safe.to_string json in
-  let hdrs =
-    Js.Unsafe.obj
-      [|
-        ("Content-Type", Js.Unsafe.inject (Js.string "application/json; charset=utf-8"));
-        ("Cache-Control", Js.Unsafe.inject (Js.string "no-store"));
-      |]
+  let base =
+    [
+      ("Content-Type", Js.Unsafe.inject (Js.string "application/json; charset=utf-8"));
+      ("Cache-Control", Js.Unsafe.inject (Js.string "no-store"));
+    ]
   in
+  let extra =
+    List.map (fun (k, v) -> (k, Js.Unsafe.inject (Js.string v))) extra_headers
+  in
+  let hdrs = Js.Unsafe.obj (Array.of_list (base @ extra)) in
   ignore (Js.Unsafe.meth_call res "writeHead" [| Js.Unsafe.inject status; Js.Unsafe.inject hdrs |]);
   ignore (Js.Unsafe.meth_call res "end" [| Js.Unsafe.inject (Js.string body) |])
+
+let get_req_header req (name_lc : string) : string =
+  try
+    let hdrs = Js.Unsafe.get req (Js.string "headers") in
+    let v = Js.Unsafe.get hdrs (Js.string name_lc) in
+    if Js.Optdef.test v && Js.Opt.test v then
+      Js.to_string (Js.Unsafe.coerce v)
+    else ""
+  with _ -> ""
+
+let parse_cookie_value (cookie_hdr : string) (name : string) : string option =
+  let parts = String.split_on_char ';' cookie_hdr in
+  let prefix = name ^ "=" in
+  let plen = String.length prefix in
+  List.find_map
+    (fun part ->
+      let t = String.trim part in
+      if String.length t >= plen && String.sub t 0 plen = prefix then
+        Some (String.trim (String.sub t plen (String.length t - plen)))
+      else None)
+    parts
+
+let client_ip_of_req req : string =
+  let xri = String.trim (get_req_header req "x-real-ip") in
+  if xri <> "" then xri
+  else
+    let xff = String.trim (get_req_header req "x-forwarded-for") in
+    if xff <> "" then
+      match String.split_on_char ',' xff with
+      | first :: _ -> String.trim first
+      | [] -> "unknown"
+    else
+      try
+        let sock = Js.Unsafe.get req (Js.string "socket") in
+        let addr = Js.Unsafe.get sock (Js.string "remoteAddress") in
+        if Js.Optdef.test addr && Js.Opt.test addr then
+          Js.to_string (Js.Unsafe.coerce addr)
+        else "unknown"
+      with _ -> "unknown"
 
 let send_text res status content_type body =
   let hdrs =
@@ -162,6 +204,58 @@ let main () =
   let git_push_secs = max 30 (env_int "COCYRUS_GIT_PUSH_SECS" 900) in
   let git_enabled =
     String.lowercase_ascii (env_default "COCYRUS_GIT_ENABLED" "true") <> "false"
+  in
+  let auth_token = String.trim (env_default "COCYRUS_AUTH_TOKEN" "") in
+  let auth_enabled = auth_token <> "" in
+  let expected_token_hash =
+    if auth_enabled then sha256_hex auth_token else ""
+  in
+  let expected_cookie_val =
+    if auth_enabled then
+      hmac_sha256_hex ~key:auth_token ~msg:"cocyrus-session-v1"
+    else ""
+  in
+  let force_secure_cookie =
+    String.lowercase_ascii (env_default "COCYRUS_COOKIE_SECURE" "false") = "true"
+  in
+  let login_failures : (string, int * float) Hashtbl.t = Hashtbl.create 32 in
+  let is_rate_limited ip =
+    let now = now_ms () in
+    match Hashtbl.find_opt login_failures ip with
+    | Some (cnt, started) when now -. started < 900_000.0 && cnt >= 8 -> true
+    | Some (_, started) when now -. started >= 900_000.0 ->
+        Hashtbl.remove login_failures ip;
+        false
+    | _ -> false
+  in
+  let record_login_failure ip =
+    let now = now_ms () in
+    match Hashtbl.find_opt login_failures ip with
+    | Some (cnt, started) when now -. started < 900_000.0 ->
+        Hashtbl.replace login_failures ip (cnt + 1, started)
+    | _ -> Hashtbl.replace login_failures ip (1, now)
+  in
+  let is_authorized req =
+    if not auth_enabled then true
+    else
+      let cookie_ok =
+        match parse_cookie_value (get_req_header req "cookie") "cocyrus_auth" with
+        | Some v -> timing_safe_equal_hex v expected_cookie_val
+        | None -> false
+      in
+      if cookie_ok then true
+      else
+        let auth_hdr = String.trim (get_req_header req "authorization") in
+        let alen = String.length auth_hdr in
+        if alen > 7 && String.lowercase_ascii (String.sub auth_hdr 0 7) = "bearer "
+        then
+          let cand = String.trim (String.sub auth_hdr 7 (alen - 7)) in
+          timing_safe_equal_hex (sha256_hex cand) expected_token_hash
+        else false
+  in
+  let send_unauth res =
+    send_json res 401
+      (`Assoc [ ("ok", `Bool false); ("authRequired", `Bool true) ])
   in
 
   let crdt_dir = path_join [ data_dir; "crdt" ] in
@@ -493,97 +587,166 @@ let main () =
                    | None -> raw_url
                  in
                  match (method_, pathname) with
-                 | "GET", "/api/config" ->
-                     send_json res 200
-                       (`Assoc
-                         [
-                           ("mode", `String "prod");
-                           ("docUrl", `String doc_url);
-                           ("wsPath", `String "/sync");
-                           ("dataDir", `String data_dir);
-                           ("buildVersion", `String (compute_build_version ()));
-                         ])
-                 | "GET", "/api/status" ->
-                     let d = !last_doc in
-                     send_json res 200
-                       (`Assoc
-                         [
-                           ("ok", `Bool true);
-                           ("mode", `String "prod");
-                           ("docUrl", `String doc_url);
-                           ("buildVersion", `String (compute_build_version ()));
-                           ("dataDir", `String data_dir);
-                           ("appDir", `String app_dir);
-                           ("pages", `Int (Doc.StringMap.cardinal d.pages));
-                           ("blocks", `Int (Doc.StringMap.cardinal d.blocks));
-                           ("wsClients", `Int (wss_client_count wss));
-                           ("lastSyncAt", `Float !last_sync_at);
-                           ("lastGitCommitAt", `Float !last_git_commit_at);
-                           ("lastGitPushAt", `Float !last_git_push_at);
-                           ( "lastGitError",
-                             match !last_git_error with
-                             | Some e -> `String e
-                             | None -> `Null );
-                         ])
-                 | "POST", "/api/backup" ->
-                     flush_to_disk h ~force_backup:true;
-                     run_git_commit ~and_push:true (fun pushed ->
-                         send_json res 200
+                 | "POST", "/api/login" ->
+                     if not auth_enabled then
+                       send_json res 200 (`Assoc [ ("ok", `Bool true) ])
+                     else
+                       let ip = client_ip_of_req req in
+                       if is_rate_limited ip then
+                         send_json res 429
                            (`Assoc
                              [
-                               ("ok", `Bool true);
-                               ("pushed", `Bool pushed);
-                               ("lastGitCommitAt", `Float !last_git_commit_at);
-                               ("lastGitPushAt", `Float !last_git_push_at);
-                               ( "lastGitError",
-                                 match !last_git_error with
-                                 | Some e -> `String e
-                                 | None -> `Null );
-                             ]))
+                               ("ok", `Bool false);
+                               ("error", `String "Too many failed login attempts. Try again in 15 minutes.");
+                             ])
+                       else
+                         read_request_body req (fun body ->
+                             let cand =
+                               try
+                                 match Yojson.Safe.from_string body with
+                                 | `Assoc fields -> (
+                                     match List.assoc_opt "token" fields with
+                                     | Some (`String s) -> String.trim s
+                                     | _ -> "")
+                                 | _ -> ""
+                               with _ -> ""
+                             in
+                             if
+                               cand <> ""
+                               && timing_safe_equal_hex (sha256_hex cand)
+                                    expected_token_hash
+                             then (
+                               Hashtbl.remove login_failures ip;
+                               let is_https =
+                                 force_secure_cookie
+                                 || String.lowercase_ascii
+                                      (get_req_header req "x-forwarded-proto")
+                                    = "https"
+                               in
+                               let cookie =
+                                 Printf.sprintf
+                                   "cocyrus_auth=%s; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000%s"
+                                   expected_cookie_val
+                                   (if is_https then "; Secure" else "")
+                               in
+                               send_json ~extra_headers:[ ("Set-Cookie", cookie) ]
+                                 res 200 (`Assoc [ ("ok", `Bool true) ]))
+                             else (
+                               record_login_failure ip;
+                               send_json res 401
+                                 (`Assoc
+                                   [
+                                     ("ok", `Bool false);
+                                     ("error", `String "Invalid access token");
+                                   ])))
+                 | "POST", "/api/logout" ->
+                     send_json
+                       ~extra_headers:
+                         [
+                           ( "Set-Cookie",
+                             "cocyrus_auth=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+                           );
+                         ]
+                       res 200 (`Assoc [ ("ok", `Bool true) ])
+                 | "GET", "/api/config" ->
+                     if not (is_authorized req) then send_unauth res
+                     else
+                       send_json res 200
+                         (`Assoc
+                           [
+                             ("mode", `String "prod");
+                             ("docUrl", `String doc_url);
+                             ("wsPath", `String "/sync");
+                             ("dataDir", `String data_dir);
+                             ("buildVersion", `String (compute_build_version ()));
+                           ])
+                 | "GET", "/api/status" ->
+                     if not (is_authorized req) then send_unauth res
+                     else
+                       let d = !last_doc in
+                       send_json res 200
+                         (`Assoc
+                           [
+                             ("ok", `Bool true);
+                             ("mode", `String "prod");
+                             ("docUrl", `String doc_url);
+                             ("buildVersion", `String (compute_build_version ()));
+                             ("dataDir", `String data_dir);
+                             ("appDir", `String app_dir);
+                             ("pages", `Int (Doc.StringMap.cardinal d.pages));
+                             ("blocks", `Int (Doc.StringMap.cardinal d.blocks));
+                             ("wsClients", `Int (wss_client_count wss));
+                             ("lastSyncAt", `Float !last_sync_at);
+                             ("lastGitCommitAt", `Float !last_git_commit_at);
+                             ("lastGitPushAt", `Float !last_git_push_at);
+                             ( "lastGitError",
+                               match !last_git_error with
+                               | Some e -> `String e
+                               | None -> `Null );
+                           ])
+                 | "POST", "/api/backup" ->
+                     if not (is_authorized req) then send_unauth res
+                     else (
+                       flush_to_disk h ~force_backup:true;
+                       run_git_commit ~and_push:true (fun pushed ->
+                           send_json res 200
+                             (`Assoc
+                               [
+                                 ("ok", `Bool true);
+                                 ("pushed", `Bool pushed);
+                                 ("lastGitCommitAt", `Float !last_git_commit_at);
+                                 ("lastGitPushAt", `Float !last_git_push_at);
+                                 ( "lastGitError",
+                                   match !last_git_error with
+                                   | Some e -> `String e
+                                   | None -> `Null );
+                               ])))
                  | "POST", "/api/import" ->
-                     read_request_body req (fun body ->
-                         let parsed_res =
-                           if Roam.is_roam_json_string body then
-                             Result.map fst
-                               (Roam.of_string ~now:(now_ms ()) body)
-                           else Codec.of_string body
-                         in
-                         match parsed_res with
-                         | Error err ->
-                             send_json res 400
-                               (`Assoc [ ("ok", `Bool false); ("error", `String err) ])
-                         | Ok imported ->
-                             let cur =
-                               Option.value (Automerge_ffi.doc_of_handle h)
-                                 ~default:!last_doc
-                             in
-                             (* Always save a pre-import safety backup first! *)
-                             let ts = int_of_float (now_ms () /. 1000.0) in
-                             let safe_path =
-                               path_join
-                                 [
-                                   backups_dir;
-                                   Printf.sprintf "pre-import-%d.json" ts;
-                                 ]
-                             in
-                             write_file_atomic_utf8 safe_path
-                               (Codec.to_pretty_string cur ^ "\n");
-                             (* Full-graph replace in a single Automerge transaction (fast even for 20k+ blocks!) *)
-                             Automerge_ffi.hydrate_handle h imported;
-                             flush_to_disk h ~force_backup:true;
-                             log_info
-                               (Printf.sprintf
-                                  "Imported snapshot (%d pages, %d blocks); pre-import backup saved"
-                                  (Doc.StringMap.cardinal imported.pages)
-                                  (Doc.StringMap.cardinal imported.blocks));
-                             send_json res 200
-                               (`Assoc
-                                 [
-                                   ("ok", `Bool true);
-                                   ("pages", `Int (Doc.StringMap.cardinal imported.pages));
-                                   ("blocks", `Int (Doc.StringMap.cardinal imported.blocks));
-                                 ]))
-                 | "GET", p ->
+                     if not (is_authorized req) then send_unauth res
+                     else
+                       read_request_body req (fun body ->
+                           let parsed_res =
+                             if Roam.is_roam_json_string body then
+                               Result.map fst
+                                 (Roam.of_string ~now:(now_ms ()) body)
+                             else Codec.of_string body
+                           in
+                           match parsed_res with
+                           | Error err ->
+                               send_json res 400
+                                 (`Assoc [ ("ok", `Bool false); ("error", `String err) ])
+                           | Ok imported ->
+                               let cur =
+                                 Option.value (Automerge_ffi.doc_of_handle h)
+                                   ~default:!last_doc
+                               in
+                               (* Always save a pre-import safety backup first! *)
+                               let ts = int_of_float (now_ms () /. 1000.0) in
+                               let safe_path =
+                                 path_join
+                                   [
+                                     backups_dir;
+                                     Printf.sprintf "pre-import-%d.json" ts;
+                                   ]
+                               in
+                               write_file_atomic_utf8 safe_path
+                                 (Codec.to_pretty_string cur ^ "\n");
+                               (* Full-graph replace in a single Automerge transaction (fast even for 20k+ blocks!) *)
+                               Automerge_ffi.hydrate_handle h imported;
+                               flush_to_disk h ~force_backup:true;
+                               log_info
+                                 (Printf.sprintf
+                                    "Imported snapshot (%d pages, %d blocks); pre-import backup saved"
+                                    (Doc.StringMap.cardinal imported.pages)
+                                    (Doc.StringMap.cardinal imported.blocks));
+                               send_json res 200
+                                 (`Assoc
+                                   [
+                                     ("ok", `Bool true);
+                                     ("pages", `Int (Doc.StringMap.cardinal imported.pages));
+                                     ("blocks", `Int (Doc.StringMap.cardinal imported.blocks));
+                                   ]))
+                 | ("GET" | "HEAD"), p ->
                      let clean =
                        if p = "/" || p = "" then "index.html"
                        else Markdown.normalize_rel_path p
@@ -601,13 +764,16 @@ let main () =
                        then send_text res 403 "text/plain" "Forbidden"
                        else (
                          match read_file_buffer target with
-                         | Some buf -> send_buffer res 200 (mime_type_of_path target) buf
+                         | Some buf ->
+                             if method_ = "HEAD" then
+                               send_text res 200 (mime_type_of_path target) ""
+                             else send_buffer res 200 (mime_type_of_path target) buf
                          | None -> send_text res 404 "text/plain" "Not found")
                  | _ -> send_text res 405 "text/plain" "Method not allowed"));
         |]
     in
 
-    (* Handle WebSocket upgrades on /sync *)
+    (* Handle WebSocket upgrades on /sync — enforce auth BEFORE upgrading! *)
     ignore
       (Js.Unsafe.meth_call server "on"
          [|
@@ -618,23 +784,33 @@ let main () =
                   if
                     url = "/sync"
                     || (String.length url >= 6 && String.sub url 0 6 = "/sync?")
-                  then
-                    ignore
-                      (Js.Unsafe.meth_call wss "handleUpgrade"
-                         [|
-                           req;
-                           socket;
-                           head;
-                           Js.Unsafe.inject
-                             (Js.wrap_callback (fun ws ->
-                                  ignore
-                                    (Js.Unsafe.meth_call wss "emit"
-                                       [|
-                                         Js.Unsafe.inject (Js.string "connection");
-                                         ws;
-                                         req;
-                                       |])));
-                         |])
+                  then (
+                    if not (is_authorized req) then (
+                      ignore
+                        (Js.Unsafe.meth_call socket "write"
+                           [|
+                             Js.Unsafe.inject
+                               (Js.string
+                                  "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+                           |]);
+                      ignore (Js.Unsafe.meth_call socket "destroy" [||]))
+                    else
+                      ignore
+                        (Js.Unsafe.meth_call wss "handleUpgrade"
+                           [|
+                             req;
+                             socket;
+                             head;
+                             Js.Unsafe.inject
+                               (Js.wrap_callback (fun ws ->
+                                    ignore
+                                      (Js.Unsafe.meth_call wss "emit"
+                                         [|
+                                           Js.Unsafe.inject (Js.string "connection");
+                                           ws;
+                                           req;
+                                         |])));
+                           |]))
                   else ignore (Js.Unsafe.meth_call socket "destroy" [||])));
          |]);
 
@@ -646,8 +822,9 @@ let main () =
            Js.Unsafe.inject
              (Js.wrap_callback (fun () ->
                   log_info
-                    (Printf.sprintf "Serving cocyrus at http://%s:%d (app: %s)"
-                       host port app_dir);
+                    (Printf.sprintf "Serving cocyrus at http://%s:%d (app: %s, auth: %s)"
+                       host port app_dir
+                       (if auth_enabled then "enabled" else "localhost-open"));
                   log_info
                     (Printf.sprintf "Data dir: %s | Automerge doc: %s" data_dir
                        doc_url)));

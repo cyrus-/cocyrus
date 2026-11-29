@@ -5,9 +5,6 @@ set -euo pipefail
 # Supports macOS (launchd LaunchAgent) and Linux (systemd --user) so cocyrus
 # automatically comes back up after every reboot.
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-
 NODE_BIN="${COCYRUS_NODE_BIN:-$(command -v node || true)}"
 if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then
   echo "Error: node not found in PATH. Install Node.js (>= 20) or set COCYRUS_NODE_BIN." >&2
@@ -116,6 +113,7 @@ Environment=COCYRUS_DATA_DIR=$DATA_DIR
 Environment=COCYRUS_APP_DIR=$APP_DIR
 Environment=COCYRUS_GIT_COMMIT_SECS=$GIT_COMMIT_SECS
 Environment=COCYRUS_GIT_PUSH_SECS=$GIT_PUSH_SECS
+EnvironmentFile=-$COCYRUS_HOME/daemon.env
 
 [Install]
 WantedBy=default.target
@@ -130,16 +128,17 @@ else
   exit 1
 fi
 
-# Verify daemon came up cleanly
-for i in 1 2 3 4 5 6 7 8 9 10; do
-  if curl -sf "http://$HOST:$PORT/api/status" >/dev/null 2>&1; then
-    echo "cocyrus daemon is live at http://$HOST:$PORT"
+# Verify daemon came up cleanly (200 open or 401 when COCYRUS_AUTH_TOKEN is enabled)
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+  CODE="$(curl -s -o /dev/null -w '%{http_code}' "http://$HOST:$PORT/api/status" 2>/dev/null || true)"
+  if [ "$CODE" = "200" ] || [ "$CODE" = "401" ]; then
+    echo "cocyrus daemon is live at http://$HOST:$PORT (HTTP $CODE)"
     echo "  Data dir: $DATA_DIR"
     echo "  App dir:  $APP_DIR"
     echo "  Logs:     $LOG_DIR/daemon.log"
     exit 0
   fi
-  sleep 0.4
+  sleep 0.5
 done
 
 echo "Warning: daemon did not respond on http://$HOST:$PORT within 4s. Check $LOG_DIR/daemon.err.log" >&2

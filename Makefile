@@ -13,7 +13,7 @@ else
 DUNE := opam exec -- dune
 endif
 
-.PHONY: sync-install vendor build release test serve daemon deploy-web deploy-local install-service uninstall-service backup-now import-snapshot import-roam clean
+.PHONY: sync-install vendor build release test serve daemon deploy-web deploy-local deploy-web-remote deploy-remote install-service uninstall-service backup-now import-snapshot import-roam clean
 
 sync-install:
 	cd sync && npm install
@@ -71,6 +71,32 @@ deploy-local: release test
 	  systemctl --user restart cocyrus.service; \
 	  echo "Restarted cocyrus.service"; \
 	fi
+
+# Fast hot-deploy UI/web changes to a remote Linux server (e.g. make deploy-web-remote REMOTE=purkinje)
+# Does NOT require OCaml on the remote host; all connected desktop & Android clients auto-reload!
+SSH_OPTS ?= -o ClearAllForwardings=yes
+deploy-web-remote: release
+	@if [ -z "$(REMOTE)" ]; then echo "Usage: make deploy-web-remote REMOTE=<ssh-host>"; exit 1; fi
+	@ssh $(SSH_OPTS) "$(REMOTE)" 'mkdir -p ~/.cocyrus/app'
+	@rsync -az -e "ssh $(SSH_OPTS)" \
+	  web/index.html web/styles.css web/cocyrus.js web/automerge_vendor.js web/automerge.wasm \
+	  web/manifest.webmanifest web/sw.js web/icon.svg web/icon-192.png web/icon-512.png \
+	  "$(REMOTE):~/.cocyrus/app/"
+	@echo "Hot-deployed web bundle to $(REMOTE):~/.cocyrus/app (all connected clients will auto-reload)"
+
+# Full deploy of tested release bundle (app + daemon) to a remote Linux server (no OCaml needed on remote!)
+deploy-remote: release test
+	@if [ -z "$(REMOTE)" ]; then echo "Usage: make deploy-remote REMOTE=<ssh-host>"; exit 1; fi
+	@ssh $(SSH_OPTS) "$(REMOTE)" 'mkdir -p ~/.cocyrus/app ~/.cocyrus/daemon ~/.cocyrus/logs'
+	@rsync -az -e "ssh $(SSH_OPTS)" \
+	  web/index.html web/styles.css web/cocyrus.js web/automerge_vendor.js web/automerge.wasm \
+	  web/manifest.webmanifest web/sw.js web/icon.svg web/icon-192.png web/icon-512.png \
+	  "$(REMOTE):~/.cocyrus/app/"
+	@rsync -az -e "ssh $(SSH_OPTS)" \
+	  sync/run_daemon.mjs sync/daemon.bc.js sync/package.json sync/package-lock.json \
+	  "$(REMOTE):~/.cocyrus/daemon/"
+	@ssh $(SSH_OPTS) "$(REMOTE)" 'cd ~/.cocyrus/daemon && if [ ! -d node_modules ] || [ package-lock.json -nt node_modules ]; then npm ci --omit=dev --silent && touch node_modules; fi && if systemctl --user is-active --quiet cocyrus.service 2>/dev/null; then systemctl --user restart cocyrus.service && echo "Restarted cocyrus.service on $(REMOTE)"; fi'
+	@echo "Deployed full cocyrus bundle to $(REMOTE):~/.cocyrus"
 
 # Deploy stable bundle and install OS auto-start service (macOS launchd / Linux systemd)
 install-service: deploy-local
