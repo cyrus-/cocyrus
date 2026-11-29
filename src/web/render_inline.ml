@@ -267,11 +267,18 @@ let render_block_display ?(show_checkbox = true) (st : State.t) dispatch
   let wrap =
     div
       ~cls:
-        (Printf.sprintf "block-display%s%s%s" heading_cls
+        (Printf.sprintf "block-display%s%s%s%s" heading_cls
            (if is_done then " is-done" else "")
-           (if is_ref then " is-live-ref" else ""))
+           (if is_ref then " is-live-ref" else "")
+           (if Syntax.is_horizontal_rule blk.content then " is-hr" else ""))
       ()
   in
+  if Syntax.is_horizontal_rule blk.content then (
+    let hr = Dom_html.document##createElement (Js.string "hr") in
+    set_classes hr "block-hr";
+    append wrap hr;
+    wrap)
+  else (
   if show_checkbox then
     (match eff_todo with
     | Some (st_todo, todo_target_id) ->
@@ -294,7 +301,7 @@ let render_block_display ?(show_checkbox = true) (st : State.t) dispatch
       append content_span
         (render_pomo_widget st dispatch blk st.doc.settings.default_pomo_minutes)));
   append wrap content_span;
-  wrap
+  wrap)
 
 (* Populate a contenteditable WYSIWYG span with rich inline formatted nodes
    annotated with [data-md] so [serialize_editable_node] round-trips losslessly. *)

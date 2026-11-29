@@ -50,7 +50,10 @@ let test_syntax () =
     (Syntax.recompose_wysiwyg parts);
   let edited = Syntax.recompose_wysiwyg { parts with body = "Refine [[Automerge Sync]] schema #cocyrus" } in
   Alcotest.(check string) "wysiwyg edit keeps TODO/#today/pomo"
-    "TODO Refine [[Automerge Sync]] schema #cocyrus #today {{pomo:25}}" edited
+    "TODO Refine [[Automerge Sync]] schema #cocyrus #today {{pomo:25}}" edited;
+  Alcotest.(check bool) "horizontal rule ---" true (Syntax.is_horizontal_rule "---");
+  Alcotest.(check bool) "horizontal rule padded" true (Syntax.is_horizontal_rule "  ----  ");
+  Alcotest.(check bool) "not horizontal rule" false (Syntax.is_horizontal_rule "--- heading")
 
 let test_outliner_ops () =
   Id.set_deterministic_seed 42;

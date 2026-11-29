@@ -1597,6 +1597,7 @@ let rec render_embedded_node (st : State.t) dispatch (opts : pane_opts)
   let eff_todo =
     if is_raw_editing then None else Render_inline.effective_todo_of_block st src
   in
+  let is_hr = edit_mode = None && Syntax.is_horizontal_rule src.content in
   let drag_handle =
     match eff_todo with
     | Some (st_todo, todo_target_id) ->
@@ -1606,8 +1607,9 @@ let rec render_embedded_node (st : State.t) dispatch (opts : pane_opts)
         let b =
           btn
             ~cls:
-              (Printf.sprintf "block-bullet-btn%s"
-                 (if has_children && src.collapsed then " has-hidden-children" else ""))
+              (Printf.sprintf "block-bullet-btn%s%s"
+                 (if has_children && src.collapsed then " has-hidden-children" else "")
+                 (if is_hr then " is-hr-bullet" else ""))
             ~title:"Drag to reorder or nest"
             ~on_click:(fun ev ->
               Dom_html.stopPropagation ev;
@@ -1983,6 +1985,7 @@ let rec render_block_node (st : State.t) dispatch (opts : pane_opts) ~depth
     if is_raw_editing || is_query then None
     else Render_inline.effective_todo_of_block st blk
   in
+  let is_hr = edit_mode = None && Syntax.is_horizontal_rule blk.content in
   let drag_handle =
     match eff_todo with
     | Some (st_todo, todo_target_id) ->
@@ -1994,9 +1997,10 @@ let rec render_block_node (st : State.t) dispatch (opts : pane_opts) ~depth
         let b =
           btn
             ~cls:
-              (Printf.sprintf "block-bullet-btn%s%s"
+              (Printf.sprintf "block-bullet-btn%s%s%s"
                  (if has_children && blk.collapsed then " has-hidden-children" else "")
-                 (if meta.heading > 0 then " is-heading-bullet" else ""))
+                 (if meta.heading > 0 then " is-heading-bullet" else "")
+                 (if is_hr then " is-hr-bullet" else ""))
             ~title:"Click to zoom · Drag to reorder or nest"
             ~on_click:(fun ev ->
               Dom_html.stopPropagation ev;

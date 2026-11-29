@@ -2815,3 +2815,34 @@ button {
   background: rgba(250, 204, 21, 0.28);
   color: #fef9c3;
 }
+
+/* Horizontal rule block ("---") rendered without bullet dot */
+.block-bullet-btn.is-hr-bullet {
+  width: 0;
+  min-width: 0;
+  margin-right: 0;
+  opacity: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.block-display.is-hr {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 16px;
+  padding: 5px 0;
+  cursor: pointer;
+}
+
+.block-hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  width: 100%;
+  margin: 0;
+  opacity: 0.9;
+}
+
+.block-display.is-hr:hover .block-hr {
+  border-top-color: var(--text-muted);
+}

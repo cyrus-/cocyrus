@@ -46,6 +46,11 @@ let drop_prefix n s =
   let len = String.length s in
   if n >= len then "" else String.sub s n (len - n)
 
+let is_horizontal_rule raw =
+  let t = String.trim raw in
+  let len = String.length t in
+  len >= 3 && String.for_all (fun c -> c = '-') t
+
 let parse_block_meta raw =
   (* First check headings: "# ", "## ", "### " *)
   let heading, rest =
