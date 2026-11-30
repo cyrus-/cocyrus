@@ -205,6 +205,8 @@ let hydrate_in_change d (doc : Doc.t) =
     (Js.Unsafe.get raw (Js.string "schema_version"));
   Js.Unsafe.set d (Js.string "settings")
     (Js.Unsafe.get raw (Js.string "settings"));
+  Js.Unsafe.set d (Js.string "pomo")
+    (Js.Unsafe.get raw (Js.string "pomo"));
   Js.Unsafe.set d (Js.string "pages") (Js.Unsafe.get raw (Js.string "pages"));
   Js.Unsafe.set d (Js.string "blocks") (Js.Unsafe.get raw (Js.string "blocks"))
 
@@ -229,6 +231,15 @@ let commit_block_content_update ~(block_id : string) ~(content : string)
   in
   ignore (Js.Unsafe.meth_call h "change" [| Js.Unsafe.inject cb |])
 
+(* O(1) fast path for synced Pomodoro timer state transitions (play/pause/reset/etc.) *)
+let commit_pomo_update ~(pomo : Doc.pomo_state) (h : doc_handle) =
+  let raw_pomo = json_parse (Yojson.Safe.to_string (Codec.json_of_pomo_state pomo)) in
+  let cb =
+    Js.wrap_callback (fun d ->
+        Js.Unsafe.set d (Js.string "pomo") raw_pomo)
+  in
+  ignore (Js.Unsafe.meth_call h "change" [| Js.Unsafe.inject cb |])
+
 (* Apply fine-grained CRDT mutations from [prev] -> [next] inside one atomic
    Automerge change transaction. *)
 let commit_doc_diff ~(prev : Doc.t) ~(next : Doc.t) (h : doc_handle) =
@@ -242,7 +253,7 @@ let commit_doc_diff ~(prev : Doc.t) ~(next : Doc.t) (h : doc_handle) =
           if not (Js.Optdef.test pages_js && Js.Optdef.test blocks_js) then
             hydrate_in_change d next
           else (
-            (* 1. Schema version & settings *)
+            (* 1. Schema version, settings & synced Pomodoro timer *)
             if prev.schema_version <> next.schema_version then
               Js.Unsafe.set d (Js.string "schema_version")
                 (Js.Unsafe.inject next.schema_version);
@@ -250,6 +261,10 @@ let commit_doc_diff ~(prev : Doc.t) ~(next : Doc.t) (h : doc_handle) =
               Js.Unsafe.set d (Js.string "settings")
                 (json_parse
                    (Yojson.Safe.to_string (Codec.json_of_settings next.settings)));
+            if prev.pomo <> next.pomo then
+              Js.Unsafe.set d (Js.string "pomo")
+                (json_parse
+                   (Yojson.Safe.to_string (Codec.json_of_pomo_state next.pomo)));
 
             (* 2. Pages diff — short-circuit unchanged bindings before touching JS Proxy *)
             if prev.pages != next.pages then (

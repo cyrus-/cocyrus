@@ -125,6 +125,76 @@ let settings_of_json = function
       }
   | _ -> default_settings
 
+let json_of_pomo_mode = function
+  | Focus -> `String "focus"
+  | Short_break -> `String "short_break"
+  | Long_break -> `String "long_break"
+
+let pomo_mode_of_json = function
+  | `String "short_break" -> Short_break
+  | `String "long_break" -> Long_break
+  | _ -> Focus
+
+let json_of_pomo_state (p : pomo_state) : Yojson.Safe.t =
+  let rem_assoc =
+    List.map (fun (bid, secs) -> (bid, `Int secs)) p.block_remaining
+  in
+  `Assoc
+    [
+      ( "active_block_id",
+        match p.active_block_id with Some id -> `String id | None -> `Null );
+      ("mode", json_of_pomo_mode p.mode);
+      ("total_secs", `Int p.total_secs);
+      ("remaining_secs", `Int p.remaining_secs);
+      ("running", `Bool p.running);
+      ("started_at_ms", `Float p.started_at_ms);
+      ("block_remaining", `Assoc rem_assoc);
+      ("session_id", `String p.session_id);
+      ("last_completed_session_id", `String p.last_completed_session_id);
+      ("updated_at", `Float p.updated_at);
+    ]
+
+let pomo_state_of_json ~(settings : settings) = function
+  | `Assoc fields ->
+      let d = default_pomo_of_settings settings in
+      let active_block_id =
+        match List.assoc_opt "active_block_id" fields with
+        | Some (`String s) when s <> "" -> Some s
+        | _ -> None
+      in
+      let mode =
+        match List.assoc_opt "mode" fields with
+        | Some m -> pomo_mode_of_json m
+        | None -> d.mode
+      in
+      let block_remaining =
+        match List.assoc_opt "block_remaining" fields with
+        | Some (`Assoc kvs) ->
+            List.filter_map
+              (fun (k, v) ->
+                match v with
+                | `Int n when n > 0 -> Some (k, n)
+                | `Float f when f > 0.0 -> Some (k, int_of_float f)
+                | _ -> None)
+              kvs
+            |> List.sort (fun (a, _) (b, _) -> String.compare a b)
+        | _ -> []
+      in
+      {
+        active_block_id;
+        mode;
+        total_secs = max 1 (int_field fields "total_secs" d.total_secs);
+        remaining_secs = max 0 (int_field fields "remaining_secs" d.remaining_secs);
+        running = bool_field fields "running" d.running;
+        started_at_ms = float_field fields "started_at_ms" d.started_at_ms;
+        block_remaining;
+        session_id = string_field fields "session_id" "";
+        last_completed_session_id =
+          string_field fields "last_completed_session_id" "";
+        updated_at = float_field fields "updated_at" 0.0;
+      }
+  | _ -> default_pomo_of_settings settings
+
 let to_json (doc : t) : Yojson.Safe.t =
   let pages_json =
     StringMap.fold
@@ -140,6 +210,7 @@ let to_json (doc : t) : Yojson.Safe.t =
     [
       ("schema_version", `Int doc.schema_version);
       ("settings", json_of_settings doc.settings);
+      ("pomo", json_of_pomo_state doc.pomo);
       ("pages", `Assoc pages_json);
       ("blocks", `Assoc blocks_json);
     ]
@@ -152,6 +223,11 @@ let of_json (json : Yojson.Safe.t) : (t, string) result =
         match List.assoc_opt "settings" fields with
         | Some s -> settings_of_json s
         | None -> default_settings
+      in
+      let pomo =
+        match List.assoc_opt "pomo" fields with
+        | Some p -> pomo_state_of_json ~settings p
+        | None -> default_pomo_of_settings settings
       in
       let pages =
         match List.assoc_opt "pages" fields with
@@ -175,7 +251,7 @@ let of_json (json : Yojson.Safe.t) : (t, string) result =
               StringMap.empty kvs
         | _ -> StringMap.empty
       in
-      Ok { pages; blocks; settings; schema_version }
+      Ok { pages; blocks; settings; pomo; schema_version }
   | _ -> Error "Expected JSON object at root"
 
 let to_string doc = Yojson.Safe.to_string (to_json doc)

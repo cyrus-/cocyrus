@@ -589,6 +589,7 @@ let import_yojson ?(config = default_config) ?(now = 1795950000000.0)
           pages = !pages_map;
           blocks = !blocks_map;
           settings;
+          pomo = default_pomo_of_settings settings;
           schema_version = 1;
         }
       in

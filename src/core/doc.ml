@@ -45,10 +45,31 @@ type settings = {
   long_break_minutes : int;
 }
 
+type pomo_mode =
+  | Focus
+  | Short_break
+  | Long_break
+
+type pomo_state = {
+  active_block_id : block_id option;
+  mode : pomo_mode;
+  total_secs : int;
+  (* Remaining seconds at [started_at_ms] when [running = true],
+     or exact paused remaining seconds when [running = false]. *)
+  remaining_secs : int;
+  running : bool;
+  started_at_ms : float;
+  block_remaining : (block_id * int) list;
+  session_id : string;
+  last_completed_session_id : string;
+  updated_at : float;
+}
+
 type t = {
   pages : page StringMap.t;
   blocks : block StringMap.t;
   settings : settings;
+  pomo : pomo_state;
   schema_version : int;
 }
 
@@ -65,11 +86,38 @@ let default_settings =
     long_break_minutes = 15;
   }
 
+let default_pomo_of_settings (s : settings) : pomo_state =
+  let secs = max 1 s.default_pomo_minutes * 60 in
+  {
+    active_block_id = None;
+    mode = Focus;
+    total_secs = secs;
+    remaining_secs = secs;
+    running = false;
+    started_at_ms = 0.0;
+    block_remaining = [];
+    session_id = "";
+    last_completed_session_id = "";
+    updated_at = 0.0;
+  }
+
+let default_pomo = default_pomo_of_settings default_settings
+
+let effective_pomo_remaining ~now_ms (p : pomo_state) : int =
+  if not p.running then max 0 p.remaining_secs
+  else
+    let elapsed =
+      if p.started_at_ms <= 0.0 then 0
+      else max 0 (int_of_float (Float.floor ((now_ms -. p.started_at_ms) /. 1000.0)))
+    in
+    max 0 (p.remaining_secs - elapsed)
+
 let empty =
   {
     pages = StringMap.empty;
     blocks = StringMap.empty;
     settings = default_settings;
+    pomo = default_pomo;
     schema_version = 1;
   }
 

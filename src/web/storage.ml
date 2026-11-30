@@ -114,6 +114,21 @@ let save_block_edit_debounced ~(block_id : Doc.block_id) (doc : Doc.t) =
          (Js.wrap_callback (fun () -> flush_pending_save ()))
          (Js.number_of_float 250.0))
 
+let save_pomo_only (doc : Doc.t) =
+  flush_pending_save ();
+  match (!current_mode, !active_handle) with
+  | (Prod_synced | Prod_offline _), Some h ->
+      let prev = Option.value !last_synced_doc ~default:Doc.empty in
+      if doc.pomo <> prev.pomo then (
+        is_local_commit := true;
+        Fun.protect
+          ~finally:(fun () -> is_local_commit := false)
+          (fun () ->
+            Automerge_ffi.commit_pomo_update ~pomo:doc.pomo h;
+            last_synced_doc := Some doc))
+  | (Prod_connecting | Prod_auth_required), _ -> ()
+  | Dev_local, _ | _, None -> save_local_storage_doc doc
+
 let save_doc (doc : Doc.t) =
   flush_pending_save ();
   match (!current_mode, !active_handle) with

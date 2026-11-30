@@ -277,9 +277,31 @@ let test_queries () =
 
 let test_codec_roundtrip () =
   Id.set_deterministic_seed 7;
-  let now = 1700000000.0 in
+  let now = 1700000000000.0 in
   let today = Date.make ~year:2026 ~month:11 ~day:28 in
   let doc = Seed.create_initial_doc ~today ~now in
+  let pomo : Doc.pomo_state =
+    {
+      active_block_id = Some "b_focus_1";
+      mode = Doc.Focus;
+      total_secs = 1500;
+      remaining_secs = 900;
+      running = true;
+      started_at_ms = now;
+      block_remaining = [ ("b_other", 420) ];
+      session_id = "sess_1";
+      last_completed_session_id = "sess_0";
+      updated_at = now;
+    }
+  in
+  let doc = { doc with pomo } in
+  Alcotest.(check int) "wall-clock remaining after 65.4s" 835
+    (Doc.effective_pomo_remaining ~now_ms:(now +. 65400.0) pomo);
+  Alcotest.(check int) "wall-clock clamps at 0" 0
+    (Doc.effective_pomo_remaining ~now_ms:(now +. 9999000.0) pomo);
+  Alcotest.(check int) "paused remaining ignores wall-clock" 900
+    (Doc.effective_pomo_remaining ~now_ms:(now +. 9999000.0)
+       { pomo with running = false });
   let serialized = Codec.to_string doc in
   match Codec.of_string serialized with
   | Error e -> Alcotest.fail ("Codec decode failed: " ^ e)
@@ -291,7 +313,17 @@ let test_codec_roundtrip () =
         (Doc.StringMap.cardinal doc.blocks)
         (Doc.StringMap.cardinal doc2.blocks);
       Alcotest.(check string) "todos page setting matches"
-        doc.settings.backlog_page_id doc2.settings.backlog_page_id
+        doc.settings.backlog_page_id doc2.settings.backlog_page_id;
+      Alcotest.(check (option string)) "synced pomo active_block_id roundtrips"
+        (Some "b_focus_1") doc2.pomo.active_block_id;
+      Alcotest.(check bool) "synced pomo running roundtrips"
+        true doc2.pomo.running;
+      Alcotest.(check int) "synced pomo remaining_secs roundtrips"
+        900 doc2.pomo.remaining_secs;
+      Alcotest.(check string) "synced pomo session_id roundtrips"
+        "sess_1" doc2.pomo.session_id;
+      Alcotest.(check (list (pair string int))) "synced block_remaining roundtrips"
+        [ ("b_other", 420) ] doc2.pomo.block_remaining
 
 let test_markdown_sync () =
   Id.set_deterministic_seed 42;

@@ -44,7 +44,7 @@ type block_selection = {
   block_ids : Doc.block_id list;
 }
 
-type pomo_mode =
+type pomo_mode = Doc.pomo_mode =
   | Focus
   | Short_break
   | Long_break
@@ -55,6 +55,10 @@ type pomo_runtime = {
   mutable total_secs : int;
   mutable remaining_secs : int;
   mutable running : bool;
+  mutable started_at_ms : float;
+  mutable session_id : string;
+  mutable last_completed_session_id : string;
+  mutable last_chimed_session_id : string;
   mutable muted : bool;
   block_remaining : (Doc.block_id, int) Hashtbl.t;
   mutable completed_banner : string option;
@@ -301,16 +305,23 @@ let init ?(loading = false) ~(doc : Doc.t) ~prefs ~today =
   in
   let pomo =
     {
-      active_block_id = None;
-      mode = Focus;
-      total_secs = doc.settings.default_pomo_minutes * 60;
-      remaining_secs = doc.settings.default_pomo_minutes * 60;
-      running = false;
+      active_block_id = doc.pomo.active_block_id;
+      mode = doc.pomo.mode;
+      total_secs = doc.pomo.total_secs;
+      remaining_secs = Doc.effective_pomo_remaining ~now_ms:now doc.pomo;
+      running = doc.pomo.running;
+      started_at_ms = doc.pomo.started_at_ms;
+      session_id = doc.pomo.session_id;
+      last_completed_session_id = doc.pomo.last_completed_session_id;
+      last_chimed_session_id = doc.pomo.last_completed_session_id;
       muted = prefs.Storage.muted;
       block_remaining = Hashtbl.create 16;
       completed_banner = None;
     }
   in
+  List.iter
+    (fun (bid, rem) -> Hashtbl.replace pomo.block_remaining bid rem)
+    doc.pomo.block_remaining;
   {
     doc;
     undo_stack = [];
@@ -362,6 +373,66 @@ let persist_prefs st =
       left_open = st.left_open;
       muted = st.pomo.muted;
     }
+
+let snapshot_pomo_to_doc ~now (st : t) : Doc.pomo_state =
+  let p = st.pomo in
+  let block_remaining =
+    Hashtbl.fold
+      (fun bid rem acc -> if rem > 0 then (bid, rem) :: acc else acc)
+      p.block_remaining []
+    |> List.sort (fun (a, _) (b, _) -> String.compare a b)
+  in
+  (* Store remaining_secs anchored at [now] whenever running, so any client
+     computing [remaining_secs - floor((now' - started_at_ms)/1000)] stays
+     perfectly in sync without per-second writes! *)
+  let anchored_rem, anchored_start =
+    if p.running then (max 0 p.remaining_secs, p.started_at_ms)
+    else (max 0 p.remaining_secs, 0.0)
+  in
+  {
+    Doc.active_block_id = p.active_block_id;
+    mode = p.mode;
+    total_secs = max 1 p.total_secs;
+    remaining_secs = anchored_rem;
+    running = p.running;
+    started_at_ms = anchored_start;
+    block_remaining;
+    session_id = p.session_id;
+    last_completed_session_id = p.last_completed_session_id;
+    updated_at = now;
+  }
+
+(* Apply synced [st.doc.pomo] into live [st.pomo]. Returns [Some prev_mode] if
+   another device just finished the session we were tracking so this client can
+   play its local chime & show the completion banner once. *)
+let sync_pomo_from_doc ~now ~initial (st : t) : pomo_mode option =
+  let dp = st.doc.pomo in
+  let p = st.pomo in
+  let prev_mode = p.mode in
+  let prev_running = p.running in
+  let prev_sid = p.session_id in
+  let remote_completed =
+    (not initial) && dp.last_completed_session_id <> ""
+    && dp.last_completed_session_id <> p.last_chimed_session_id
+    && (prev_running
+        || (prev_sid <> "" && prev_sid = dp.last_completed_session_id))
+  in
+  p.active_block_id <- dp.active_block_id;
+  p.mode <- dp.mode;
+  p.total_secs <- dp.total_secs;
+  p.running <- dp.running;
+  p.started_at_ms <- dp.started_at_ms;
+  p.remaining_secs <- Doc.effective_pomo_remaining ~now_ms:now dp;
+  p.session_id <- dp.session_id;
+  p.last_completed_session_id <- dp.last_completed_session_id;
+  if initial || remote_completed then
+    p.last_chimed_session_id <- dp.last_completed_session_id;
+  if dp.running then p.completed_banner <- None;
+  Hashtbl.clear p.block_remaining;
+  List.iter
+    (fun (bid, rem) -> Hashtbl.replace p.block_remaining bid rem)
+    dp.block_remaining;
+  if remote_completed then Some prev_mode else None
 
 let block_pomo_display_secs st (blk : Doc.block) default_mins =
   match st.pomo.active_block_id with

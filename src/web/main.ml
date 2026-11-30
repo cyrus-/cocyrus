@@ -301,17 +301,26 @@ let sync_pomo_duration_if_changed (st : State.t) ~block_id ~old_content
   let old_mins = Syntax.extract_pomo_minutes old_content in
   let new_mins = Syntax.extract_pomo_minutes new_content in
   if old_mins <> new_mins then (
+    let now = now_ms () in
+    let had_stashed = Hashtbl.mem st.pomo.block_remaining block_id in
     Hashtbl.remove st.pomo.block_remaining block_id;
-    match (st.pomo.active_block_id, st.pomo.mode) with
-    | Some aid, State.Focus when aid = block_id ->
-        let mins =
-          Option.value new_mins ~default:st.doc.settings.default_pomo_minutes
-        in
-        let secs = max 1 mins * 60 in
-        st.pomo.total_secs <- secs;
-        st.pomo.remaining_secs <- secs;
-        Pomo_bar.update_live_tick_dom st
-    | _ -> ())
+    let changed_active =
+      match (st.pomo.active_block_id, st.pomo.mode) with
+      | Some aid, State.Focus when aid = block_id ->
+          let mins =
+            Option.value new_mins ~default:st.doc.settings.default_pomo_minutes
+          in
+          let secs = max 1 mins * 60 in
+          st.pomo.total_secs <- secs;
+          st.pomo.remaining_secs <- secs;
+          if st.pomo.running then st.pomo.started_at_ms <- now;
+          Pomo_bar.update_live_tick_dom st;
+          true
+      | _ -> false
+    in
+    if had_stashed || changed_active then (
+      st.doc <- { st.doc with pomo = State.snapshot_pomo_to_doc ~now st };
+      Storage.save_pomo_only st.doc))
 
 let boot () =
   let today = today_date () in
@@ -630,29 +639,48 @@ let boot () =
     Storage.save_doc st.doc;
     render_all ()
 
-  and pause_and_stash_current_pomo () =
+  and refresh_running_remaining ~now () =
+    if st.pomo.running then
+      st.pomo.remaining_secs <-
+        Doc.effective_pomo_remaining ~now_ms:now st.doc.pomo
+
+  and persist_pomo_change ~now () =
+    st.doc <- { st.doc with pomo = State.snapshot_pomo_to_doc ~now st };
+    Storage.save_pomo_only st.doc
+
+  and pause_and_stash_current_pomo ~now () =
+    refresh_running_remaining ~now ();
+    st.pomo.running <- false;
+    st.pomo.started_at_ms <- 0.0;
     match st.pomo.active_block_id with
     | Some prev_id when st.pomo.mode = State.Focus ->
-        Hashtbl.replace st.pomo.block_remaining prev_id st.pomo.remaining_secs;
-        st.pomo.running <- false
-    | _ -> st.pomo.running <- false
+        Hashtbl.replace st.pomo.block_remaining prev_id st.pomo.remaining_secs
+    | _ -> ()
 
   and complete_pomo_session ~check_todo =
+    let now = now_ms () in
     let p = st.pomo in
+    let completed_sid =
+      if p.session_id <> "" then p.session_id else Id.fresh ~prefix:"p" ()
+    in
     p.running <- false;
+    p.started_at_ms <- 0.0;
+    p.session_id <- "";
+    p.last_completed_session_id <- completed_sid;
+    p.last_chimed_session_id <- completed_sid;
     match p.mode with
     | State.Focus ->
-        let now = now_ms () in
         let completed_label = State.active_pomo_label st in
         (match p.active_block_id with
         | Some bid ->
             State.push_undo st;
             st.doc <- Ops.increment_pomo_done ~now st.doc bid;
             if check_todo then st.doc <- Ops.set_todo_done ~now st.doc bid;
-            Hashtbl.remove p.block_remaining bid;
-            Storage.save_doc st.doc
+            Hashtbl.remove p.block_remaining bid
         | None -> ());
         p.remaining_secs <- p.total_secs;
+        st.doc <- { st.doc with pomo = State.snapshot_pomo_to_doc ~now st };
+        Storage.save_doc st.doc;
         p.completed_banner <-
           Some (Printf.sprintf "Pomodoro complete · %s" completed_label);
         if not p.muted then Audio.play_focus_complete ();
@@ -663,6 +691,7 @@ let boot () =
         let mins = st.doc.settings.default_pomo_minutes in
         p.total_secs <- mins * 60;
         p.remaining_secs <- mins * 60;
+        persist_pomo_change ~now ();
         render_all ();
         show_toast "Break complete — ready for next focus session!"
 
@@ -1416,10 +1445,18 @@ let boot () =
         let p = st.pomo in
         p.completed_banner <- None;
         if p.active_block_id = Some block_id && p.mode = State.Focus then (
-          p.running <- not p.running;
+          if p.running then (
+            refresh_running_remaining ~now ();
+            p.running <- false;
+            p.started_at_ms <- 0.0)
+          else (
+            if p.session_id = "" then p.session_id <- Id.fresh ~prefix:"p" ();
+            p.running <- true;
+            p.started_at_ms <- now);
+          persist_pomo_change ~now ();
           render_all ())
         else (
-          pause_and_stash_current_pomo ();
+          pause_and_stash_current_pomo ~now ();
           p.active_block_id <- Some block_id;
           p.mode <- State.Focus;
           let total = max 1 minutes * 60 in
@@ -1430,25 +1467,42 @@ let boot () =
             | _ -> total
           in
           p.remaining_secs <- rem;
+          p.session_id <- Id.fresh ~prefix:"p" ();
           p.running <- true;
+          p.started_at_ms <- now;
+          persist_pomo_change ~now ();
           render_all ())
     | State.Pomo_start_free minutes ->
         let p = st.pomo in
-        pause_and_stash_current_pomo ();
+        pause_and_stash_current_pomo ~now ();
         p.completed_banner <- None;
         p.active_block_id <- None;
         p.mode <- State.Focus;
         p.total_secs <- minutes * 60;
         p.remaining_secs <- minutes * 60;
+        p.session_id <- Id.fresh ~prefix:"p" ();
         p.running <- true;
+        p.started_at_ms <- now;
+        persist_pomo_change ~now ();
         render_all ()
     | State.Pomo_play_pause ->
-        st.pomo.completed_banner <- None;
-        st.pomo.running <- not st.pomo.running;
+        let p = st.pomo in
+        p.completed_banner <- None;
+        if p.running then (
+          refresh_running_remaining ~now ();
+          p.running <- false;
+          p.started_at_ms <- 0.0)
+        else (
+          if p.session_id = "" then p.session_id <- Id.fresh ~prefix:"p" ();
+          p.running <- true;
+          p.started_at_ms <- now);
+        persist_pomo_change ~now ();
         render_all ()
     | State.Pomo_reset ->
         let p = st.pomo in
         p.running <- false;
+        p.started_at_ms <- 0.0;
+        p.session_id <- "";
         let secs =
           match p.mode with
           | State.Short_break -> st.doc.settings.short_break_minutes * 60
@@ -1470,16 +1524,25 @@ let boot () =
         in
         p.total_secs <- secs;
         p.remaining_secs <- secs;
+        persist_pomo_change ~now ();
         render_all ()
     | State.Pomo_add_five ->
-        st.pomo.total_secs <- st.pomo.total_secs + 300;
-        st.pomo.remaining_secs <- st.pomo.remaining_secs + 300;
+        let p = st.pomo in
+        if p.running then (
+          refresh_running_remaining ~now ();
+          p.started_at_ms <- now);
+        p.total_secs <- p.total_secs + 300;
+        p.remaining_secs <- p.remaining_secs + 300;
+        persist_pomo_change ~now ();
         render_all ()
     | State.Pomo_switch_mode mode ->
         let p = st.pomo in
-        if p.mode = State.Focus then pause_and_stash_current_pomo ()
-        else p.running <- false;
+        if p.mode = State.Focus then pause_and_stash_current_pomo ~now ()
+        else (
+          p.running <- false;
+          p.started_at_ms <- 0.0);
         p.completed_banner <- None;
+        p.session_id <- "";
         p.mode <- mode;
         let mins =
           match mode with
@@ -1498,16 +1561,19 @@ let boot () =
         in
         p.total_secs <- mins * 60;
         p.remaining_secs <- mins * 60;
+        persist_pomo_change ~now ();
         render_all ()
     | State.Pomo_finish_now { check_todo } -> complete_pomo_session ~check_todo
     | State.Pomo_dismiss ->
-        pause_and_stash_current_pomo ();
+        pause_and_stash_current_pomo ~now ();
         st.pomo.active_block_id <- None;
         st.pomo.mode <- State.Focus;
         let mins = st.doc.settings.default_pomo_minutes in
         st.pomo.total_secs <- mins * 60;
         st.pomo.remaining_secs <- mins * 60;
+        st.pomo.session_id <- "";
         st.pomo.completed_banner <- None;
+        persist_pomo_change ~now ();
         render_all ()
     | State.Pomo_toggle_mute ->
         st.pomo.muted <- not st.pomo.muted;
@@ -1641,7 +1707,7 @@ let boot () =
             let old_doc = st.doc in
             st.redo_stack <- st.doc :: st.redo_stack;
             st.undo_stack <- rest;
-            st.doc <- prev;
+            st.doc <- { prev with pomo = old_doc.pomo };
             (match st.pomo.active_block_id with
             | Some aid ->
                 let old_c =
@@ -1672,7 +1738,7 @@ let boot () =
             let old_doc = st.doc in
             st.undo_stack <- st.doc :: st.undo_stack;
             st.redo_stack <- rest;
-            st.doc <- next;
+            st.doc <- { next with pomo = old_doc.pomo };
             (match st.pomo.active_block_id with
             | Some aid ->
                 let old_c =
@@ -1770,6 +1836,11 @@ let boot () =
                   in
                   Some { f with caret })
         in
+        let was_loading = st.is_loading in
+        let prev_doc = st.doc in
+        let prev_pomo_block = st.pomo.active_block_id in
+        let prev_pomo_running = st.pomo.running in
+        let prev_pomo_mode = st.pomo.mode in
         let synced_doc, created_today =
           let today_pid = State.current_today_page_id st in
           if Option.is_some (Doc.get_page remote_doc today_pid) then
@@ -1778,7 +1849,27 @@ let boot () =
             let d, _ = Ops.ensure_daily_page ~now:(now_ms ()) remote_doc st.today in
             (d, true)
         in
+        let pomo_only_change =
+          (not was_loading) && (not created_today)
+          && prev_doc.pages = synced_doc.pages
+          && prev_doc.blocks = synced_doc.blocks
+          && prev_doc.settings = synced_doc.settings
+          && prev_doc.pomo <> synced_doc.pomo
+        in
         st.doc <- synced_doc;
+        let remote_completed_mode =
+          State.sync_pomo_from_doc ~now:(now_ms ()) ~initial:was_loading st
+        in
+        (match remote_completed_mode with
+        | Some State.Focus ->
+            let lbl = State.active_pomo_label st in
+            st.pomo.completed_banner <-
+              Some (Printf.sprintf "Pomodoro complete · %s" lbl);
+            if not st.pomo.muted then Audio.play_focus_complete ()
+        | Some (State.Short_break | State.Long_break) ->
+            if not st.pomo.muted then Audio.play_break_complete ();
+            show_toast "Break complete — ready for next focus session!"
+        | None -> ());
         (* Ensure active views still point to valid pages *)
         (match st.main_view with
         | State.Page_view { page_id; zoom_block_id } ->
@@ -1812,7 +1903,15 @@ let boot () =
           st.is_loading <- false;
           Storage.clear_local_doc_cache ());
         if created_today then Storage.save_doc st.doc;
-        render_all ()
+        let active_or_running_changed =
+          prev_pomo_block <> st.pomo.active_block_id
+          || prev_pomo_running <> st.pomo.running
+          || prev_pomo_mode <> st.pomo.mode
+        in
+        if pomo_only_change && not active_or_running_changed then (
+          render_topbar ();
+          Pomo_bar.update_live_tick_dom st)
+        else render_all ()
     | State.Sync_status_changed mode ->
         st.sync_status <- mode;
         if mode = Storage.Prod_auth_required then (
@@ -1837,6 +1936,7 @@ let boot () =
                     d
                 in
                 st.doc <- dev_doc;
+                ignore (State.sync_pomo_from_doc ~now ~initial:true st);
                 st.main_view <-
                   State.Page_view { page_id = today_page.id; zoom_block_id = None };
                 st.right_tabs <- [ todos_id ];
@@ -2014,15 +2114,18 @@ let boot () =
             else Js._true))
        Js._false);
 
-  (* 1-second Pomodoro ticker (zero outliner re-renders while ticking!) *)
+  (* Wall-clock synced 1-second Pomodoro ticker (zero outliner re-renders while ticking,
+     and exact catch-up when waking a backgrounded tab or phone screen!). *)
+  let tick_pomo () =
+    if st.pomo.running then (
+      let rem = Doc.effective_pomo_remaining ~now_ms:(now_ms ()) st.doc.pomo in
+      st.pomo.remaining_secs <- rem;
+      if rem <= 0 then complete_pomo_session ~check_todo:false
+      else Pomo_bar.update_live_tick_dom st)
+  in
   ignore
     (win##setInterval
-       (Js.wrap_callback (fun () ->
-            if st.pomo.running then (
-              st.pomo.remaining_secs <- st.pomo.remaining_secs - 1;
-              if st.pomo.remaining_secs <= 0 then
-                complete_pomo_session ~check_todo:false
-              else Pomo_bar.update_live_tick_dom st)))
+       (Js.wrap_callback (fun () -> tick_pomo ()))
        (Js.number_of_float 1000.0));
 
   (* Keep mobile keyboard accessory toolbar anchored right above Android soft keyboard *)
@@ -2072,7 +2175,8 @@ let boot () =
             let hidden : bool =
               Js.to_bool (Js.Unsafe.get doc (Js.string "hidden"))
             in
-            if hidden then Storage.flush_pending_save ();
+            if hidden then Storage.flush_pending_save ()
+            else tick_pomo ();
             Js._true))
        Js._false);
 

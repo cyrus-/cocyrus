@@ -315,45 +315,55 @@ let main () =
     match Automerge_ffi.doc_of_handle h with
     | None -> ()
     | Some doc ->
+        let prev = !last_doc in
+        let content_unchanged =
+          (not force_backup)
+          && (not (Doc.StringMap.is_empty prev.pages))
+          && prev.pages = doc.pages
+          && prev.blocks = doc.blocks
+          && prev.settings = doc.settings
+          && exists_sync snapshot_path
+        in
         last_doc := doc;
         last_sync_at := now_ms ();
-        (* Atomic snapshot.json *)
-        write_file_atomic_utf8 snapshot_path (Codec.to_pretty_string doc ^ "\n");
-        (* Export clean Markdown mirror, writing only changed pages *)
-        let exported = Markdown.export_all_pages doc in
-        let current_rels = Hashtbl.create 32 in
-        let now = now_ms () in
-        List.iter
-          (fun (rel, md) ->
-            Hashtbl.replace current_rels rel ();
-            let full = path_join [ pages_dir; rel ] in
-            let changed =
-              match Hashtbl.find_opt last_written_md rel with
-              | Some prev -> prev <> md || not (exists_sync full)
-              | None -> (
-                  match read_file_utf8 full with
-                  | Some disk -> disk <> md
-                  | None -> true)
-            in
-            if changed then (
-              Hashtbl.replace last_written_md rel md;
-              Hashtbl.replace suppress_watch_until rel (now +. 1200.0);
-              write_file_atomic_utf8 full md)
-            else Hashtbl.replace last_written_md rel md)
-          exported;
-        (* Remove stale mirrored files for deleted pages *)
-        let to_remove = ref [] in
-        Hashtbl.iter
-          (fun rel _ ->
-            if not (Hashtbl.mem current_rels rel) then to_remove := rel :: !to_remove)
-          last_written_md;
-        List.iter
-          (fun rel ->
-            Hashtbl.remove last_written_md rel;
-            unlink_if_exists (path_join [ pages_dir; rel ]))
-          !to_remove;
-        write_daily_backup h doc ~force:force_backup;
-        dirty_for_git := true
+        if not content_unchanged then (
+          (* Atomic snapshot.json *)
+          write_file_atomic_utf8 snapshot_path (Codec.to_pretty_string doc ^ "\n");
+          (* Export clean Markdown mirror, writing only changed pages *)
+          let exported = Markdown.export_all_pages doc in
+          let current_rels = Hashtbl.create 32 in
+          let now = now_ms () in
+          List.iter
+            (fun (rel, md) ->
+              Hashtbl.replace current_rels rel ();
+              let full = path_join [ pages_dir; rel ] in
+              let changed =
+                match Hashtbl.find_opt last_written_md rel with
+                | Some prev_md -> prev_md <> md || not (exists_sync full)
+                | None -> (
+                    match read_file_utf8 full with
+                    | Some disk -> disk <> md
+                    | None -> true)
+              in
+              if changed then (
+                Hashtbl.replace last_written_md rel md;
+                Hashtbl.replace suppress_watch_until rel (now +. 1200.0);
+                write_file_atomic_utf8 full md)
+              else Hashtbl.replace last_written_md rel md)
+            exported;
+          (* Remove stale mirrored files for deleted pages *)
+          let to_remove = ref [] in
+          Hashtbl.iter
+            (fun rel _ ->
+              if not (Hashtbl.mem current_rels rel) then to_remove := rel :: !to_remove)
+            last_written_md;
+          List.iter
+            (fun rel ->
+              Hashtbl.remove last_written_md rel;
+              unlink_if_exists (path_join [ pages_dir; rel ]))
+            !to_remove;
+          write_daily_backup h doc ~force:force_backup;
+          dirty_for_git := true)
   in
 
   let schedule_flush (h : Automerge_ffi.doc_handle) =
