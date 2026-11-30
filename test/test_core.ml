@@ -202,6 +202,21 @@ let test_outliner_ops () =
   let doc, below2 = Ops.insert_or_focus_after_block ~now doc parent_item in
   Alcotest.(check (option string)) "second call reuses existing empty sibling"
     (Some below1_id) below2;
+
+  (* apply_template preserves collapsed state of template blocks *)
+  let tmpl_id = doc.settings.daily_template_id in
+  let tmpl_page = Option.get (Doc.get_page doc tmpl_id) in
+  let first_tmpl_bid = List.hd tmpl_page.children in
+  let doc = Ops.toggle_collapse doc first_tmpl_bid in
+  let doc, next_day =
+    Ops.ensure_daily_page ~now doc (Date.next_day today)
+  in
+  let doc, first_cloned =
+    Ops.apply_template ~now doc ~template_id:tmpl_id ~target_page_id:next_day.id
+  in
+  let cloned_blk = Option.get (Doc.get_block doc (Option.get first_cloned)) in
+  Alcotest.(check bool) "apply_template preserves collapsed state" true
+    cloned_blk.collapsed;
   ignore doc
 
 let test_queries () =

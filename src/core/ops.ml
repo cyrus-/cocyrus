@@ -91,7 +91,7 @@ let clone_blocks ~now doc src_ids =
     | Some src ->
         let acc_doc, new_children = clone_list acc_doc src.children in
         let fresh_blk =
-          make_block ~now ~collapsed:false ~pomo_done:0 ~children:new_children
+          make_block ~now ~collapsed:src.collapsed ~pomo_done:0 ~children:new_children
             src.content
         in
         (put_block acc_doc fresh_blk, Some fresh_blk.id)
