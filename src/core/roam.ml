@@ -579,7 +579,7 @@ let import_yojson ?(config = default_config) ?(now = 1795950000000.0)
       let settings =
         {
           default_settings with
-          auto_apply_daily_template = true;
+          auto_apply_daily_template = false;
           daily_template_id = tmpl_page.id;
           backlog_page_id = todos_page.id;
         }

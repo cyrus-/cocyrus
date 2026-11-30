@@ -63,7 +63,7 @@ let render_progress_ring (p : State.pomo_runtime) =
 
 let render (st : State.t) dispatch =
   let today_stats =
-    Query.page_stats st.doc ~today:st.today (State.current_today_page_id st)
+    Query.page_stats st.doc ~today:st.today (State.current_daily_page_id st)
   in
   let p = st.pomo in
   let is_engaged =

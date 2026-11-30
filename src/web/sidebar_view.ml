@@ -104,7 +104,7 @@ let render_left_rail (st : State.t) dispatch =
     let today_btn =
       btn
         ~cls:(Printf.sprintf "rail-item%s" (if is_today_active then " is-active" else ""))
-        ~on_click:(fun _ -> dispatch (State.Open_daily st.today))
+        ~on_click:(fun _ -> dispatch (State.Open_daily (today_date ())))
         ()
     in
     append today_btn (svg_icon ~cls:"icon-sm" Icons.calendar);

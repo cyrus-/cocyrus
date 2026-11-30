@@ -176,7 +176,7 @@ let render_page_view (st : State.t) dispatch ~page_id ~zoom_block_id =
                   ()
               in
               append prev_b (svg_icon ~cls:"icon-xs" Icons.arrow_left);
-              let is_today = Date.equal d st.today in
+              let is_today = Date.equal d (today_date ()) in
               let today_pill =
                 btn
                   ~cls:
@@ -184,7 +184,7 @@ let render_page_view (st : State.t) dispatch ~page_id ~zoom_block_id =
                        (if is_today then " is-today" else ""))
                   ~txt:"Today"
                   ~title:(if is_today then "Viewing Today" else "Jump to Today")
-                  ~on_click:(fun _ -> dispatch (State.Open_daily st.today))
+                  ~on_click:(fun _ -> dispatch (State.Open_daily (today_date ())))
                   ()
               in
               let next_b =
@@ -193,27 +193,22 @@ let render_page_view (st : State.t) dispatch ~page_id ~zoom_block_id =
                   ()
               in
               append next_b (svg_icon ~cls:"icon-xs" Icons.arrow_right);
-              let tmpl_btn =
-                btn ~cls:"subtle-action-btn"
-                  ~title:"Insert Daily Routine template"
+              let start_day_btn =
+                btn ~cls:"subtle-action-btn start-day-btn"
+                  ~title:"Start Day (apply Daily Template)"
                   ~on_click:(fun _ ->
-                    dispatch
-                      (State.Apply_template
-                         {
-                           template_id = st.doc.settings.daily_template_id;
-                           target_page_id = page.id;
-                         }))
+                    dispatch (State.Start_day { target_page_id = page.id }))
                   ()
               in
-              append tmpl_btn (svg_icon ~cls:"icon-xs" Icons.sparkles);
-              append tmpl_btn (span ~cls:"action-label" ~txt:"Template" ());
+              append start_day_btn (svg_icon ~cls:"icon-xs" Icons.sparkles);
+              append start_day_btn (span ~cls:"start-day-label" ~txt:"Start Day" ());
               let md_btn =
                 btn ~cls:"icon-btn" ~title:"Export Markdown"
                   ~on_click:(fun _ -> dispatch (State.Export_page_md page.id))
                   ()
               in
               append md_btn (svg_icon ~cls:"icon-xs" Icons.download);
-              append_all actions [ prev_b; today_pill; next_b; tmpl_btn; md_btn ]
+              append_all actions [ prev_b; today_pill; next_b; start_day_btn; md_btn ]
           | None -> ())
       | Doc.Normal | Doc.Template ->
           if page.kind = Doc.Template then (

@@ -26,6 +26,7 @@ type ui_prefs = {
   right_width : int;
   left_open : bool;
   muted : bool;
+  last_page_id : Doc.page_id option;
 }
 
 let current_mode : sync_mode ref = ref Dev_local
@@ -46,6 +47,7 @@ let default_prefs () =
     right_width;
     left_open;
     muted = false;
+    last_page_id = None;
   }
 
 let get_storage () = Js.Optdef.to_option Dom_html.window##.localStorage
@@ -486,6 +488,8 @@ let save_prefs (p : ui_prefs) =
               ("right_width", `Int p.right_width);
               ("left_open", `Bool p.left_open);
               ("muted", `Bool p.muted);
+              ( "last_page_id",
+                match p.last_page_id with Some id -> `String id | None -> `Null );
             ]
         in
         ls##setItem (Js.string prefs_key) (Js.string (Yojson.Safe.to_string json))
@@ -513,12 +517,18 @@ let load_prefs () : ui_prefs =
                 let int_f k d =
                   match List.assoc_opt k fields with Some (`Int i) -> i | _ -> d
                 in
+                let last_page_id =
+                  match List.assoc_opt "last_page_id" fields with
+                  | Some (`String s) when s <> "" -> Some s
+                  | _ -> None
+                in
                 {
                   theme;
                   right_open = bool_f "right_open" defaults.right_open;
-                  right_width = max 210 (min 3000 (int_f "right_width" defaults.right_width));
+                  right_width = max 180 (min 3000 (int_f "right_width" defaults.right_width));
                   left_open = bool_f "left_open" defaults.left_open;
                   muted = bool_f "muted" defaults.muted;
+                  last_page_id;
                 }
             | _ -> defaults
           with _ -> defaults))

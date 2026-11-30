@@ -83,6 +83,7 @@ type t = {
   mutable cal_year : int;
   mutable cal_month : int;
   mutable main_view : main_view;
+  mutable last_page_id : Doc.page_id option;
   mutable focused : focus_state option;
   mutable selection : block_selection option;
   mutable left_open : bool;
@@ -237,6 +238,7 @@ type action =
     }
   | Insert_pomo_and_start of { block_id : Doc.block_id; minutes : int }
   | Apply_template of { template_id : Doc.page_id; target_page_id : Doc.page_id }
+  | Start_day of { target_page_id : Doc.page_id }
   | Toggle_auto_template
   | Toggle_pin_page of Doc.page_id
   | Rename_page of { page_id : Doc.page_id; title : string }
@@ -285,6 +287,20 @@ type action =
 
 let current_today_page_id st = Id.daily_page_id (Date.to_iso st.today)
 
+let current_daily_page_id st =
+  match st.main_view with
+  | Page_view { page_id; _ } -> (
+      match Doc.get_page st.doc page_id with
+      | Some { kind = Doc.Daily _; _ } -> page_id
+      | _ -> (
+          match Doc.latest_daily_page st.doc with
+          | Some p -> p.id
+          | None -> current_today_page_id st))
+  | _ -> (
+      match Doc.latest_daily_page st.doc with
+      | Some p -> p.id
+      | None -> current_today_page_id st)
+
 let init ?(loading = false) ~(doc : Doc.t) ~prefs ~today =
   let now = Dom_util.now_ms () in
   let doc, today_pid, todos_id =
@@ -330,6 +346,7 @@ let init ?(loading = false) ~(doc : Doc.t) ~prefs ~today =
     cal_year = today.Date.year;
     cal_month = today.Date.month;
     main_view = Page_view { page_id = today_pid; zoom_block_id = None };
+    last_page_id = prefs.Storage.last_page_id;
     focused = None;
     selection = None;
     left_open = prefs.Storage.left_open;
@@ -365,6 +382,13 @@ let push_undo st =
   st.redo_stack <- []
 
 let persist_prefs st =
+  let last_page_id =
+    match st.main_view with
+    | Page_view { page_id; _ } ->
+        st.last_page_id <- Some page_id;
+        Some page_id
+    | _ -> st.last_page_id
+  in
   Storage.save_prefs
     {
       Storage.theme = st.theme;
@@ -372,6 +396,7 @@ let persist_prefs st =
       right_width = st.right_width;
       left_open = st.left_open;
       muted = st.pomo.muted;
+      last_page_id;
     }
 
 let snapshot_pomo_to_doc ~now (st : t) : Doc.pomo_state =

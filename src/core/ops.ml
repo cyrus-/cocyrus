@@ -137,9 +137,9 @@ let apply_template ~now doc ~template_id ~target_page_id =
       (doc, List.nth_opt cloned_ids 0)
   | _ -> (doc, None)
 
-(* Ensure a daily note for [date] exists. If newly created and
-   [auto_apply_daily_template] is enabled, instantiates the daily template. *)
-let ensure_daily_page ~now doc (date : Date.t) =
+(* Ensure a daily note for [date] exists. By default creates a clean blank page
+   so the user starts their day explicitly via the Start Day action. *)
+let ensure_daily_page ~now ?(apply_daily_template = false) doc (date : Date.t) =
   let iso = Date.to_iso date in
   let pid = Id.daily_page_id iso in
   match get_page doc pid with
@@ -159,7 +159,7 @@ let ensure_daily_page ~now doc (date : Date.t) =
       let doc = put_block doc first_blk in
       let doc = put_page doc page in
       let doc =
-        if doc.settings.auto_apply_daily_template then
+        if apply_daily_template then
           let d, _ =
             apply_template ~now doc ~template_id:doc.settings.daily_template_id
               ~target_page_id:pid

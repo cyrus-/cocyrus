@@ -705,6 +705,7 @@ let boot () =
     match action with
     | State.Open_daily date ->
         maybe_close_mobile_rail ();
+        st.today <- today_date ();
         let doc, page = Ops.ensure_daily_page ~now st.doc date in
         st.doc <- doc;
         st.cal_year <- date.Date.year;
@@ -713,6 +714,7 @@ let boot () =
         st.focused <- None;
         st.slash_menu <- None;
         st.link_menu <- None;
+        State.persist_prefs st;
         save_and_render ()
     | State.Open_page { page_id; zoom } ->
         maybe_close_mobile_rail ();
@@ -720,6 +722,7 @@ let boot () =
         st.focused <- None;
         st.slash_menu <- None;
         st.link_menu <- None;
+        State.persist_prefs st;
         render_all ()
     | State.Open_page_by_title { title; in_right_pane } ->
         maybe_close_mobile_rail ~close_right:(not in_right_pane) ();
@@ -736,6 +739,7 @@ let boot () =
         else (
           st.main_view <- State.Page_view { page_id = page.id; zoom_block_id = None };
           st.focused <- None;
+          State.persist_prefs st;
           render_all ())
     | State.Open_all_pages ->
         maybe_close_mobile_rail ();
@@ -1418,8 +1422,23 @@ let boot () =
         (match first_id with
         | Some _ -> ()
         | None -> ());
+        State.persist_prefs st;
         save_and_render ();
         show_toast "Template applied"
+    | State.Start_day { target_page_id } ->
+        (* Dedicated Start Day entry point — applies the Daily Template now and
+           serves as the hook for future start-day automation. *)
+        State.push_undo st;
+        let doc, _ =
+          Ops.apply_template ~now st.doc
+            ~template_id:st.doc.settings.daily_template_id ~target_page_id
+        in
+        st.doc <- doc;
+        st.main_view <-
+          State.Page_view { page_id = target_page_id; zoom_block_id = None };
+        State.persist_prefs st;
+        save_and_render ();
+        show_toast "Day started"
     | State.Toggle_auto_template ->
         let s = st.doc.settings in
         st.doc <-
@@ -1841,13 +1860,26 @@ let boot () =
         let prev_pomo_block = st.pomo.active_block_id in
         let prev_pomo_running = st.pomo.running in
         let prev_pomo_mode = st.pomo.mode in
-        let synced_doc, created_today =
-          let today_pid = State.current_today_page_id st in
-          if Option.is_some (Doc.get_page remote_doc today_pid) then
-            (remote_doc, false)
-          else
-            let d, _ = Ops.ensure_daily_page ~now:(now_ms ()) remote_doc st.today in
-            (d, true)
+        let resolve_landing (d : Doc.t) : Doc.t * Doc.page * bool =
+          let from_pref =
+            match st.last_page_id with
+            | Some pid -> Doc.get_page d pid
+            | None -> None
+          in
+          match from_pref with
+          | Some p -> (d, p, false)
+          | None -> (
+              match Doc.latest_daily_page d with
+              | Some p -> (d, p, false)
+              | None ->
+                  let d2, p = Ops.ensure_daily_page ~now:(now_ms ()) d st.today in
+                  (d2, p, true))
+        in
+        let synced_doc, landing_page_opt, created_today =
+          if was_loading then
+            let d, p, created = resolve_landing remote_doc in
+            (d, Some p, created)
+          else (remote_doc, None, false)
         in
         let pomo_only_change =
           (not was_loading) && (not created_today)
@@ -1870,22 +1902,36 @@ let boot () =
             if not st.pomo.muted then Audio.play_break_complete ();
             show_toast "Break complete — ready for next focus session!"
         | None -> ());
-        (* Ensure active views still point to valid pages *)
-        (match st.main_view with
-        | State.Page_view { page_id; zoom_block_id } ->
-            if Option.is_none (Doc.get_page st.doc page_id) then
-              st.main_view <-
-                State.Page_view
-                  { page_id = State.current_today_page_id st; zoom_block_id = None }
-            else
-              let valid_zoom =
-                match zoom_block_id with
-                | Some z when Option.is_some (Doc.get_block st.doc z) -> Some z
-                | _ -> None
-              in
-              st.main_view <-
-                State.Page_view { page_id; zoom_block_id = valid_zoom }
-        | _ -> ());
+        (* On initial load, stay on last viewed page (or latest existing daily note)
+           rather than jumping ahead to a brand-new post-midnight day automatically. *)
+        (match landing_page_opt with
+        | Some p ->
+            st.main_view <-
+              State.Page_view { page_id = p.id; zoom_block_id = None };
+            (match p.kind with
+            | Doc.Daily iso -> (
+                match Date.of_iso iso with
+                | Some d ->
+                    st.cal_year <- d.Date.year;
+                    st.cal_month <- d.Date.month
+                | None -> ())
+            | _ -> ())
+        | None -> (
+            match st.main_view with
+            | State.Page_view { page_id; zoom_block_id } ->
+                if Option.is_none (Doc.get_page st.doc page_id) then
+                  let fallback_id = State.current_daily_page_id st in
+                  st.main_view <-
+                    State.Page_view { page_id = fallback_id; zoom_block_id = None }
+                else
+                  let valid_zoom =
+                    match zoom_block_id with
+                    | Some z when Option.is_some (Doc.get_block st.doc z) -> Some z
+                    | _ -> None
+                  in
+                  st.main_view <-
+                    State.Page_view { page_id; zoom_block_id = valid_zoom }
+            | _ -> ()));
         let todos_id = st.doc.settings.backlog_page_id in
         let valid_tabs =
           List.filter (fun pid -> Option.is_some (Doc.get_page st.doc pid)) st.right_tabs
@@ -1922,8 +1968,17 @@ let boot () =
           | Storage.Dev_local ->
               let finish_dev_boot dev_doc =
                 let now = now_ms () in
-                let dev_doc, today_page =
-                  Ops.ensure_daily_page ~now dev_doc st.today
+                let dev_doc, landing_page =
+                  match
+                    (match st.last_page_id with
+                    | Some pid -> Doc.get_page dev_doc pid
+                    | None -> None)
+                  with
+                  | Some p -> (dev_doc, p)
+                  | None -> (
+                      match Doc.latest_daily_page dev_doc with
+                      | Some p -> (dev_doc, p)
+                      | None -> Ops.ensure_daily_page ~now dev_doc st.today)
                 in
                 let todos_id = dev_doc.settings.backlog_page_id in
                 let dev_doc =
@@ -1938,7 +1993,15 @@ let boot () =
                 st.doc <- dev_doc;
                 ignore (State.sync_pomo_from_doc ~now ~initial:true st);
                 st.main_view <-
-                  State.Page_view { page_id = today_page.id; zoom_block_id = None };
+                  State.Page_view { page_id = landing_page.id; zoom_block_id = None };
+                (match landing_page.kind with
+                | Doc.Daily iso -> (
+                    match Date.of_iso iso with
+                    | Some d ->
+                        st.cal_year <- d.Date.year;
+                        st.cal_month <- d.Date.month
+                    | None -> ())
+                | _ -> ());
                 st.right_tabs <- [ todos_id ];
                 st.right_active_tab <- todos_id;
                 st.is_loading <- false;

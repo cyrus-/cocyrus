@@ -80,7 +80,7 @@ let default_settings =
   {
     daily_template_id = Id.page_id_of_title default_daily_template_title;
     backlog_page_id = Id.page_id_of_title default_backlog_title;
-    auto_apply_daily_template = true;
+    auto_apply_daily_template = false;
     default_pomo_minutes = 25;
     short_break_minutes = 5;
     long_break_minutes = 15;
@@ -178,6 +178,20 @@ let template_pages doc =
 
 let pinned_pages doc =
   all_pages doc |> List.filter (fun p -> p.pinned && p.kind <> Template)
+
+let latest_daily_page doc =
+  StringMap.fold
+    (fun _ (p : page) acc ->
+      match p.kind with
+      | Daily iso -> (
+          match acc with
+          | None -> Some (iso, p)
+          | Some (best_iso, _) when String.compare iso best_iso > 0 ->
+              Some (iso, p)
+          | _ -> acc)
+      | _ -> acc)
+    doc.pages None
+  |> Option.map snd
 
 let daily_dates_cache : (t * StringSet.t) option ref = ref None
 

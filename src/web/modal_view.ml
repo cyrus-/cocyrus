@@ -18,19 +18,14 @@ let build_palette_items (st : State.t) query =
   let commands =
     [
       Command_item
-        { label = "Jump to Today's Daily Note"; hint = "View"; action = State.Open_daily st.today };
+        { label = "Jump to Today's Daily Note"; hint = "View"; action = State.Open_daily (today_date ()) };
       Command_item
         { label = "Toggle Long-Term Todos Pane"; hint = "⌘\\"; action = State.Toggle_right_pane };
       Command_item
         {
-          label = "Apply Daily Template to Today";
-          hint = "Template";
-          action =
-            State.Apply_template
-              {
-                template_id = st.doc.settings.daily_template_id;
-                target_page_id = State.current_today_page_id st;
-              };
+          label = "Start Day (Apply Daily Template)";
+          hint = "Start Day";
+          action = State.Start_day { target_page_id = State.current_daily_page_id st };
         };
       Command_item
         { label = "Open Templates Studio"; hint = "View"; action = State.Open_templates };
