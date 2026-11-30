@@ -1365,10 +1365,64 @@ let boot () =
         st.doc <- Ops.toggle_collapse st.doc block_id;
         save_and_render ()
     | State.Toggle_todo block_id ->
+        let old_content =
+          match Doc.get_block st.doc block_id with Some b -> b.content | None -> ""
+        in
         State.push_undo st;
         st.doc <- Ops.toggle_todo ~now st.doc block_id;
+        let new_content =
+          match Doc.get_block st.doc block_id with Some b -> b.content | None -> ""
+        in
+        (match st.focused with
+        | Some f when f.block_id = block_id -> (
+            match Js.Opt.to_option doc##.activeElement with
+            | Some el -> (
+                match f.mode with
+                | State.Wysiwyg ->
+                    let off, sel_len, _, _, _ = get_editable_caret_info el in
+                    let caret : State.caret_pos =
+                      if sel_len > 0 then `Range (off, off + sel_len)
+                      else `Pos off
+                    in
+                    st.focused <- Some { f with caret }
+                | State.Raw -> (
+                    match Js.Opt.to_option (Dom_html.CoerceTo.textarea el) with
+                    | Some ta ->
+                        let s, _ = get_caret ta in
+                        let prefix_len str =
+                          String.length str
+                          - String.length (Syntax.parse_block_meta str).body
+                        in
+                        let delta =
+                          prefix_len new_content - prefix_len old_content
+                        in
+                        let next_pos = max 0 (s + delta) in
+                        st.focused <- Some { f with caret = `Pos next_pos }
+                    | None -> ()))
+            | None -> ())
+        | _ -> ());
         save_and_render ()
     | State.Toggle_tag { block_id; tag } ->
+        (match st.focused with
+        | Some f when f.block_id = block_id -> (
+            match Js.Opt.to_option doc##.activeElement with
+            | Some el -> (
+                match f.mode with
+                | State.Wysiwyg ->
+                    let off, sel_len, _, _, _ = get_editable_caret_info el in
+                    let caret : State.caret_pos =
+                      if sel_len > 0 then `Range (off, off + sel_len)
+                      else `Pos off
+                    in
+                    st.focused <- Some { f with caret }
+                | State.Raw -> (
+                    match Js.Opt.to_option (Dom_html.CoerceTo.textarea el) with
+                    | Some ta ->
+                        let s, _ = get_caret ta in
+                        st.focused <- Some { f with caret = `Pos s }
+                    | None -> ()))
+            | None -> ())
+        | _ -> ());
         State.push_undo st;
         st.doc <- Ops.toggle_block_tag ~now ~tag st.doc block_id;
         save_and_render ()
