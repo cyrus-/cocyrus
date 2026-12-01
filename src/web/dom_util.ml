@@ -1212,3 +1212,365 @@ let normalize_wysiwyg_inline_spans (ed : #Dom_html.element Js.t) =
       ignore (Js.Unsafe.meth_call ed_node "normalize" [||]);
       if sel_len = 0 then place_caret_in_editable ed caret_off)
   with _ -> ()
+
+type pasted_part =
+  | Paste_text of string
+  | Paste_link of { label : string; url : string }
+
+let is_http_or_mailto_url (s : string) =
+  let t = String.trim s in
+  let len = String.length t in
+  if len < 7 then false
+  else
+    let low = String.lowercase_ascii t in
+    let ok_scheme =
+      (len > 8 && String.sub low 0 8 = "https://")
+      || (len > 7 && String.sub low 0 7 = "http://")
+      || (len > 7 && String.sub low 0 7 = "mailto:")
+    in
+    ok_scheme
+    && not
+         (String.exists
+            (fun c -> c = ' ' || c = '\t' || c = '\n' || c = '\r')
+            t)
+
+let sanitize_url_for_md (s : string) =
+  let t = String.trim s in
+  let buf = Buffer.create (String.length t) in
+  String.iter
+    (function
+      | '(' -> Buffer.add_string buf "%28"
+      | ')' -> Buffer.add_string buf "%29"
+      | ' ' -> Buffer.add_string buf "%20"
+      | c -> Buffer.add_char buf c)
+    t;
+  Buffer.contents buf
+
+let collapse_html_ws (s : string) =
+  let len = String.length s in
+  let buf = Buffer.create len in
+  let prev_ws = ref false in
+  let rec loop i =
+    if i >= len then ()
+    else
+      let c = s.[i] in
+      let is_nbsp =
+        i + 1 < len && Char.code c = 0xC2 && Char.code s.[i + 1] = 0xA0
+      in
+      if is_nbsp || c = ' ' || c = '\t' || c = '\n' || c = '\r' then (
+        if not !prev_ws then Buffer.add_char buf ' ';
+        prev_ws := true;
+        loop (if is_nbsp then i + 2 else i + 1))
+      else (
+        Buffer.add_char buf c;
+        prev_ws := false;
+        loop (i + 1))
+  in
+  loop 0;
+  Buffer.contents buf
+
+let sanitize_label_for_md (s : string) =
+  let collapsed = String.trim (collapse_html_ws s) in
+  let len = String.length collapsed in
+  let buf = Buffer.create len in
+  let rec loop i =
+    if i >= len then ()
+    else if i + 1 < len && collapsed.[i] = ']' && collapsed.[i + 1] = '(' then (
+      Buffer.add_string buf "] (";
+      loop (i + 2))
+    else (
+      Buffer.add_char buf collapsed.[i];
+      loop (i + 1))
+  in
+  loop 0;
+  Buffer.contents buf
+
+let html_has_anchor_tag (html : string) =
+  let len = String.length html in
+  let rec loop i =
+    if i + 2 >= len then false
+    else if
+      html.[i] = '<'
+      && (html.[i + 1] = 'a' || html.[i + 1] = 'A')
+      && (html.[i + 2] = ' ' || html.[i + 2] = '\t' || html.[i + 2] = '\n'
+         || html.[i + 2] = '\r' || html.[i + 2] = '>')
+    then true
+    else loop (i + 1)
+  in
+  loop 0
+
+let split_outer_spaces (s : string) =
+  let len = String.length s in
+  let i = ref 0 in
+  while !i < len && (s.[!i] = ' ' || s.[!i] = '\t') do
+    incr i
+  done;
+  let j = ref len in
+  while !j > !i && (s.[!j - 1] = ' ' || s.[!j - 1] = '\t') do
+    decr j
+  done;
+  (String.sub s 0 !i, String.sub s !i (!j - !i), String.sub s !j (len - !j))
+
+(* Extract rich link parts from clipboardData:
+   1. Pasting a bare URL onto selected text turns selection into [selected](url).
+   2. Pasting browser HTML containing <a href="http(s)://...">Title</a> preserves
+      both link text and URL (including multi-link fragments & Chrome omnibox links).
+   Returns None when clipboard has no rich links (caller falls back to plain text). *)
+let extract_pasted_parts (cd : Js.Unsafe.any) ~(selected_text : string) :
+    pasted_part list option =
+  try
+    let get_mime m =
+      try
+        let v : Js.js_string Js.t =
+          Js.Unsafe.meth_call cd "getData" [| Js.Unsafe.inject (Js.string m) |]
+        in
+        Js.to_string v
+      with _ -> ""
+    in
+    let plain = get_mime "text/plain" in
+    let plain_t = String.trim plain in
+    let lead_sp, sel_core, trail_sp = split_outer_spaces selected_text in
+    if
+      sel_core <> "" && is_http_or_mailto_url plain_t
+      && not (is_http_or_mailto_url sel_core)
+    then
+      let lbl = sanitize_label_for_md sel_core in
+      if lbl = "" then None
+      else
+        let parts =
+          (if lead_sp <> "" then [ Paste_text lead_sp ] else [])
+          @ [ Paste_link { label = lbl; url = sanitize_url_for_md plain_t } ]
+          @ if trail_sp <> "" then [ Paste_text trail_sp ] else []
+        in
+        Some parts
+    else
+      let html = get_mime "text/html" in
+      if html = "" || not (html_has_anchor_tag html) then None
+      else
+        let parser_ctor = Js.Unsafe.get Js.Unsafe.global (Js.string "DOMParser") in
+        if not (Js.Optdef.test parser_ctor) then None
+        else
+          let parser = Js.Unsafe.new_obj parser_ctor [||] in
+          let parsed_doc =
+            Js.Unsafe.meth_call parser "parseFromString"
+              [|
+                Js.Unsafe.inject (Js.string html);
+                Js.Unsafe.inject (Js.string "text/html");
+              |]
+          in
+          let body_opt : Dom.node Js.t option =
+            Js.Opt.to_option (Js.Unsafe.get parsed_doc (Js.string "body"))
+          in
+          match body_opt with
+          | None -> None
+          | Some body ->
+              let acc : pasted_part list ref = ref [] in
+              let found_link = ref false in
+              let push_text s =
+                if s <> "" then
+                  match !acc with
+                  | Paste_text prev :: rest -> acc := Paste_text (prev ^ s) :: rest
+                  | _ -> acc := Paste_text s :: !acc
+              in
+              let ends_with_newline () =
+                match !acc with
+                | Paste_text s :: _ when String.length s > 0 ->
+                    s.[String.length s - 1] = '\n'
+                | _ -> false
+              in
+              let rec walk (node : Dom.node Js.t) =
+                let ntype = node##.nodeType in
+                if ntype = Dom.TEXT then
+                  let raw =
+                    Js.Opt.case node##.nodeValue (fun () -> "") Js.to_string
+                  in
+                  let collapsed = collapse_html_ws raw in
+                  if collapsed = " " then (
+                    (* Avoid duplicating spaces or adding space right after newline *)
+                    match !acc with
+                    | [] -> ()
+                    | Paste_text s :: _
+                      when String.length s > 0
+                           && (s.[String.length s - 1] = ' '
+                              || s.[String.length s - 1] = '\n') ->
+                        ()
+                    | _ -> push_text " ")
+                  else push_text collapsed
+                else if ntype = Dom.ELEMENT then
+                  match Js.Opt.to_option (Dom_html.CoerceTo.element node) with
+                  | None -> walk_children node
+                  | Some el -> (
+                      let tag =
+                        String.uppercase_ascii (Js.to_string el##.tagName)
+                      in
+                      match tag with
+                      | "SCRIPT" | "STYLE" | "META" | "LINK" | "TITLE" | "HEAD"
+                      | "NOSCRIPT" | "TEMPLATE" ->
+                          ()
+                      | "BR" -> push_text "\n"
+                      | "A" ->
+                          let href =
+                            let h =
+                              Js.Opt.case
+                                (el##getAttribute (Js.string "href"))
+                                (fun () -> "")
+                                Js.to_string
+                            in
+                            if h <> "" then h
+                            else
+                              Js.Opt.case
+                                (el##getAttribute (Js.string "data-url"))
+                                (fun () -> "")
+                                Js.to_string
+                          in
+                          let raw_lbl =
+                            Js.Opt.case el##.textContent (fun () -> "") Js.to_string
+                          in
+                          let lbl = sanitize_label_for_md raw_lbl in
+                          if is_http_or_mailto_url href && lbl <> "" then (
+                            found_link := true;
+                            acc :=
+                              Paste_link
+                                { label = lbl; url = sanitize_url_for_md href }
+                              :: !acc)
+                          else walk_children node
+                      | "P" | "DIV" | "LI" | "H1" | "H2" | "H3" | "H4" | "H5"
+                      | "H6" | "TR" | "BLOCKQUOTE" ->
+                          if !acc <> [] && not (ends_with_newline ()) then
+                            push_text "\n";
+                          walk_children node
+                      | _ -> walk_children node)
+              and walk_children (parent : Dom.node Js.t) =
+                let children = parent##.childNodes in
+                for i = 0 to children##.length - 1 do
+                  match Js.Opt.to_option (children##item i) with
+                  | Some ch -> walk ch
+                  | None -> ()
+                done
+              in
+              walk_children body;
+              if not !found_link then None
+              else
+                let rec trim_leading = function
+                  | Paste_text s :: rest ->
+                      let len = String.length s in
+                      let i = ref 0 in
+                      while
+                        !i < len
+                        && (s.[!i] = ' ' || s.[!i] = '\n' || s.[!i] = '\t')
+                      do
+                        incr i
+                      done;
+                      if !i >= len then trim_leading rest
+                      else Paste_text (String.sub s !i (len - !i)) :: rest
+                  | xs -> xs
+                in
+                let rec trim_trailing_rev = function
+                  | Paste_text s :: rest ->
+                      let len = String.length s in
+                      let j = ref len in
+                      while
+                        !j > 0
+                        && (s.[!j - 1] = ' ' || s.[!j - 1] = '\n'
+                           || s.[!j - 1] = '\t')
+                      do
+                        decr j
+                      done;
+                      if !j <= 0 then trim_trailing_rev rest
+                      else Paste_text (String.sub s 0 !j) :: rest
+                  | xs -> xs
+                in
+                let cleaned =
+                  !acc |> trim_trailing_rev |> List.rev |> trim_leading
+                in
+                if cleaned = [] then None else Some cleaned
+  with _ -> None
+
+let pasted_parts_to_markdown (parts : pasted_part list) : string =
+  let buf = Buffer.create 64 in
+  List.iter
+    (function
+      | Paste_text s -> Buffer.add_string buf s
+      | Paste_link { label; url } ->
+          if label = url then Buffer.add_string buf url
+          else Buffer.add_string buf (Printf.sprintf "[%s](%s)" label url))
+    parts;
+  Buffer.contents buf
+
+let insert_pasted_parts_in_editable (ed : #Dom_html.element Js.t)
+    (parts : pasted_part list) : bool =
+  try
+    let sel = Js.Unsafe.meth_call win "getSelection" [||] in
+    let range_count : int = Js.Unsafe.get sel (Js.string "rangeCount") in
+    let r =
+      if range_count > 0 then
+        Js.Unsafe.meth_call sel "getRangeAt" [| Js.Unsafe.inject 0 |]
+      else (
+        let nr = Js.Unsafe.meth_call doc "createRange" [||] in
+        ignore (Js.Unsafe.meth_call nr "selectNodeContents" [| Js.Unsafe.inject ed |]);
+        ignore (Js.Unsafe.meth_call nr "collapse" [| Js.Unsafe.inject Js._false |]);
+        nr)
+    in
+    let sc : Dom.node Js.t = Js.Unsafe.get r (Js.string "startContainer") in
+    let inside =
+      Js.to_bool (Js.Unsafe.meth_call ed "contains" [| Js.Unsafe.inject sc |])
+    in
+    if not inside then false
+    else (
+      ignore (Js.Unsafe.meth_call r "deleteContents" [||]);
+      (* Avoid nesting <a> inside an existing <a data-md="ext"> *)
+      let rec find_ext_anchor (n : Dom.node Js.t) =
+        if n == (ed :> Dom.node Js.t) then None
+        else
+          match Js.Opt.to_option (Dom_html.CoerceTo.element n) with
+          | Some el
+            when Js.Opt.case
+                   (el##getAttribute (Js.string "data-md"))
+                   (fun () -> "")
+                   Js.to_string
+                 = "ext" ->
+              Some el
+          | _ -> (
+              match Js.Opt.to_option n##.parentNode with
+              | Some p -> find_ext_anchor p
+              | None -> None)
+      in
+      let sc_after : Dom.node Js.t =
+        Js.Unsafe.get r (Js.string "startContainer")
+      in
+      (match find_ext_anchor sc_after with
+      | Some existing_a ->
+          ignore
+            (Js.Unsafe.meth_call r "setStartAfter"
+               [| Js.Unsafe.inject existing_a |]);
+          ignore (Js.Unsafe.meth_call r "collapse" [| Js.Unsafe.inject Js._true |])
+      | None -> ());
+      let frag = Js.Unsafe.meth_call doc "createDocumentFragment" [||] in
+      let last_node : Dom.node Js.t option ref = ref None in
+      List.iter
+        (function
+          | Paste_text s ->
+              let tn = (doc##createTextNode (Js.string s) :> Dom.node Js.t) in
+              ignore (Js.Unsafe.meth_call frag "appendChild" [| Js.Unsafe.inject tn |]);
+              last_node := Some tn
+          | Paste_link { label; url } ->
+              let a = Dom_html.createA doc in
+              set_classes a "ext-link";
+              set_attr a "data-md" "ext";
+              set_attr a "data-url" url;
+              a##.textContent := Js.some (Js.string label);
+              let an = (a :> Dom.node Js.t) in
+              ignore (Js.Unsafe.meth_call frag "appendChild" [| Js.Unsafe.inject an |]);
+              last_node := Some an)
+        parts;
+      ignore (Js.Unsafe.meth_call r "insertNode" [| frag |]);
+      (match !last_node with
+      | Some ln ->
+          let nr = Js.Unsafe.meth_call doc "createRange" [||] in
+          ignore (Js.Unsafe.meth_call nr "setStartAfter" [| Js.Unsafe.inject ln |]);
+          ignore (Js.Unsafe.meth_call nr "collapse" [| Js.Unsafe.inject Js._true |]);
+          ignore (Js.Unsafe.meth_call sel "removeAllRanges" [||]);
+          ignore (Js.Unsafe.meth_call sel "addRange" [| nr |])
+      | None -> ());
+      true)
+  with _ -> false

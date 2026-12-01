@@ -899,6 +899,52 @@ let render_editor (st : State.t) dispatch (opts : pane_opts)
                 if Option.is_some st.link_menu then dispatch State.Close_link_menu));
         Js._true);
 
+  (* Smart link paste in Raw mode: browser links -> [title](url), URL onto selection -> [sel](url) *)
+  ignore
+    (Dom_html.addEventListener ta (Dom.Event.make "paste")
+       (Dom_html.handler (fun ev ->
+            try
+              let cd = Js.Unsafe.get ev (Js.string "clipboardData") in
+              if Js.Optdef.test cd then
+                let s, e = get_caret ta in
+                let cur = Js.to_string ta##.value in
+                let cur_len = String.length cur in
+                let lo = max 0 (min s cur_len) in
+                let hi = max lo (min e cur_len) in
+                let selected_text = String.sub cur lo (hi - lo) in
+                match extract_pasted_parts cd ~selected_text with
+                | Some parts ->
+                    Dom.preventDefault ev;
+                    let md = pasted_parts_to_markdown parts in
+                    let ok =
+                      try
+                        Js.to_bool
+                          (Js.Unsafe.meth_call doc "execCommand"
+                             [|
+                               Js.Unsafe.inject (Js.string "insertText");
+                               Js.Unsafe.inject Js._false;
+                               Js.Unsafe.inject (Js.string md);
+                             |])
+                      with _ -> false
+                    in
+                    if not ok then (
+                      let next =
+                        String.sub cur 0 lo ^ md
+                        ^ String.sub cur hi (cur_len - hi)
+                      in
+                      ta##.value := Js.string next;
+                      set_caret ta (lo + String.length md));
+                    let content = Js.to_string ta##.value in
+                    auto_resize_textarea ta;
+                    dispatch
+                      (State.Edit_block_live
+                         { pane = opts.pane; block_id = blk.id; content });
+                    Js._false
+                | None -> Js._true
+              else Js._true
+            with _ -> Js._true))
+       Js._false);
+
   ta##.onkeydown :=
     Dom_html.handler (fun ev ->
         let key = event_key ev in
@@ -1306,7 +1352,9 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
             Js._true))
        Js._false);
 
-  (* Paste as clean plain text so external HTML never pollutes the outline *)
+  (* Smart paste: preserve browser links as live [title](url) links (and wrap
+     selected text when pasting a bare URL), otherwise paste clean plain text so
+     arbitrary external HTML never pollutes the outline. *)
   ignore
     (Dom_html.addEventListener ed (Dom.Event.make "paste")
        (Dom_html.handler (fun ev ->
@@ -1314,17 +1362,38 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
               let cd = Js.Unsafe.get ev (Js.string "clipboardData") in
               if Js.Optdef.test cd then (
                 Dom.preventDefault ev;
-                let plain : Js.js_string Js.t =
-                  Js.Unsafe.meth_call cd "getData"
-                    [| Js.Unsafe.inject (Js.string "text/plain") |]
+                let selected_text =
+                  try
+                    let sel = Js.Unsafe.meth_call win "getSelection" [||] in
+                    let s : Js.js_string Js.t =
+                      Js.Unsafe.meth_call sel "toString" [||]
+                    in
+                    Js.to_string s
+                  with _ -> ""
                 in
-                ignore
-                  (Js.Unsafe.meth_call doc "execCommand"
-                     [|
-                       Js.Unsafe.inject (Js.string "insertText");
-                       Js.Unsafe.inject Js._false;
-                       Js.Unsafe.inject plain;
-                     |]);
+                (match extract_pasted_parts cd ~selected_text with
+                | Some parts ->
+                    if not (insert_pasted_parts_in_editable ed parts) then
+                      let md = pasted_parts_to_markdown parts in
+                      ignore
+                        (Js.Unsafe.meth_call doc "execCommand"
+                           [|
+                             Js.Unsafe.inject (Js.string "insertText");
+                             Js.Unsafe.inject Js._false;
+                             Js.Unsafe.inject (Js.string md);
+                           |])
+                | None ->
+                    let plain : Js.js_string Js.t =
+                      Js.Unsafe.meth_call cd "getData"
+                        [| Js.Unsafe.inject (Js.string "text/plain") |]
+                    in
+                    ignore
+                      (Js.Unsafe.meth_call doc "execCommand"
+                         [|
+                           Js.Unsafe.inject (Js.string "insertText");
+                           Js.Unsafe.inject Js._false;
+                           Js.Unsafe.inject plain;
+                         |]));
                 sync_live_content ();
                 Js._false)
               else Js._true
