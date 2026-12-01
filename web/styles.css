@@ -1629,16 +1629,16 @@ button {
   flex-shrink: 0;
 }
 
-.block-row:hover .block-actions,
-.block-node.is-editing > .block-row .block-actions,
-.embed-node.is-editing > .block-row .block-actions,
+.block-row:hover > .block-actions,
+.block-node.is-editing > .block-row > .block-actions,
+.embed-node.is-editing > .block-row > .block-actions,
 .block-actions.has-pinned-pill {
   opacity: 1;
 }
 
-.block-row:hover .block-actions button,
-.block-node.is-editing > .block-row .block-actions button,
-.embed-node.is-editing > .block-row .block-actions button,
+.block-row:hover > .block-actions button,
+.block-node.is-editing > .block-row > .block-actions button,
+.embed-node.is-editing > .block-row > .block-actions button,
 .block-actions.has-pinned-pill .block-action-pill {
   pointer-events: auto;
 }
@@ -1647,7 +1647,7 @@ button {
   opacity: 0;
 }
 
-.block-row:hover .block-actions.has-pinned-pill .block-action-icon {
+.block-row:hover > .block-actions.has-pinned-pill .block-action-icon {
   opacity: 1;
 }
 
@@ -1715,7 +1715,7 @@ button {
 
 .query-embed-tools {
   position: absolute;
-  top: -8px;
+  top: -15px;
   right: 2px;
   display: inline-flex;
   align-items: center;
