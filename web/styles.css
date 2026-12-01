@@ -1638,15 +1638,11 @@ button {
 }
 
 .block-row:hover > .block-actions,
-.block-node.is-editing > .block-row > .block-actions,
-.embed-node.is-editing > .block-row > .block-actions,
 .block-actions.has-pinned-pill {
   opacity: 1;
 }
 
 .block-row:hover > .block-actions button,
-.block-node.is-editing > .block-row > .block-actions button,
-.embed-node.is-editing > .block-row > .block-actions button,
 .block-actions.has-pinned-pill .block-action-pill {
   pointer-events: auto;
 }
