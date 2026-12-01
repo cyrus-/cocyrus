@@ -506,7 +506,279 @@ let install_drag_select_listeners (st : State.t) dispatch =
                      (Js.number_of_float 0.0))
             | None -> ());
             Js._true))
-       Js._false)
+       Js._false);
+
+  (* Mobile touch gesture: swipe right on any resting item to archive (or restore if archived).
+     Delegated once at document level with zero per-row listener overhead, respecting Android's
+     left-edge back gesture (< 24px), vertical scrolling, active editing, and split-pane divider. *)
+  let add_touch_listener name ~passive handler =
+    let opts =
+      Js.Unsafe.obj [| ("passive", Js.Unsafe.inject (Js.bool passive)) |]
+    in
+    ignore
+      (Js.Unsafe.meth_call doc "addEventListener"
+         [|
+           Js.Unsafe.inject (Js.string name);
+           Js.Unsafe.inject (Js.wrap_callback handler);
+           Js.Unsafe.inject opts;
+         |])
+  in
+  let swipe_row : Dom_html.element Js.t option ref = ref None in
+  let swipe_node : Dom_html.element Js.t option ref = ref None in
+  let swipe_bg : Dom_html.divElement Js.t option ref = ref None in
+  let swipe_bid : string ref = ref "" in
+  let swipe_archived : bool ref = ref false in
+  let swipe_start_x : float ref = ref 0.0 in
+  let swipe_start_y : float ref = ref 0.0 in
+  let swipe_lock : [ `None | `Vertical | `Horizontal ] ref = ref `None in
+  let swipe_armed : bool ref = ref false in
+  let swipe_last_dx : float ref = ref 0.0 in
+
+  let clear_swipe_dom () =
+    (match !swipe_bg with
+    | Some bg -> (
+        match Js.Opt.to_option bg##.parentNode with
+        | Some p -> ignore (p##removeChild (bg :> Dom.node Js.t))
+        | None -> ())
+    | None -> ());
+    (match !swipe_node with
+    | Some n -> n##.classList##remove (Js.string "is-swiping")
+    | None -> ());
+    (match !swipe_row with
+    | Some r ->
+        r##.style##.transform := Js.string "";
+        r##.style##.transition := Js.string "";
+        r##.style##.opacity := Js.string ""
+    | None -> ());
+    swipe_bg := None;
+    swipe_node := None;
+    swipe_row := None;
+    swipe_bid := "";
+    swipe_lock := `None;
+    swipe_armed := false;
+    swipe_last_dx := 0.0
+  in
+
+  let get_touch_xy (ev : Js.Unsafe.any) : (float * float) option =
+    try
+      let touches = Js.Unsafe.get ev (Js.string "touches") in
+      let len : int = Js.Unsafe.get touches (Js.string "length") in
+      if len <> 1 then None
+      else
+        let t0 = Js.Unsafe.get touches 0 in
+        let cx = Js.float_of_number (Js.Unsafe.get t0 (Js.string "clientX")) in
+        let cy = Js.float_of_number (Js.Unsafe.get t0 (Js.string "clientY")) in
+        Some (cx, cy)
+    with _ -> None
+  in
+
+  add_touch_listener "touchstart" ~passive:true (fun ev ->
+      clear_swipe_dom ();
+      match get_touch_xy ev with
+      | None -> ()
+      | Some (cx, cy) ->
+          (* Leave left 24px untouched for Android system back-swipe *)
+          if cx < 24.0 then ()
+          else
+            match Js.Opt.to_option (Js.Unsafe.get ev (Js.string "target")) with
+            | None -> ()
+            | Some tgt -> (
+                match Js.Opt.to_option (Dom_html.CoerceTo.element tgt) with
+                | None -> ()
+                | Some el ->
+                    let skip =
+                      Js.Opt.test
+                        (el##closest
+                           (Js.string
+                              ".split-resize-handle, .mobile-kbd-toolbar, .modal-backdrop, .floating-menu, .archived-count-pill"))
+                    in
+                    if not skip then
+                      match
+                        Js.Opt.to_option
+                          (el##closest (Js.string ".block-row[data-sel-block]"))
+                      with
+                      | None -> ()
+                      | Some row_el -> (
+                          match
+                            ( Js.Opt.to_option
+                                (row_el##getAttribute (Js.string "data-sel-block")),
+                              Js.Opt.to_option row_el##.parentNode )
+                          with
+                          | Some bid_js, Some pnode -> (
+                              match
+                                Js.Opt.to_option (Dom_html.CoerceTo.element pnode)
+                              with
+                              | Some node_el ->
+                                  let is_editing =
+                                    Js.to_bool
+                                      (node_el##.classList##contains
+                                         (Js.string "is-editing"))
+                                  in
+                                  let is_query_node =
+                                    Js.to_bool
+                                      (node_el##.classList##contains
+                                         (Js.string "is-query-node"))
+                                  in
+                                  let bid = Js.to_string bid_js in
+                                  let eligible, is_arch =
+                                    match Doc.get_block st.doc bid with
+                                    | Some b ->
+                                        let meta = Syntax.parse_block_meta b.content in
+                                        let ok =
+                                          (not is_editing) && (not is_query_node)
+                                          && meta.heading = 0
+                                          && String.trim b.content <> ""
+                                          && not (Query.is_query_block b.content)
+                                        in
+                                        (ok, b.archived)
+                                    | None -> (false, false)
+                                  in
+                                  if eligible then (
+                                    swipe_row := Some row_el;
+                                    swipe_node := Some node_el;
+                                    swipe_bid := bid;
+                                    swipe_archived := is_arch;
+                                    swipe_start_x := cx;
+                                    swipe_start_y := cy;
+                                    swipe_lock := `None;
+                                    swipe_armed := false;
+                                    swipe_last_dx := 0.0)
+                              | None -> ())
+                          | _ -> ())));
+
+  add_touch_listener "touchmove" ~passive:false (fun ev ->
+      match (!swipe_row, !swipe_node) with
+      | Some row_el, Some node_el -> (
+          if !swipe_lock = `Vertical then ()
+          else
+            match get_touch_xy ev with
+            | None -> swipe_lock := `Vertical
+            | Some (cx, cy) ->
+                let dx = cx -. !swipe_start_x in
+                let dy = cy -. !swipe_start_y in
+                if !swipe_lock = `None then (
+                  let adx = Float.abs dx in
+                  let ady = Float.abs dy in
+                  if adx > 12.0 || ady > 12.0 then
+                    if dx > 12.0 && dx > ady *. 1.35 then (
+                      swipe_lock := `Horizontal;
+                      suppress_next_click := true;
+                      node_el##.classList##add (Js.string "is-swiping");
+                      let bg =
+                        div
+                          ~cls:
+                            (Printf.sprintf "swipe-archive-bg%s"
+                               (if !swipe_archived then " is-restore" else ""))
+                          ()
+                      in
+                      bg##.style##.height :=
+                        Js.string (Printf.sprintf "%dpx" row_el##.offsetHeight);
+                      append bg
+                        (svg_icon ~cls:"icon-xs"
+                           (if !swipe_archived then Icons.archive_restore
+                            else Icons.archive));
+                      append bg
+                        (span
+                           ~txt:(if !swipe_archived then "Restore" else "Archive")
+                           ());
+                      ignore
+                        (node_el##insertBefore
+                           (bg :> Dom.node Js.t)
+                           (Js.some (row_el :> Dom.node Js.t)));
+                      swipe_bg := Some bg)
+                    else swipe_lock := `Vertical);
+                if !swipe_lock = `Horizontal then (
+                  ignore (Js.Unsafe.meth_call ev "preventDefault" [||]);
+                  let clamped = max 0.0 dx in
+                  let shift =
+                    if clamped <= 88.0 then clamped
+                    else 88.0 +. ((clamped -. 88.0) *. 0.32)
+                  in
+                  let shift = min 124.0 shift in
+                  swipe_last_dx := clamped;
+                  row_el##.style##.transition := Js.string "none";
+                  row_el##.style##.transform :=
+                    Js.string (Printf.sprintf "translate3d(%.1fpx, 0, 0)" shift);
+                  let row_w = float_of_int (max 200 row_el##.offsetWidth) in
+                  let thresh = min 82.0 (max 62.0 (row_w *. 0.25)) in
+                  let now_armed = clamped >= thresh in
+                  if now_armed <> !swipe_armed then (
+                    swipe_armed := now_armed;
+                    (match !swipe_bg with
+                    | Some bg ->
+                        if now_armed then
+                          bg##.classList##add (Js.string "is-armed")
+                        else bg##.classList##remove (Js.string "is-armed")
+                    | None -> ());
+                    if now_armed then
+                      try
+                        let nav =
+                          Js.Unsafe.get Js.Unsafe.global (Js.string "navigator")
+                        in
+                        ignore
+                          (Js.Unsafe.meth_call nav "vibrate"
+                             [| Js.Unsafe.inject 10 |])
+                      with _ -> ())))
+      | _ -> ());
+
+  let finish_swipe ~cancelled =
+    match (!swipe_row, !swipe_lock) with
+    | Some row_el, `Horizontal ->
+        let bid = !swipe_bid in
+        let armed = (not cancelled) && !swipe_armed in
+        let bg_opt = !swipe_bg in
+        let node_opt = !swipe_node in
+        swipe_row := None;
+        swipe_node := None;
+        swipe_bg := None;
+        swipe_bid := "";
+        swipe_lock := `None;
+        swipe_armed := false;
+        swipe_last_dx := 0.0;
+        ignore
+          (win##setTimeout
+             (Js.wrap_callback (fun () -> suppress_next_click := false))
+             (Js.number_of_float 80.0));
+        let cleanup_el () =
+          (match bg_opt with
+          | Some bg -> (
+              match Js.Opt.to_option bg##.parentNode with
+              | Some p -> ignore (p##removeChild (bg :> Dom.node Js.t))
+              | None -> ())
+          | None -> ());
+          (match node_opt with
+          | Some n -> n##.classList##remove (Js.string "is-swiping")
+          | None -> ());
+          row_el##.style##.transform := Js.string "";
+          row_el##.style##.transition := Js.string "";
+          row_el##.style##.opacity := Js.string ""
+        in
+        if armed && bid <> "" then (
+          row_el##.style##.transition :=
+            Js.string "transform 130ms ease-out, opacity 130ms ease-out";
+          row_el##.style##.transform := Js.string "translate3d(100%, 0, 0)";
+          row_el##.style##.opacity := Js.string "0";
+          ignore
+            (win##setTimeout
+               (Js.wrap_callback (fun () ->
+                    cleanup_el ();
+                    dispatch (State.Toggle_archive bid)))
+               (Js.number_of_float 130.0)))
+        else (
+          row_el##.style##.transition :=
+            Js.string "transform 170ms cubic-bezier(0.2, 0.9, 0.3, 1)";
+          row_el##.style##.transform := Js.string "translate3d(0, 0, 0)";
+          ignore
+            (win##setTimeout
+               (Js.wrap_callback (fun () -> cleanup_el ()))
+               (Js.number_of_float 175.0)))
+    | _ -> clear_swipe_dom ()
+  in
+
+  add_touch_listener "touchend" ~passive:true (fun _ ->
+      finish_swipe ~cancelled:false);
+  add_touch_listener "touchcancel" ~passive:true (fun _ ->
+      finish_swipe ~cancelled:true)
 
 let render_editor (st : State.t) dispatch (opts : pane_opts)
     ~(embed_host : Doc.block_id option) ~(nav_page_id : Doc.page_id)

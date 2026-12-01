@@ -3193,3 +3193,48 @@ button {
   padding: 0 7px;
   font-size: 10px;
 }
+
+/* Mobile swipe-right-to-archive feedback strip */
+.block-node.is-swiping,
+.embed-node.is-swiping {
+  position: relative;
+  overflow: hidden;
+}
+
+.block-node.is-swiping > .block-row,
+.embed-node.is-swiping > .block-row {
+  position: relative;
+  z-index: 2;
+  background: var(--bg-surface);
+  will-change: transform;
+}
+
+.swipe-archive-bg {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-left: 14px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  pointer-events: none;
+  user-select: none;
+  transition: background 0.12s, color 0.12s;
+}
+
+.swipe-archive-bg.is-armed {
+  background: var(--accent);
+  color: #fff;
+}
+
+.swipe-archive-bg.is-restore.is-armed {
+  background: var(--done-color, var(--accent));
+  color: #fff;
+}
