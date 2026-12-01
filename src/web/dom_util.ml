@@ -21,6 +21,125 @@ let now_hhmm () : string =
   let d = new%js Js.date_now in
   Printf.sprintf "%02d:%02d" d##getHours d##getMinutes
 
+let local_epoch_ms ~(date : Date.t) ~hour ~minute : float =
+  let d =
+    new%js Js.date_min date.Date.year (date.Date.month - 1) date.Date.day hour
+      minute
+  in
+  Js.to_float d##getTime
+
+let format_time_12h ~hour ~minute =
+  let suffix = if hour >= 12 then "PM" else "AM" in
+  let h12 =
+    let m = hour mod 12 in
+    if m = 0 then 12 else m
+  in
+  if minute = 0 then Printf.sprintf "%d:00 %s" h12 suffix
+  else Printf.sprintf "%d:%02d %s" h12 minute suffix
+
+let format_snooze_until (ts_ms : float) : string =
+  let d = new%js Js.date_fromTimeValue (Js.number_of_float ts_ms) in
+  let target =
+    Date.make ~year:d##getFullYear ~month:(d##getMonth + 1) ~day:d##getDate
+  in
+  let today = today_date () in
+  let tomorrow = Date.next_day today in
+  let time_s = format_time_12h ~hour:d##getHours ~minute:d##getMinutes in
+  if Date.equal target today then "Today, " ^ time_s
+  else if Date.equal target tomorrow then "Tomorrow, " ^ time_s
+  else
+    let diff =
+      let rec count cur n =
+        if n > 6 then 7
+        else if Date.equal cur target then n
+        else count (Date.next_day cur) (n + 1)
+      in
+      if Date.compare target today > 0 then count today 0 else 7
+    in
+    if diff <= 6 then
+      Printf.sprintf "%s, %s"
+        (Date.weekday_short (Date.day_of_week target))
+        time_s
+    else
+      Printf.sprintf "%s %d, %s"
+        (Date.month_short target.Date.month)
+        target.Date.day time_s
+
+let iso_date_and_hhmm_of_ms (ts_ms : float) : string * string =
+  let d = new%js Js.date_fromTimeValue (Js.number_of_float ts_ms) in
+  let date_s =
+    Printf.sprintf "%04d-%02d-%02d" d##getFullYear (d##getMonth + 1) d##getDate
+  in
+  let time_s = Printf.sprintf "%02d:%02d" d##getHours d##getMinutes in
+  (date_s, time_s)
+
+let parse_custom_snooze ~date_iso ~time_hhmm : float option =
+  match Date.of_iso (String.trim date_iso) with
+  | None -> None
+  | Some date -> (
+      match String.split_on_char ':' (String.trim time_hhmm) with
+      | [ h_s; m_s ] -> (
+          try
+            let hour = max 0 (min 23 (int_of_string h_s)) in
+            let minute = max 0 (min 59 (int_of_string m_s)) in
+            Some (local_epoch_ms ~date ~hour ~minute)
+          with _ -> None)
+      | _ -> None)
+
+(* Gmail-style snooze presets; index 0 ("Next morning") is always the default. *)
+let snooze_presets ~(morning_hour : int) () : (string * string * float) list =
+  let now_d = new%js Js.date_now in
+  let cur_h = now_d##getHours in
+  let today = today_date () in
+  let next_morning_date =
+    if cur_h < morning_hour then today else Date.next_day today
+  in
+  let next_morning_ms =
+    local_epoch_ms ~date:next_morning_date ~hour:morning_hour ~minute:0
+  in
+  let next_morning_label =
+    if cur_h < morning_hour then "This morning" else "Tomorrow morning"
+  in
+  let later_opt =
+    if cur_h < 21 then
+      let h = min 22 (max (cur_h + 3) (morning_hour + 4)) in
+      let h = if h <= cur_h then min 23 (cur_h + 1) else h in
+      if h > cur_h then
+        let ms = local_epoch_ms ~date:today ~hour:h ~minute:0 in
+        Some ("Later today", format_snooze_until ms, ms)
+      else None
+    else None
+  in
+  let rec add_days d n =
+    if n <= 0 then d else add_days (Date.next_day d) (n - 1)
+  in
+  let dow = Date.day_of_week today in
+  let sat_offset =
+    let raw = (6 - dow + 7) mod 7 in
+    if raw = 0 then 7 else raw
+  in
+  let weekend_ms =
+    local_epoch_ms ~date:(add_days today sat_offset) ~hour:morning_hour ~minute:0
+  in
+  let mon_offset =
+    let raw = (1 - dow + 7) mod 7 in
+    if raw = 0 then 7 else raw
+  in
+  let next_week_ms =
+    local_epoch_ms ~date:(add_days today mon_offset) ~hour:morning_hour ~minute:0
+  in
+  let base =
+    [ (next_morning_label, format_snooze_until next_morning_ms, next_morning_ms) ]
+  in
+  let base =
+    match later_opt with Some x -> base @ [ x ] | None -> base
+  in
+  base
+  @ [
+      ("This weekend", format_snooze_until weekend_ms, weekend_ms);
+      ("Next week", format_snooze_until next_week_ms, next_week_ms);
+    ]
+
 let clear_children (node : #Dom.node Js.t) =
   let rec loop () =
     match Js.Opt.to_option node##.firstChild with
@@ -121,6 +240,10 @@ module Icons = struct
   let archive_restore =
     mk
       {|<rect x="2" y="4" width="20" height="5" rx="1"/><path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9"/><polyline points="9 15 12 12 15 15"/><line x1="12" y1="12" x2="12" y2="18"/>|}
+
+  let snooze =
+    mk
+      {|<circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/>|}
 
   let timer =
     mk

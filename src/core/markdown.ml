@@ -468,6 +468,7 @@ let reconcile_page_md ~now (doc : Doc.t) ~(rel_path : string) ~(md : string) :
                     children = new_children;
                     collapsed = false;
                     archived = false;
+                    snoozed_until = None;
                     pomo_done = 0;
                     created_at = now;
                     updated_at = now;

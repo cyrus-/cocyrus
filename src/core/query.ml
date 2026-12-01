@@ -214,18 +214,20 @@ let matches_clause ~context_date (page : page) (ancestor_labels : string list)
            (Syntax.extract_page_links blk.content)
   | Text needle -> Doc.contains_ci ~needle blk.content
 
-(* Memoized per-doc query evaluation cache (keyed by physical equality on [doc])
-   so repeated evaluations from nav slots, page stats, and query embeds are O(1). *)
-let eval_cache_doc : Doc.t option ref = ref None
+(* Memoized per-doc query evaluation cache (keyed by physical equality on [doc] + 30s bucket)
+   so repeated evaluations from nav slots, page stats, and query embeds are O(1) while
+   still auto-waking expired snoozes promptly. *)
+let eval_cache_key : (Doc.t * int) option ref = ref None
 let eval_cache_tbl : (string, result list) Hashtbl.t = Hashtbl.create 16
 
 (* Evaluate a query across all non-template pages in deterministic page/outline order *)
-let eval doc ~context_date ~self_block_id (q : t) : result list =
-  (match !eval_cache_doc with
-  | Some d when d == doc -> ()
+let eval ?(now_ms = 0.0) doc ~context_date ~self_block_id (q : t) : result list =
+  let bucket = int_of_float (now_ms /. 30000.0) in
+  (match !eval_cache_key with
+  | Some (d, b) when d == doc && b = bucket -> ()
   | _ ->
       Hashtbl.clear eval_cache_tbl;
-      eval_cache_doc := Some doc);
+      eval_cache_key := Some (doc, bucket));
   let cache_key =
     Date.to_iso context_date ^ "|" ^ self_block_id ^ "|" ^ q.raw_expr
   in
@@ -257,7 +259,7 @@ let eval doc ~context_date ~self_block_id (q : t) : result list =
                   let visited = StringSet.add bid visited in
                   match get_block doc bid with
                   | None -> ()
-                  | Some blk when blk.archived -> ()
+                  | Some blk when Doc.is_block_hidden ~now_ms blk -> ()
                   | Some blk ->
                       if
                         bid <> self_block_id
@@ -289,7 +291,7 @@ let eval doc ~context_date ~self_block_id (q : t) : result list =
       res
 
 (* Page stats that also count open/done todos inside any live {{query: ...}} embeds on the page *)
-let page_stats doc ~today page_id : Doc.page_stats =
+let page_stats ?(now_ms = 0.0) doc ~today page_id : Doc.page_stats =
   match get_page doc page_id with
   | None -> { todos_open = 0; todos_done = 0; pomos_done = 0; total_blocks = 0 }
   | Some page ->
@@ -304,7 +306,10 @@ let page_stats doc ~today page_id : Doc.page_stats =
       let pomos_done = ref 0 in
       let total_blocks = ref 0 in
       let count_todo_of (blk : block) =
-        if (not blk.archived) && not (Hashtbl.mem seen_todo_blocks blk.id) then (
+        if
+          (not (Doc.is_block_hidden ~now_ms blk))
+          && not (Hashtbl.mem seen_todo_blocks blk.id)
+        then (
           Hashtbl.add seen_todo_blocks blk.id ();
           let meta = Syntax.parse_block_meta blk.content in
           match meta.todo with
@@ -322,12 +327,14 @@ let page_stats doc ~today page_id : Doc.page_stats =
               | None -> walk_page visited rest
               | Some blk ->
                   pomos_done := !pomos_done + blk.pomo_done;
-                  if blk.archived then walk_page visited rest
+                  if Doc.is_block_hidden ~now_ms blk then walk_page visited rest
                   else (
                     incr total_blocks;
                     (match parse_block blk.content with
                     | Some q ->
-                        let hits = eval doc ~context_date ~self_block_id:blk.id q in
+                        let hits =
+                          eval ~now_ms doc ~context_date ~self_block_id:blk.id q
+                        in
                         List.iter
                           (fun h ->
                             count_todo_of h.block;

@@ -111,7 +111,9 @@ let render_page_view (st : State.t) dispatch ~page_id ~zoom_block_id =
       append container (span ~cls:"muted" ~txt:"Page not found." ());
       container
   | Some page ->
-      let stats = Query.page_stats st.doc ~today:st.today page.id in
+      let stats =
+        Query.page_stats ~now_ms:(now_ms ()) st.doc ~today:st.today page.id
+      in
       let is_daily =
         match page.kind with Doc.Daily _ -> true | _ -> false
       in
@@ -371,11 +373,12 @@ let render_all_pages_view (st : State.t) dispatch =
     |> List.filter (fun (p : Doc.page) ->
            q = "" || Doc.contains_ci ~needle:q p.title)
   in
+  let now = now_ms () in
   let bl_counts = Doc.all_backlink_counts st.doc in
   let table = div ~cls:"pages-table" () in
   List.iter
     (fun (p : Doc.page) ->
-      let stats = Doc.page_stats st.doc p.id in
+      let stats = Doc.page_stats ~now_ms:now st.doc p.id in
       let bl_count =
         Option.value
           (Hashtbl.find_opt bl_counts (String.lowercase_ascii (String.trim p.title)))

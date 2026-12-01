@@ -75,6 +75,11 @@ type popup_menu = {
   bottom_y : float;
 }
 
+type snooze_picker = {
+  block_ids : Doc.block_id list;
+  selected : int;
+}
+
 type t = {
   mutable doc : Doc.t;
   mutable undo_stack : Doc.t list;
@@ -97,6 +102,7 @@ type t = {
   mutable cmd_query : string;
   mutable cmd_selected : int;
   mutable shortcuts_open : bool;
+  mutable snooze_picker : snooze_picker option;
   mutable slash_menu : popup_menu option;
   mutable link_menu : popup_menu option;
   mutable toast : string option;
@@ -107,6 +113,7 @@ type t = {
   mutable is_loading : bool;
   mutable sync_status : Storage.sync_mode;
   mutable expanded_archives : Doc.StringSet.t;
+  mutable expanded_snoozed : Doc.StringSet.t;
   pomo : pomo_runtime;
 }
 
@@ -226,6 +233,7 @@ type action =
   | Selection_toggle_todo
   | Selection_toggle_tag of string
   | Selection_archive
+  | Selection_snooze
   | Selection_indent
   | Selection_outdent
   | Selection_copy of { cut : bool }
@@ -233,6 +241,12 @@ type action =
   | Toggle_todo of Doc.block_id
   | Toggle_archive of Doc.block_id
   | Toggle_archive_drawer of string
+  | Open_snooze_picker of Doc.block_id list
+  | Close_snooze_picker
+  | Snooze_picker_select of int
+  | Snooze_blocks of { block_ids : Doc.block_id list; until : float option }
+  | Toggle_snooze_drawer of string
+  | Set_morning_hour of int
   | Toggle_tag of { block_id : Doc.block_id; tag : string }
   | Delete_block of { pane : pane_id; block_id : Doc.block_id }
   | Append_block of {
@@ -364,6 +378,7 @@ let init ?(loading = false) ~(doc : Doc.t) ~prefs ~today =
     cmd_query = "";
     cmd_selected = 0;
     shortcuts_open = false;
+    snooze_picker = None;
     slash_menu = None;
     link_menu = None;
     toast = None;
@@ -375,6 +390,7 @@ let init ?(loading = false) ~(doc : Doc.t) ~prefs ~today =
     sync_status =
       (if loading then Storage.Prod_connecting else Storage.Dev_local);
     expanded_archives = Doc.StringSet.empty;
+    expanded_snoozed = Doc.StringSet.empty;
     pomo;
   }
 
@@ -509,6 +525,7 @@ let all_slash_items =
   [
     { cmd_id = "todo"; label = "TODO Checkbox"; hint = "Toggle task checkbox"; category = "Tasks" };
     { cmd_id = "archive"; label = "Archive Item"; hint = "Hide from view (⌘⇧↵)"; category = "Tasks" };
+    { cmd_id = "snooze"; label = "Snooze Item"; hint = "Defer until later (Alt+S)"; category = "Tasks" };
     { cmd_id = "today-tag"; label = "Mark #today"; hint = "Tag item for Today"; category = "Tasks" };
     { cmd_id = "query"; label = "Embed #today Query"; hint = "{{query: #today}} live list"; category = "Embed" };
     { cmd_id = "query-cat"; label = "Embed Category Todos"; hint = "{{query: under:\"Category\" todo}}"; category = "Embed" };

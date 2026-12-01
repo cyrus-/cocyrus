@@ -238,6 +238,7 @@ let render_shortcuts_modal dispatch =
           ("Alt + ↑ / ↓", "Move block up / down");
           ("⌘ / Ctrl + Enter", "Toggle TODO ↔ DONE on block(s)");
           ("⌘ / Ctrl + Shift + Enter", "Archive / restore block(s)");
+          ("Alt + S", "Snooze block(s) until later");
           ("⌘ / Ctrl + .", "Collapse / expand children");
           ("Click bullet dot", "Zoom into block subtree (Shift+Click checkbox for TODOs)");
         ] );
@@ -279,10 +280,157 @@ let render_shortcuts_modal dispatch =
   append backdrop modal;
   backdrop
 
+let render_snooze_picker_modal (st : State.t) dispatch
+    (sp : State.snooze_picker) =
+  let now = now_ms () in
+  let morning_hour = st.doc.settings.morning_hour in
+  let presets = snooze_presets ~morning_hour () in
+  let preset_count = List.length presets in
+  let sel_idx =
+    if preset_count = 0 then 0 else max 0 (min (preset_count - 1) sp.selected)
+  in
+  let any_snoozed =
+    List.exists
+      (fun bid ->
+        match Doc.get_block st.doc bid with
+        | Some b -> Doc.is_block_snoozed ~now_ms:now b
+        | None -> false)
+      sp.block_ids
+  in
+
+  let backdrop = div ~cls:"modal-backdrop" () in
+  backdrop##.onclick :=
+    Dom_html.handler (fun ev ->
+        match Js.Opt.to_option ev##.target with
+        | Some t when (t :> Dom.node Js.t) == (backdrop :> Dom.node Js.t) ->
+            dispatch State.Close_snooze_picker;
+            Js._false
+        | _ -> Js._true);
+
+  let modal = div ~cls:"snooze-modal" () in
+  let hdr = div ~cls:"snooze-hdr" () in
+  let hdr_left = div ~cls:"snooze-hdr-left" () in
+  append hdr_left (svg_icon ~cls:"icon-sm snooze-hdr-ico" Icons.snooze);
+  let n = List.length sp.block_ids in
+  let title_txt =
+    if n > 1 then Printf.sprintf "Snooze %d items until…" n
+    else "Snooze until…"
+  in
+  append hdr_left (span ~cls:"snooze-title" ~txt:title_txt ());
+  append hdr hdr_left;
+  let close_b =
+    btn ~cls:"icon-btn" ~title:"Cancel (Esc)"
+      ~on_click:(fun _ -> dispatch State.Close_snooze_picker)
+      ()
+  in
+  append close_b (svg_icon ~cls:"icon-sm" Icons.x_mark);
+  append hdr close_b;
+  append modal hdr;
+
+  let body = div ~cls:"snooze-body" () in
+  if any_snoozed then (
+    let unsnooze_row =
+      btn ~cls:"snooze-option-row is-unsnooze"
+        ~on_click:(fun _ ->
+          dispatch
+            (State.Snooze_blocks { block_ids = sp.block_ids; until = None }))
+        ()
+    in
+    append unsnooze_row (span ~cls:"snooze-opt-label" ~txt:"Unsnooze now" ());
+    append unsnooze_row (span ~cls:"snooze-opt-time" ~txt:"Show immediately" ());
+    append body unsnooze_row);
+
+  List.iteri
+    (fun idx (label, time_str, ts_ms) ->
+      let row =
+        btn
+          ~cls:
+            (Printf.sprintf "snooze-option-row%s"
+               (if idx = sel_idx then " is-selected" else ""))
+          ~on_click:(fun _ ->
+            dispatch
+              (State.Snooze_blocks
+                 { block_ids = sp.block_ids; until = Some ts_ms }))
+          ()
+      in
+      append row (span ~cls:"snooze-opt-label" ~txt:label ());
+      append row (span ~cls:"snooze-opt-time" ~txt:time_str ());
+      append body row)
+    presets;
+
+  (* Custom date & time picker, pre-filled with Next morning *)
+  let default_ts =
+    match presets with
+    | (_, _, ts) :: _ -> ts
+    | [] -> now +. 3600_000.0
+  in
+  let def_date, def_time = iso_date_and_hhmm_of_ms default_ts in
+  let custom_row = div ~cls:"snooze-custom-row" () in
+  let date_inp = Dom_html.createInput ~_type:(Js.string "date") doc in
+  set_classes date_inp "snooze-input";
+  date_inp##.value := Js.string def_date;
+  let time_inp = Dom_html.createInput ~_type:(Js.string "time") doc in
+  set_classes time_inp "snooze-input";
+  time_inp##.value := Js.string def_time;
+  let apply_custom () =
+    let d_s = Js.to_string date_inp##.value in
+    let t_s = Js.to_string time_inp##.value in
+    match parse_custom_snooze ~date_iso:d_s ~time_hhmm:t_s with
+    | Some ts ->
+        dispatch
+          (State.Snooze_blocks { block_ids = sp.block_ids; until = Some ts })
+    | None -> ()
+  in
+  let on_custom_keydown ev =
+    if event_key ev = "Enter" then (
+      Dom.preventDefault ev;
+      apply_custom ();
+      Js._false)
+    else Js._true
+  in
+  date_inp##.onkeydown := Dom_html.handler on_custom_keydown;
+  time_inp##.onkeydown := Dom_html.handler on_custom_keydown;
+  let set_btn =
+    btn ~cls:"primary-btn snooze-set-btn" ~txt:"Snooze"
+      ~on_click:(fun _ -> apply_custom ())
+      ()
+  in
+  append_all custom_row [ (date_inp :> Dom_html.element Js.t); (time_inp :> Dom_html.element Js.t); (set_btn :> Dom_html.element Js.t) ];
+  append body custom_row;
+
+  (* Morning hour setting right in the footer *)
+  let foot = div ~cls:"snooze-footer" () in
+  append foot (span ~cls:"snooze-foot-label" ~txt:"Morning starts at" ());
+  let sel = Dom_html.createSelect doc in
+  set_classes sel "snooze-morning-select";
+  for h = 5 to 12 do
+    let opt = Dom_html.createOption doc in
+    opt##.value := Js.string (string_of_int h);
+    opt##.textContent := Js.some (Js.string (format_time_12h ~hour:h ~minute:0));
+    if h = morning_hour then opt##.selected := Js._true;
+    append sel opt
+  done;
+  sel##.onchange :=
+    Dom_html.handler (fun _ ->
+        (try
+           let h = int_of_string (Js.to_string sel##.value) in
+           dispatch (State.Set_morning_hour h)
+         with _ -> ());
+        Js._true);
+  append foot sel;
+  append body foot;
+
+  append modal body;
+  append backdrop modal;
+  backdrop
+
 let render_overlays (st : State.t) dispatch =
   let frag = div ~cls:"overlays-root" () in
   if st.cmd_palette_open then append frag (render_cmd_palette st dispatch);
   if st.shortcuts_open then append frag (render_shortcuts_modal dispatch);
+  (match st.snooze_picker with
+  | Some sp -> append frag (render_snooze_picker_modal st dispatch sp)
+  | None -> ());
 
   (* Pomodoro completion banner *)
   (match st.pomo.completed_banner with
@@ -336,6 +484,9 @@ let render_overlays (st : State.t) dispatch =
       append bar
         (mk_btn ~title:"Toggle #today on selected" "#today"
            (State.Selection_toggle_tag "today"));
+      append bar
+        (mk_btn ~title:"Snooze selected items (Alt+S)" "Snooze"
+           State.Selection_snooze);
       append bar
         (mk_btn ~title:"Archive selected items (⌘⇧Enter)" "Archive"
            State.Selection_archive);

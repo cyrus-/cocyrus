@@ -21,6 +21,8 @@ let json_of_block (b : block) : Yojson.Safe.t =
       ("children", `List (List.map (fun s -> `String s) b.children));
       ("collapsed", `Bool b.collapsed);
       ("archived", `Bool b.archived);
+      ( "snoozed_until",
+        match b.snoozed_until with Some ts -> `Float ts | None -> `Null );
       ("pomo_done", `Int b.pomo_done);
       ("created_at", `Float b.created_at);
       ("updated_at", `Float b.updated_at);
@@ -59,6 +61,11 @@ let block_of_json = function
             children = string_list_field fields "children";
             collapsed = bool_field fields "collapsed" false;
             archived = bool_field fields "archived" false;
+            snoozed_until =
+              (match List.assoc_opt "snoozed_until" fields with
+              | Some (`Float f) when f > 0.0 -> Some f
+              | Some (`Int i) when i > 0 -> Some (float_of_int i)
+              | _ -> None);
             pomo_done = int_field fields "pomo_done" 0;
             created_at = float_field fields "created_at" 0.0;
             updated_at = float_field fields "updated_at" 0.0;
@@ -106,6 +113,7 @@ let json_of_settings (s : settings) : Yojson.Safe.t =
       ("default_pomo_minutes", `Int s.default_pomo_minutes);
       ("short_break_minutes", `Int s.short_break_minutes);
       ("long_break_minutes", `Int s.long_break_minutes);
+      ("morning_hour", `Int s.morning_hour);
     ]
 
 let settings_of_json = function
@@ -124,6 +132,8 @@ let settings_of_json = function
           int_field fields "short_break_minutes" d.short_break_minutes;
         long_break_minutes =
           int_field fields "long_break_minutes" d.long_break_minutes;
+        morning_hour =
+          max 0 (min 23 (int_field fields "morning_hour" d.morning_hour));
       }
   | _ -> default_settings
 

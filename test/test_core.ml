@@ -555,6 +555,87 @@ let test_roam_import () =
   Alcotest.(check bool) "resolves May 1st, 2026 via find_page_by_title" true
     (Option.is_some (Doc.find_page_by_title doc "May 1st, 2026"))
 
+let test_snooze () =
+  Id.set_deterministic_seed 99;
+  let now = 1700000000000.0 in
+  let wake_ts = now +. 3600_000.0 in
+  let today = Date.make ~year:2026 ~month:11 ~day:28 in
+  let doc = Seed.create_initial_doc ~today ~now in
+  let q =
+    Option.get (Query.parse_block {|{{query: under:"Personal Projects" #today}}|} )
+  in
+  let res_before =
+    Query.eval ~now_ms:now doc ~context_date:today ~self_block_id:"none" q
+  in
+  let target = List.hd res_before in
+  let pid = Option.get (Doc.find_page_of_block doc target.block.id) in
+  let parent_id =
+    match Doc.find_parent doc target.block.id with
+    | Some (Doc.Block_parent p) -> p
+    | _ -> Alcotest.fail "expected block parent"
+  in
+
+  (* 1. Snoozing hides item from outline & query while keeping #today intact *)
+  let doc = Ops.set_snoozed ~now ~until:(Some wake_ts) doc [ target.block.id ] in
+  let snz_blk = Option.get (Doc.get_block doc target.block.id) in
+  Alcotest.(check bool) "snooze preserves #today" true
+    (Syntax.has_tag ~tag:"today" snz_blk.content);
+  Alcotest.(check bool) "is_block_snoozed true before wake_ts" true
+    (Doc.is_block_snoozed ~now_ms:now snz_blk);
+  let vis_hidden = Doc.visible_block_ids ~now_ms:now doc ~page_id:pid ~zoom_block_id:None in
+  Alcotest.(check bool) "hidden from active outline" false
+    (List.mem target.block.id vis_hidden);
+  let res_snz =
+    Query.eval ~now_ms:now doc ~context_date:today ~self_block_id:"none" q
+  in
+  Alcotest.(check bool) "hidden from live query embed" false
+    (List.exists (fun (r : Query.result) -> r.block.id = target.block.id) res_snz);
+
+  (* 2. Expanding snoozed drawer reveals snoozed child *)
+  let vis_drawer =
+    Doc.visible_block_ids ~now_ms:now
+      ~expanded_snoozed:(Doc.StringSet.singleton parent_id) doc ~page_id:pid
+      ~zoom_block_id:None
+  in
+  Alcotest.(check bool) "visible when snoozed drawer is expanded" true
+    (List.mem target.block.id vis_drawer);
+
+  (* 3. Codec roundtrips snoozed_until and custom morning_hour *)
+  let doc =
+    Ops.update_settings doc { doc.settings with morning_hour = 7 }
+  in
+  let doc_rt =
+    match Codec.of_string (Codec.to_string doc) with
+    | Ok d -> d
+    | Error e -> Alcotest.fail ("Codec roundtrip failed: " ^ e)
+  in
+  Alcotest.(check int) "morning_hour roundtrips" 7 doc_rt.settings.morning_hour;
+  let rt_blk = Option.get (Doc.get_block doc_rt target.block.id) in
+  Alcotest.(check (option (float 0.1))) "snoozed_until roundtrips" (Some wake_ts)
+    rt_blk.snoozed_until;
+
+  (* 4. Automatically wakes once wall-clock passes wake_ts *)
+  let after_wake = wake_ts +. 1000.0 in
+  let res_after =
+    Query.eval ~now_ms:after_wake doc ~context_date:today ~self_block_id:"none" q
+  in
+  Alcotest.(check bool) "reappears in live query after wake time" true
+    (List.exists (fun (r : Query.result) -> r.block.id = target.block.id) res_after);
+  let doc_woke, woke_n = Ops.wake_expired_snoozes ~now:after_wake doc in
+  Alcotest.(check int) "wake_expired_snoozes wakes 1 block" 1 woke_n;
+  let woke_blk = Option.get (Doc.get_block doc_woke target.block.id) in
+  Alcotest.(check (option (float 0.1))) "wake clears snoozed_until" None
+    woke_blk.snoozed_until;
+
+  (* 5. Archiving a snoozed block clears snoozed_until & strips #today *)
+  let doc_arch = Ops.toggle_archive ~now doc target.block.id in
+  let arch_blk = Option.get (Doc.get_block doc_arch target.block.id) in
+  Alcotest.(check bool) "archived is true" true arch_blk.archived;
+  Alcotest.(check (option (float 0.1))) "archive clears snoozed_until" None
+    arch_blk.snoozed_until;
+  Alcotest.(check bool) "archive strips #today" false
+    (Syntax.has_tag ~tag:"today" arch_blk.content)
+
 let () =
   Alcotest.run "cocyrus_core"
     [
@@ -565,4 +646,5 @@ let () =
       ("codec", [ Alcotest.test_case "json roundtrip" `Quick test_codec_roundtrip ]);
       ("markdown", [ Alcotest.test_case "bidirectional markdown sync" `Quick test_markdown_sync ]);
       ("roam", [ Alcotest.test_case "roam json importer" `Quick test_roam_import ]);
+      ("snooze", [ Alcotest.test_case "snooze hide, wake & roundtrip" `Quick test_snooze ]);
     ]

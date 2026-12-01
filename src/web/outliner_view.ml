@@ -508,9 +508,12 @@ let install_drag_select_listeners (st : State.t) dispatch =
             Js._true))
        Js._false);
 
-  (* Mobile touch gesture: swipe right on any resting item to archive (or restore if archived).
-     Delegated once at document level with zero per-row listener overhead, respecting Android's
-     left-edge back gesture (< 24px), vertical scrolling, active editing, and split-pane divider. *)
+  (* Mobile touch gestures:
+     - Swipe right on any resting item -> Archive (or Restore if archived)
+     - Swipe left on any resting item  -> Snooze picker (or Unsnooze if snoozed)
+     Delegated once at document level with zero per-row listener overhead, respecting
+     Android's left & right edge back gestures (< 24px), vertical scrolling, active editing,
+     and the split-pane divider. *)
   let add_touch_listener name ~passive handler =
     let opts =
       Js.Unsafe.obj [| ("passive", Js.Unsafe.inject (Js.bool passive)) |]
@@ -528,9 +531,10 @@ let install_drag_select_listeners (st : State.t) dispatch =
   let swipe_bg : Dom_html.divElement Js.t option ref = ref None in
   let swipe_bid : string ref = ref "" in
   let swipe_archived : bool ref = ref false in
+  let swipe_snoozed : bool ref = ref false in
   let swipe_start_x : float ref = ref 0.0 in
   let swipe_start_y : float ref = ref 0.0 in
-  let swipe_lock : [ `None | `Vertical | `Horizontal ] ref = ref `None in
+  let swipe_lock : [ `None | `Vertical | `Right | `Left ] ref = ref `None in
   let swipe_armed : bool ref = ref false in
   let swipe_last_dx : float ref = ref 0.0 in
 
@@ -577,8 +581,9 @@ let install_drag_select_listeners (st : State.t) dispatch =
       match get_touch_xy ev with
       | None -> ()
       | Some (cx, cy) ->
-          (* Leave left 24px untouched for Android system back-swipe *)
-          if cx < 24.0 then ()
+          (* Leave 24px on both screen edges untouched for Android system back-swipe *)
+          let vw = float_of_int win##.innerWidth in
+          if cx < 24.0 || cx > vw -. 24.0 then ()
           else
             match Js.Opt.to_option (Js.Unsafe.get ev (Js.string "target")) with
             | None -> ()
@@ -590,7 +595,7 @@ let install_drag_select_listeners (st : State.t) dispatch =
                       Js.Opt.test
                         (el##closest
                            (Js.string
-                              ".split-resize-handle, .mobile-kbd-toolbar, .modal-backdrop, .floating-menu, .archived-count-pill"))
+                              ".split-resize-handle, .mobile-kbd-toolbar, .modal-backdrop, .floating-menu, .archived-count-pill, .snoozed-count-pill"))
                     in
                     if not skip then
                       match
@@ -620,7 +625,8 @@ let install_drag_select_listeners (st : State.t) dispatch =
                                          (Js.string "is-query-node"))
                                   in
                                   let bid = Js.to_string bid_js in
-                                  let eligible, is_arch =
+                                  let now = now_ms () in
+                                  let eligible, is_arch, is_snz =
                                     match Doc.get_block st.doc bid with
                                     | Some b ->
                                         let meta = Syntax.parse_block_meta b.content in
@@ -630,14 +636,15 @@ let install_drag_select_listeners (st : State.t) dispatch =
                                           && String.trim b.content <> ""
                                           && not (Query.is_query_block b.content)
                                         in
-                                        (ok, b.archived)
-                                    | None -> (false, false)
+                                        (ok, b.archived, Doc.is_block_snoozed ~now_ms:now b)
+                                    | None -> (false, false, false)
                                   in
                                   if eligible then (
                                     swipe_row := Some row_el;
                                     swipe_node := Some node_el;
                                     swipe_bid := bid;
                                     swipe_archived := is_arch;
+                                    swipe_snoozed := is_snz;
                                     swipe_start_x := cx;
                                     swipe_start_y := cy;
                                     swipe_lock := `None;
@@ -660,71 +667,104 @@ let install_drag_select_listeners (st : State.t) dispatch =
                   let adx = Float.abs dx in
                   let ady = Float.abs dy in
                   if adx > 12.0 || ady > 12.0 then
-                    if dx > 12.0 && dx > ady *. 1.35 then (
-                      swipe_lock := `Horizontal;
+                    if adx > ady *. 1.35 && not (dx < 0.0 && !swipe_archived) then (
+                      let dir = if dx > 0.0 then `Right else `Left in
+                      swipe_lock := dir;
                       suppress_next_click := true;
                       node_el##.classList##add (Js.string "is-swiping");
                       let bg =
-                        div
-                          ~cls:
-                            (Printf.sprintf "swipe-archive-bg%s"
-                               (if !swipe_archived then " is-restore" else ""))
-                          ()
+                        match dir with
+                        | `Right ->
+                            let el =
+                              div
+                                ~cls:
+                                  (Printf.sprintf "swipe-archive-bg%s"
+                                     (if !swipe_archived then " is-restore" else ""))
+                                ()
+                            in
+                            append el
+                              (svg_icon ~cls:"icon-xs"
+                                 (if !swipe_archived then Icons.archive_restore
+                                  else Icons.archive));
+                            append el
+                              (span
+                                 ~txt:
+                                   (if !swipe_archived then "Restore" else "Archive")
+                                 ());
+                            el
+                        | `Left ->
+                            let el =
+                              div
+                                ~cls:
+                                  (Printf.sprintf "swipe-archive-bg is-snooze%s"
+                                     (if !swipe_snoozed then " is-restore" else ""))
+                                ()
+                            in
+                            append el
+                              (span
+                                 ~txt:
+                                   (if !swipe_snoozed then "Unsnooze" else "Snooze")
+                                 ());
+                            append el (svg_icon ~cls:"icon-xs" Icons.snooze);
+                            el
                       in
                       bg##.style##.height :=
                         Js.string (Printf.sprintf "%dpx" row_el##.offsetHeight);
-                      append bg
-                        (svg_icon ~cls:"icon-xs"
-                           (if !swipe_archived then Icons.archive_restore
-                            else Icons.archive));
-                      append bg
-                        (span
-                           ~txt:(if !swipe_archived then "Restore" else "Archive")
-                           ());
                       ignore
                         (node_el##insertBefore
                            (bg :> Dom.node Js.t)
                            (Js.some (row_el :> Dom.node Js.t)));
                       swipe_bg := Some bg)
                     else swipe_lock := `Vertical);
-                if !swipe_lock = `Horizontal then (
-                  ignore (Js.Unsafe.meth_call ev "preventDefault" [||]);
-                  let clamped = max 0.0 dx in
-                  let shift =
-                    if clamped <= 88.0 then clamped
-                    else 88.0 +. ((clamped -. 88.0) *. 0.32)
-                  in
-                  let shift = min 124.0 shift in
-                  swipe_last_dx := clamped;
-                  row_el##.style##.transition := Js.string "none";
-                  row_el##.style##.transform :=
-                    Js.string (Printf.sprintf "translate3d(%.1fpx, 0, 0)" shift);
-                  let row_w = float_of_int (max 200 row_el##.offsetWidth) in
-                  let thresh = min 82.0 (max 62.0 (row_w *. 0.25)) in
-                  let now_armed = clamped >= thresh in
-                  if now_armed <> !swipe_armed then (
-                    swipe_armed := now_armed;
-                    (match !swipe_bg with
-                    | Some bg ->
-                        if now_armed then
-                          bg##.classList##add (Js.string "is-armed")
-                        else bg##.classList##remove (Js.string "is-armed")
-                    | None -> ());
-                    if now_armed then
-                      try
-                        let nav =
-                          Js.Unsafe.get Js.Unsafe.global (Js.string "navigator")
-                        in
-                        ignore
-                          (Js.Unsafe.meth_call nav "vibrate"
-                             [| Js.Unsafe.inject 10 |])
-                      with _ -> ())))
+                match !swipe_lock with
+                | (`Right | `Left) as dir ->
+                    ignore (Js.Unsafe.meth_call ev "preventDefault" [||]);
+                    let mag =
+                      match dir with
+                      | `Right -> max 0.0 dx
+                      | `Left -> max 0.0 (-.dx)
+                    in
+                    let shift_mag =
+                      if mag <= 88.0 then mag
+                      else 88.0 +. ((mag -. 88.0) *. 0.32)
+                    in
+                    let shift_mag = min 124.0 shift_mag in
+                    let signed_shift =
+                      match dir with `Right -> shift_mag | `Left -> -.shift_mag
+                    in
+                    swipe_last_dx := mag;
+                    row_el##.style##.transition := Js.string "none";
+                    row_el##.style##.transform :=
+                      Js.string
+                        (Printf.sprintf "translate3d(%.1fpx, 0, 0)" signed_shift);
+                    let row_w = float_of_int (max 200 row_el##.offsetWidth) in
+                    let thresh = min 82.0 (max 62.0 (row_w *. 0.25)) in
+                    let now_armed = mag >= thresh in
+                    if now_armed <> !swipe_armed then (
+                      swipe_armed := now_armed;
+                      (match !swipe_bg with
+                      | Some bg ->
+                          if now_armed then
+                            bg##.classList##add (Js.string "is-armed")
+                          else bg##.classList##remove (Js.string "is-armed")
+                      | None -> ());
+                      if now_armed then
+                        try
+                          let nav =
+                            Js.Unsafe.get Js.Unsafe.global (Js.string "navigator")
+                          in
+                          ignore
+                            (Js.Unsafe.meth_call nav "vibrate"
+                               [| Js.Unsafe.inject 10 |])
+                        with _ -> ())
+                | _ -> ())
       | _ -> ());
 
   let finish_swipe ~cancelled =
     match (!swipe_row, !swipe_lock) with
-    | Some row_el, `Horizontal ->
+    | Some row_el, ((`Right | `Left) as dir) ->
         let bid = !swipe_bid in
+        let was_snoozed = !swipe_snoozed in
         let armed = (not cancelled) && !swipe_armed in
         let bg_opt = !swipe_bg in
         let node_opt = !swipe_node in
@@ -753,17 +793,33 @@ let install_drag_select_listeners (st : State.t) dispatch =
           row_el##.style##.transition := Js.string "";
           row_el##.style##.opacity := Js.string ""
         in
-        if armed && bid <> "" then (
-          row_el##.style##.transition :=
-            Js.string "transform 130ms ease-out, opacity 130ms ease-out";
-          row_el##.style##.transform := Js.string "translate3d(100%, 0, 0)";
-          row_el##.style##.opacity := Js.string "0";
-          ignore
-            (win##setTimeout
-               (Js.wrap_callback (fun () ->
-                    cleanup_el ();
-                    dispatch (State.Toggle_archive bid)))
-               (Js.number_of_float 130.0)))
+        if armed && bid <> "" then
+          match dir with
+          | `Right ->
+              row_el##.style##.transition :=
+                Js.string "transform 130ms ease-out, opacity 130ms ease-out";
+              row_el##.style##.transform := Js.string "translate3d(100%, 0, 0)";
+              row_el##.style##.opacity := Js.string "0";
+              ignore
+                (win##setTimeout
+                   (Js.wrap_callback (fun () ->
+                        cleanup_el ();
+                        dispatch (State.Toggle_archive bid)))
+                   (Js.number_of_float 130.0))
+          | `Left ->
+              row_el##.style##.transition :=
+                Js.string "transform 150ms cubic-bezier(0.2, 0.9, 0.3, 1)";
+              row_el##.style##.transform := Js.string "translate3d(0, 0, 0)";
+              ignore
+                (win##setTimeout
+                   (Js.wrap_callback (fun () ->
+                        cleanup_el ();
+                        if was_snoozed then
+                          dispatch
+                            (State.Snooze_blocks
+                               { block_ids = [ bid ]; until = None })
+                        else dispatch (State.Open_snooze_picker [ bid ])))
+                   (Js.number_of_float 140.0))
         else (
           row_el##.style##.transition :=
             Js.string "transform 170ms cubic-bezier(0.2, 0.9, 0.3, 1)";
@@ -937,6 +993,10 @@ let render_editor (st : State.t) dispatch (opts : pane_opts)
                 | "Enter" when meta_or_ctrl && shift ->
                     Dom.preventDefault ev;
                     dispatch (State.Toggle_archive blk.id);
+                    Js._false
+                | ("s" | "S" | "\xc3\x9f") when alt && not meta_or_ctrl ->
+                    Dom.preventDefault ev;
+                    dispatch (State.Open_snooze_picker [ blk.id ]);
                     Js._false
                 | "Enter" when meta_or_ctrl ->
                     Dom.preventDefault ev;
@@ -1387,6 +1447,10 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
                 | "Enter" when meta_or_ctrl && shift ->
                     Dom.preventDefault ev;
                     dispatch (State.Toggle_archive blk.id);
+                    Js._false
+                | ("s" | "S" | "\xc3\x9f") when alt && not meta_or_ctrl ->
+                    Dom.preventDefault ev;
+                    dispatch (State.Open_snooze_picker [ blk.id ]);
                     Js._false
                 | "Enter" when meta_or_ctrl ->
                     Dom.preventDefault ev;
@@ -1884,26 +1948,38 @@ let clear_node_index_for_pane pane =
   clear_tbl node_dom_index;
   clear_tbl embed_dom_index
 
-let make_archived_count_pill ?(suffix = "") (st : State.t) dispatch ~drawer_key
-    ~count =
-  let is_open = Doc.StringSet.mem drawer_key st.expanded_archives in
+let make_drawer_count_pill ?(suffix = "") ~kind (st : State.t) dispatch
+    ~drawer_key ~count =
+  let is_open, base_cls, icon, noun, action =
+    match kind with
+    | `Archived ->
+        ( Doc.StringSet.mem drawer_key st.expanded_archives,
+          "archived-count-pill",
+          Icons.archive,
+          "archived",
+          State.Toggle_archive_drawer drawer_key )
+    | `Snoozed ->
+        ( Doc.StringSet.mem drawer_key st.expanded_snoozed,
+          "snoozed-count-pill",
+          Icons.snooze,
+          "snoozed",
+          State.Toggle_snooze_drawer drawer_key )
+  in
   let b =
     btn
-      ~cls:
-        (Printf.sprintf "archived-count-pill%s"
-           (if is_open then " is-open" else ""))
+      ~cls:(Printf.sprintf "%s%s" base_cls (if is_open then " is-open" else ""))
       ~title:
-        (Printf.sprintf "%s %d archived item%s"
+        (Printf.sprintf "%s %d %s item%s"
            (if is_open then "Hide" else "Show")
-           count
+           count noun
            (if count = 1 then "" else "s"))
       ~on_click:(fun ev ->
         Dom_html.stopPropagation ev;
         pending_blur := None;
-        dispatch (State.Toggle_archive_drawer drawer_key))
+        dispatch action)
       ()
   in
-  append b (svg_icon ~cls:"icon-xxs" Icons.archive);
+  append b (svg_icon ~cls:"icon-xxs" icon);
   append b
     (span
        ~txt:
@@ -1914,10 +1990,11 @@ let make_archived_count_pill ?(suffix = "") (st : State.t) dispatch ~drawer_key
 
 (* Single unified hover-actions builder used identically for BOTH normal rows
    and transcluded rows (at every depth!), guaranteeing consistent button order:
-   [✓/+ Today]  [Archive/Restore]  [Pomodoro]  [↗ on depth-0 embed] *)
+   [✓/+ Today]  [Snooze]  [Archive/Restore]  [Pomodoro]  [↗ on depth-0 embed] *)
 let populate_row_actions (st : State.t) dispatch (opts : pane_opts)
     ~(ctx : row_context) ~depth (blk : Doc.block)
     (tray : Dom_html.divElement Js.t) =
+  let now = now_ms () in
   let meta = Syntax.parse_block_meta blk.content in
   let is_query =
     match ctx with Normal_row -> Query.is_query_block blk.content | Embed_row _ -> false
@@ -1949,6 +2026,24 @@ let populate_row_actions (st : State.t) dispatch (opts : pane_opts)
     append tray today_btn);
 
   if non_empty then (
+    let is_snz = Doc.is_block_snoozed ~now_ms:now blk in
+    if not blk.archived then (
+      let snz_btn =
+        btn
+          ~cls:
+            (if is_snz then "block-action-icon is-snooze-active"
+             else "block-action-icon")
+          ~title:
+            (if is_snz then "Reschedule or unsnooze (Alt+S)"
+             else "Snooze item (Alt+S)")
+          ~on_click:(fun ev ->
+            Dom_html.stopPropagation ev;
+            dispatch (State.Open_snooze_picker [ blk.id ]))
+          ()
+      in
+      append snz_btn (svg_icon ~cls:"icon-xs" Icons.snooze);
+      append tray snz_btn);
+
     let arch_btn =
       btn
         ~cls:
@@ -2056,11 +2151,14 @@ let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context
     | Embed_row { query_blk_id; source_page; _ } ->
         (Some query_blk_id, source_page.id, None)
   in
-  let active_children, archived_children =
-    Doc.partition_archived_children st.doc blk.children
+  let now = now_ms () in
+  let active_children, snoozed_children, archived_children =
+    Doc.partition_children ~now_ms:now st.doc blk.children
   in
   let has_children = active_children <> [] in
+  let snoozed_count = List.length snoozed_children in
   let archived_count = List.length archived_children in
+  let is_snz = Doc.is_block_snoozed ~now_ms:now blk in
   let edit_mode =
     match st.focused with
     | Some f
@@ -2082,25 +2180,27 @@ let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context
   (match ctx with
   | Normal_row ->
       set_classes node_el
-        (Printf.sprintf "block-node%s%s%s%s%s%s%s"
+        (Printf.sprintf "block-node%s%s%s%s%s%s%s%s"
            (if is_editing then " is-editing" else "")
            (if is_raw_editing then " is-raw-editing" else "")
            (if is_pomo_active then " is-pomo-active" else "")
            (if meta.heading > 0 && depth = 0 then " is-section-root" else "")
            (if is_query then " is-query-node" else "")
            (if is_sel then " is-selected" else "")
-           (if blk.archived then " is-archived" else ""));
+           (if blk.archived then " is-archived" else "")
+           (if is_snz then " is-snoozed" else ""));
       set_attr node_el "data-block-id" blk.id;
       set_attr node_el "data-node-pane" (pane_attr opts.pane);
       set_attr node_el "data-node-depth" (string_of_int depth)
   | Embed_row _ ->
       set_classes node_el
-        (Printf.sprintf "embed-node%s%s%s%s%s"
+        (Printf.sprintf "embed-node%s%s%s%s%s%s"
            (if is_editing then " is-editing" else "")
            (if is_raw_editing then " is-raw-editing" else "")
            (if is_pomo_active then " is-pomo-active" else "")
            (if is_sel then " is-selected" else "")
-           (if blk.archived then " is-archived" else ""));
+           (if blk.archived then " is-archived" else "")
+           (if is_snz then " is-snoozed" else ""));
       set_attr node_el "data-embed-block-id" blk.id);
 
   let row =
@@ -2188,7 +2288,26 @@ let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context
   attach_drag_and_drop st dispatch node_el row drag_handle blk;
 
   let body_wrap = div ~cls:"block-body" () in
+  let show_snz_pill = snoozed_count > 0 && not is_query in
   let show_arch_pill = archived_count > 0 && not is_query in
+  let make_snooze_until_badge () =
+    match blk.snoozed_until with
+    | Some ts when is_snz ->
+        let lbl = format_snooze_until ts in
+        let b =
+          btn ~cls:"snooze-until-badge"
+            ~title:("Snoozed until " ^ lbl ^ " · Click to reschedule or unsnooze")
+            ~on_click:(fun ev ->
+              Dom_html.stopPropagation ev;
+              pending_blur := None;
+              dispatch (State.Open_snooze_picker [ blk.id ]))
+            ()
+        in
+        append b (svg_icon ~cls:"icon-xxs" Icons.snooze);
+        append b (span ~txt:lbl ());
+        Some b
+    | _ -> None
+  in
   (match edit_mode with
   | Some State.Raw ->
       append body_wrap
@@ -2235,17 +2354,25 @@ let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context
             Render_inline.render_block_display ~show_checkbox:false st dispatch
               ~pane:opts.pane blk
           in
-          if show_arch_pill then (
-            let pill =
-              make_archived_count_pill st dispatch ~drawer_key:blk.id
-                ~count:archived_count
-            in
+          let append_inline_chip el =
             match Js.Opt.to_option display##.lastChild with
             | Some last -> (
                 match Js.Opt.to_option (Dom_html.CoerceTo.element last) with
-                | Some rich_el -> append rich_el pill
-                | None -> append display pill)
-            | None -> append display pill);
+                | Some rich_el -> append rich_el el
+                | None -> append display el)
+            | None -> append display el
+          in
+          (match make_snooze_until_badge () with
+          | Some badge -> append_inline_chip badge
+          | None -> ());
+          if show_snz_pill then
+            append_inline_chip
+              (make_drawer_count_pill ~kind:`Snoozed st dispatch
+                 ~drawer_key:blk.id ~count:snoozed_count);
+          if show_arch_pill then
+            append_inline_chip
+              (make_drawer_count_pill ~kind:`Archived st dispatch
+                 ~drawer_key:blk.id ~count:archived_count);
           let handle_resting_click ev =
             if target_is_interactive ev then Js._true
             else (
@@ -2282,17 +2409,25 @@ let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context
   append row body_wrap;
 
   if is_raw_editing then append row (make_raw_badge dispatch);
-  if show_arch_pill && is_editing then
-    append row
-      (make_archived_count_pill st dispatch ~drawer_key:blk.id
-         ~count:archived_count);
+  if is_editing then (
+    (match make_snooze_until_badge () with
+    | Some badge -> append row badge
+    | None -> ());
+    if show_snz_pill then
+      append row
+        (make_drawer_count_pill ~kind:`Snoozed st dispatch ~drawer_key:blk.id
+           ~count:snoozed_count);
+    if show_arch_pill then
+      append row
+        (make_drawer_count_pill ~kind:`Archived st dispatch ~drawer_key:blk.id
+           ~count:archived_count));
   append row (render_row_actions st dispatch opts ~ctx ~depth row blk);
   row
 
 and render_node (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context)
     ~depth (blk : Doc.block) =
-  let active_children, archived_children =
-    Doc.partition_archived_children st.doc blk.children
+  let active_children, snoozed_children, archived_children =
+    Doc.partition_children ~now_ms:(now_ms ()) st.doc blk.children
   in
   let node_el =
     div ~cls:(match ctx with Normal_row -> "block-node" | Embed_row _ -> "embed-node") ()
@@ -2306,6 +2441,19 @@ and render_node (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context)
         { node_el; source_page_id = source_page.id; ancestor_labels; depth });
   let row = build_row st dispatch opts ~ctx ~depth ~node_el blk in
   append node_el row;
+
+  if snoozed_children <> [] && Doc.StringSet.mem blk.id st.expanded_snoozed then (
+    let tray = div ~cls:"snoozed-children-tray" () in
+    append tray (div ~cls:"snoozed-tray-label" ~children:[ text "Snoozed" ] ());
+    List.iter
+      (fun cid ->
+        match Doc.get_block st.doc cid with
+        | None -> ()
+        | Some child ->
+            append tray
+              (render_node st dispatch opts ~ctx ~depth:(depth + 1) child))
+      snoozed_children;
+    append node_el tray);
 
   if archived_children <> [] && Doc.StringSet.mem blk.id st.expanded_archives then (
     let tray = div ~cls:"archived-children-tray" () in
@@ -2339,7 +2487,8 @@ and render_query_embed (st : State.t) dispatch (opts : pane_opts)
     (blk : Doc.block) (q : Query.t) =
   let ctx_date = context_date_for_page st opts.page_id in
   let raw_results =
-    Query.eval st.doc ~context_date:ctx_date ~self_block_id:blk.id q
+    Query.eval ~now_ms:(now_ms ()) st.doc ~context_date:ctx_date
+      ~self_block_id:blk.id q
   in
   let hit_set =
     List.fold_left
@@ -2487,8 +2636,8 @@ let patch_embedded_row_in_place (st : State.t) dispatch (opts : pane_opts)
 let render_tree (st : State.t) dispatch (opts : pane_opts) root_ids =
   clear_node_index_for_pane opts.pane;
   let container = div ~cls:"outliner-tree" () in
-  let active_roots, archived_roots =
-    Doc.partition_archived_children st.doc root_ids
+  let active_roots, snoozed_roots, archived_roots =
+    Doc.partition_children ~now_ms:(now_ms ()) st.doc root_ids
   in
   List.iter
     (fun bid ->
@@ -2497,18 +2646,35 @@ let render_tree (st : State.t) dispatch (opts : pane_opts) root_ids =
       | Some blk ->
           append container (render_block_node st dispatch opts ~depth:0 blk))
     active_roots;
-  if archived_roots <> [] then (
+  if snoozed_roots <> [] || archived_roots <> [] then (
     let drawer_key =
       match opts.zoom_block_id with
       | Some zid -> zid
       | None -> "page:" ^ opts.page_id
     in
     let footer = div ~cls:"page-archived-footer" () in
-    append footer
-      (make_archived_count_pill ~suffix:"archived" st dispatch ~drawer_key
-         ~count:(List.length archived_roots));
+    if snoozed_roots <> [] then
+      append footer
+        (make_drawer_count_pill ~suffix:"snoozed" ~kind:`Snoozed st dispatch
+           ~drawer_key ~count:(List.length snoozed_roots));
+    if archived_roots <> [] then
+      append footer
+        (make_drawer_count_pill ~suffix:"archived" ~kind:`Archived st dispatch
+           ~drawer_key ~count:(List.length archived_roots));
     append container footer;
-    if Doc.StringSet.mem drawer_key st.expanded_archives then (
+    if snoozed_roots <> [] && Doc.StringSet.mem drawer_key st.expanded_snoozed
+    then (
+      let tray = div ~cls:"snoozed-children-tray is-root-tray" () in
+      List.iter
+        (fun bid ->
+          match Doc.get_block st.doc bid with
+          | None -> ()
+          | Some blk ->
+              append tray (render_block_node st dispatch opts ~depth:0 blk))
+        snoozed_roots;
+      append container tray);
+    if archived_roots <> [] && Doc.StringSet.mem drawer_key st.expanded_archives
+    then (
       let tray = div ~cls:"archived-children-tray is-root-tray" () in
       List.iter
         (fun bid ->
@@ -2739,6 +2905,21 @@ let render_floating_popups (st : State.t) dispatch =
       let is_archived =
         match blk_opt with Some b -> b.archived | None -> false
       in
+      let is_snoozed =
+        match blk_opt with
+        | Some b -> Doc.is_block_snoozed ~now_ms:(now_ms ()) b
+        | None -> false
+      in
+      if not is_archived then (
+        let snz_btn =
+          mk_btn
+            ~cls:(if is_snoozed then "mkbd-btn is-active" else "mkbd-btn")
+            ~label:""
+            ~title:(if is_snoozed then "Reschedule or unsnooze" else "Snooze item")
+            (fun () -> dispatch (State.Open_snooze_picker [ f.block_id ]))
+        in
+        append snz_btn (svg_icon ~cls:"icon-sm" Icons.snooze);
+        append bar snz_btn);
       let arch_btn =
         mk_btn
           ~cls:(if is_archived then "mkbd-btn is-active" else "mkbd-btn")

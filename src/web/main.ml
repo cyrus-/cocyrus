@@ -89,13 +89,15 @@ let visible_embed_block_ids (st : State.t) ~host_block_id =
       match Query.parse_block qblk.content with
       | None -> []
       | Some q ->
+          let now = now_ms () in
           let ctx_date =
             match Doc.find_page_of_block st.doc host_block_id with
             | Some pid -> Outliner_view.context_date_for_page st pid
             | None -> st.today
           in
           let raw =
-            Query.eval st.doc ~context_date:ctx_date ~self_block_id:host_block_id q
+            Query.eval ~now_ms:now st.doc ~context_date:ctx_date
+              ~self_block_id:host_block_id q
           in
           let hit_set =
             List.fold_left
@@ -112,8 +114,15 @@ let visible_embed_block_ids (st : State.t) ~host_block_id =
               raw
           in
           let rec walk_children parent_id visited acc ids =
-            let active_ids, archived_ids =
-              Doc.partition_archived_children st.doc ids
+            let active_ids, snoozed_ids, archived_ids =
+              Doc.partition_children ~now_ms:now st.doc ids
+            in
+            let visited, acc =
+              if
+                snoozed_ids <> []
+                && Doc.StringSet.mem parent_id st.expanded_snoozed
+              then walk visited acc snoozed_ids
+              else (visited, acc)
             in
             let visited, acc =
               if
@@ -135,8 +144,15 @@ let visible_embed_block_ids (st : State.t) ~host_block_id =
                       let acc = bid :: acc in
                       let visited, acc =
                         if b.collapsed then
-                          let _, archived_ids =
-                            Doc.partition_archived_children st.doc b.children
+                          let _, snoozed_ids, archived_ids =
+                            Doc.partition_children ~now_ms:now st.doc b.children
+                          in
+                          let visited, acc =
+                            if
+                              snoozed_ids <> []
+                              && Doc.StringSet.mem bid st.expanded_snoozed
+                            then walk visited acc snoozed_ids
+                            else (visited, acc)
                           in
                           if
                             archived_ids <> []
@@ -164,7 +180,8 @@ let is_top_level_embed_hit (st : State.t) ~host_block_id ~block_id =
             | None -> st.today
           in
           let raw =
-            Query.eval st.doc ~context_date:ctx_date ~self_block_id:host_block_id q
+            Query.eval ~now_ms:(now_ms ()) st.doc ~context_date:ctx_date
+              ~self_block_id:host_block_id q
           in
           let hit_set =
             List.fold_left
@@ -199,8 +216,9 @@ let selectable_visible_ids (st : State.t) ~embed_host ~page_id ~zoom =
   match embed_host with
   | Some qid -> visible_embed_block_ids st ~host_block_id:qid
   | None ->
-      Doc.visible_block_ids ~expanded_archives:st.expanded_archives st.doc
-        ~page_id ~zoom_block_id:zoom
+      Doc.visible_block_ids ~now_ms:(now_ms ())
+        ~expanded_archives:st.expanded_archives
+        ~expanded_snoozed:st.expanded_snoozed st.doc ~page_id ~zoom_block_id:zoom
       |> List.filter (fun bid ->
              match Doc.get_block st.doc bid with
              | Some b -> not (Query.is_query_block b.content)
@@ -210,6 +228,8 @@ let selectable_visible_ids (st : State.t) ~embed_host ~page_id ~zoom =
    holding down ArrowUp/ArrowDown without re-walking all visible blocks! *)
 let nav_slots_cache :
     (Doc.t
+    * int
+    * Doc.StringSet.t
     * Doc.StringSet.t
     * Doc.page_id
     * Doc.block_id option
@@ -220,14 +240,19 @@ let nav_slots_cache :
 
 let navigable_slots_arr (st : State.t) ~page_id ~zoom :
     (Doc.block_id option * Doc.block_id) array =
+  let now = now_ms () in
+  let bucket = int_of_float (now /. 30_000.0) in
   match !nav_slots_cache with
-  | Some (d, ea, pid, z, arr)
-    when d == st.doc && ea == st.expanded_archives && pid = page_id && z = zoom ->
+  | Some (d, bkt, ea, es, pid, z, arr)
+    when d == st.doc && bkt = bucket && ea == st.expanded_archives
+         && es == st.expanded_snoozed && pid = page_id && z = zoom ->
       arr
   | _ ->
       let raw_ids =
-        Doc.visible_block_ids ~expanded_archives:st.expanded_archives st.doc
-          ~page_id ~zoom_block_id:zoom
+        Doc.visible_block_ids ~now_ms:now
+          ~expanded_archives:st.expanded_archives
+          ~expanded_snoozed:st.expanded_snoozed st.doc ~page_id
+          ~zoom_block_id:zoom
       in
       let lst =
         List.concat_map
@@ -241,7 +266,15 @@ let navigable_slots_arr (st : State.t) ~page_id ~zoom :
           raw_ids
       in
       let arr = Array.of_list lst in
-      nav_slots_cache := Some (st.doc, st.expanded_archives, page_id, zoom, arr);
+      nav_slots_cache :=
+        Some
+          ( st.doc,
+            bucket,
+            st.expanded_archives,
+            st.expanded_snoozed,
+            page_id,
+            zoom,
+            arr );
       arr
 
 let delete_selection_and_focus ~now (st : State.t) (s : State.block_selection) =
@@ -1168,8 +1201,10 @@ let boot () =
           | None -> (
               (* Fallback when arrowing out of a raw {{query: ...}} editor *)
               let raw_ids =
-                Doc.visible_block_ids st.doc ~page_id:host_page_id
-                  ~zoom_block_id:host_zoom
+                Doc.visible_block_ids ~now_ms:(now_ms ())
+                  ~expanded_archives:st.expanded_archives
+                  ~expanded_snoozed:st.expanded_snoozed st.doc
+                  ~page_id:host_page_id ~zoom_block_id:host_zoom
               in
               match Ops.list_index_of block_id raw_ids with
               | Some ridx ->
@@ -1403,6 +1438,104 @@ let boot () =
             save_and_render ();
             show_toast
               (Printf.sprintf "Archived %d item%s" n (if n = 1 then "" else "s")))
+    | State.Selection_snooze -> (
+        match st.selection with
+        | None -> ()
+        | Some s -> dispatch (State.Open_snooze_picker s.block_ids))
+    | State.Open_snooze_picker block_ids ->
+        if block_ids <> [] then (
+          st.cmd_palette_open <- false;
+          st.shortcuts_open <- false;
+          st.slash_menu <- None;
+          st.link_menu <- None;
+          (match Js.Opt.to_option doc##.activeElement with
+          | Some el -> (try el##blur with _ -> ())
+          | None -> ());
+          st.snooze_picker <- Some { block_ids; selected = 0 };
+          render_modals ())
+    | State.Close_snooze_picker ->
+        st.snooze_picker <- None;
+        render_modals ()
+    | State.Snooze_picker_select idx -> (
+        match st.snooze_picker with
+        | Some sp ->
+            let presets =
+              snooze_presets ~morning_hour:st.doc.settings.morning_hour ()
+            in
+            let count = max 1 (List.length presets) in
+            let next = ((idx mod count) + count) mod count in
+            st.snooze_picker <- Some { sp with selected = next };
+            render_modals ()
+        | None -> ())
+    | State.Snooze_blocks { block_ids; until } ->
+        if block_ids <> [] then (
+          let next_focus_if_hidden =
+            match (until, st.focused) with
+            | Some ts, Some f when ts > now && List.mem f.block_id block_ids -> (
+                match pane_opts_for f.pane with
+                | None -> None
+                | Some opts ->
+                    let slots =
+                      navigable_slots_arr st ~page_id:opts.page_id
+                        ~zoom:opts.zoom_block_id
+                    in
+                    let slen = Array.length slots in
+                    let rec find i =
+                      if i >= slen then None
+                      else if slots.(i) = (f.embed_host, f.block_id) then Some i
+                      else find (i + 1)
+                    in
+                    match find 0 with
+                    | Some idx ->
+                        let pick =
+                          if idx + 1 < slen then Some slots.(idx + 1)
+                          else if idx - 1 >= 0 then Some slots.(idx - 1)
+                          else None
+                        in
+                        Option.map
+                          (fun (eh, bid) ->
+                            {
+                              f with
+                              embed_host = eh;
+                              block_id = bid;
+                              caret = `Start;
+                            })
+                          pick
+                    | None -> None)
+            | _, other -> other
+          in
+          State.push_undo st;
+          st.doc <- Ops.set_snoozed ~now ~until st.doc block_ids;
+          st.snooze_picker <- None;
+          st.selection <- None;
+          st.focused <- next_focus_if_hidden;
+          st.slash_menu <- None;
+          st.link_menu <- None;
+          save_and_render ();
+          let n = List.length block_ids in
+          match until with
+          | Some ts ->
+              let label = format_snooze_until ts in
+              show_toast
+                (if n > 1 then
+                   Printf.sprintf "Snoozed %d items until %s" n label
+                 else Printf.sprintf "Snoozed until %s" label)
+          | None ->
+              show_toast
+                (if n > 1 then Printf.sprintf "Unsnoozed %d items" n
+                 else "Unsnoozed"))
+    | State.Toggle_snooze_drawer drawer_key ->
+        st.expanded_snoozed <-
+          (if Doc.StringSet.mem drawer_key st.expanded_snoozed then
+             Doc.StringSet.remove drawer_key st.expanded_snoozed
+           else Doc.StringSet.add drawer_key st.expanded_snoozed);
+        render_all ()
+    | State.Set_morning_hour hour ->
+        let h = max 0 (min 23 hour) in
+        st.doc <-
+          Ops.update_settings st.doc { st.doc.settings with morning_hour = h };
+        Storage.save_doc st.doc;
+        render_modals ()
     | State.Toggle_collapse block_id ->
         st.doc <- Ops.toggle_collapse st.doc block_id;
         save_and_render ()
@@ -1791,6 +1924,11 @@ let boot () =
               let cleaned = Outliner_view.strip_trailing_slash_token blk.content in
               st.doc <- Ops.update_block_content ~now st.doc block_id cleaned;
               dispatch (State.Toggle_archive block_id))
+            else if cmd_id = "snooze" then (
+              let cleaned = Outliner_view.strip_trailing_slash_token blk.content in
+              st.doc <- Ops.update_block_content ~now st.doc block_id cleaned;
+              Storage.save_doc st.doc;
+              dispatch (State.Open_snooze_picker [ block_id ]))
             else (
               State.push_undo st;
               let cleaned = Outliner_view.strip_trailing_slash_token blk.content in
@@ -1861,7 +1999,9 @@ let boot () =
         st.cmd_palette_open <- not st.cmd_palette_open;
         st.cmd_query <- "";
         st.cmd_selected <- 0;
-        if st.cmd_palette_open then st.shortcuts_open <- false;
+        if st.cmd_palette_open then (
+          st.shortcuts_open <- false;
+          st.snooze_picker <- None);
         render_modals ()
     | State.Set_cmd_query q ->
         st.cmd_query <- q;
@@ -1872,7 +2012,9 @@ let boot () =
         render_modals ()
     | State.Toggle_shortcuts ->
         st.shortcuts_open <- not st.shortcuts_open;
-        if st.shortcuts_open then st.cmd_palette_open <- false;
+        if st.shortcuts_open then (
+          st.cmd_palette_open <- false;
+          st.snooze_picker <- None);
         render_modals ()
     | State.Toggle_theme ->
         st.theme <- (match st.theme with `Light -> `Dark | `Dark -> `Light);
@@ -2225,7 +2367,37 @@ let boot () =
             let key = event_key ev in
             let meta_or_ctrl = Js.to_bool ev##.metaKey || Js.to_bool ev##.ctrlKey in
             let shift = Js.to_bool ev##.shiftKey in
+            let alt = Js.to_bool ev##.altKey in
             let in_input = is_any_text_input_focused () in
+            match st.snooze_picker with
+            | Some sp ->
+                if key = "Escape" then (
+                  Dom.preventDefault ev;
+                  dispatch State.Close_snooze_picker;
+                  Js._false)
+                else if (not (is_aux_input_focused ())) && key = "ArrowDown" then (
+                  Dom.preventDefault ev;
+                  dispatch (State.Snooze_picker_select (sp.selected + 1));
+                  Js._false)
+                else if (not (is_aux_input_focused ())) && key = "ArrowUp" then (
+                  Dom.preventDefault ev;
+                  dispatch (State.Snooze_picker_select (sp.selected - 1));
+                  Js._false)
+                else if (not (is_aux_input_focused ())) && key = "Enter" then (
+                  Dom.preventDefault ev;
+                  let presets =
+                    snooze_presets ~morning_hour:st.doc.settings.morning_hour ()
+                  in
+                  let len = List.length presets in
+                  if len > 0 then (
+                    let idx = max 0 (min (len - 1) sp.selected) in
+                    let _, _, ts = List.nth presets idx in
+                    dispatch
+                      (State.Snooze_blocks
+                         { block_ids = sp.block_ids; until = Some ts }));
+                  Js._false)
+                else Js._true
+            | None ->
             if meta_or_ctrl && (key = "k" || key = "K") then (
               Dom.preventDefault ev;
               dispatch State.Toggle_cmd_palette;
@@ -2267,6 +2439,10 @@ let boot () =
               | "Enter" when meta_or_ctrl && shift ->
                   Dom.preventDefault ev;
                   dispatch State.Selection_archive;
+                  Js._false
+              | ("s" | "S" | "\xc3\x9f") when alt && not meta_or_ctrl ->
+                  Dom.preventDefault ev;
+                  dispatch State.Selection_snooze;
                   Js._false
               | "Enter" when meta_or_ctrl ->
                   Dom.preventDefault ev;
@@ -2349,10 +2525,22 @@ let boot () =
       if rem <= 0 then complete_pomo_session ~check_todo:false
       else Pomo_bar.update_live_tick_dom st)
   in
+  let check_expired_snoozes () =
+    if not st.is_loading then (
+      let doc2, woke = Ops.wake_expired_snoozes ~now:(now_ms ()) st.doc in
+      if woke > 0 then (
+        st.doc <- doc2;
+        Storage.save_doc st.doc;
+        render_all ()))
+  in
   ignore
     (win##setInterval
        (Js.wrap_callback (fun () -> tick_pomo ()))
        (Js.number_of_float 1000.0));
+  ignore
+    (win##setInterval
+       (Js.wrap_callback (fun () -> check_expired_snoozes ()))
+       (Js.number_of_float 30_000.0));
 
   (* Keep mobile keyboard accessory toolbar anchored right above Android soft keyboard *)
   (try
@@ -2402,7 +2590,9 @@ let boot () =
               Js.to_bool (Js.Unsafe.get doc (Js.string "hidden"))
             in
             if hidden then Storage.flush_pending_save ()
-            else tick_pomo ();
+            else (
+              tick_pomo ();
+              check_expired_snoozes ());
             Js._true))
        Js._false);
 

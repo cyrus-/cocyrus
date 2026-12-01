@@ -23,6 +23,7 @@ type block = {
   children : block_id list;
   collapsed : bool;
   archived : bool;
+  snoozed_until : float option;
   pomo_done : int;
   created_at : float;
   updated_at : float;
@@ -44,6 +45,7 @@ type settings = {
   default_pomo_minutes : int;
   short_break_minutes : int;
   long_break_minutes : int;
+  morning_hour : int; (* 0..23 local hour used for "Next morning" snooze preset *)
 }
 
 type pomo_mode =
@@ -85,6 +87,7 @@ let default_settings =
     default_pomo_minutes = 25;
     short_break_minutes = 5;
     long_break_minutes = 15;
+    morning_hour = 8;
   }
 
 let default_pomo_of_settings (s : settings) : pomo_state =
@@ -285,6 +288,29 @@ let subtree_ids doc root_ids =
   let _, rev_ids = go StringSet.empty [] root_ids in
   List.rev rev_ids
 
+let is_block_snoozed ~now_ms (b : block) =
+  (not b.archived)
+  &&
+  match b.snoozed_until with
+  | Some ts when ts > now_ms -> true
+  | _ -> false
+
+let is_block_hidden ~now_ms (b : block) =
+  b.archived || is_block_snoozed ~now_ms b
+
+let partition_children ~now_ms doc child_ids =
+  let active, snoozed, archived =
+    List.fold_left
+      (fun (act, snz, arc) bid ->
+        match get_block doc bid with
+        | Some b when b.archived -> (act, snz, bid :: arc)
+        | Some b when is_block_snoozed ~now_ms b -> (act, bid :: snz, arc)
+        | Some _ -> (bid :: act, snz, arc)
+        | None -> (act, snz, arc))
+      ([], [], []) child_ids
+  in
+  (List.rev active, List.rev snoozed, List.rev archived)
+
 let partition_archived_children doc child_ids =
   let active, archived =
     List.fold_left
@@ -305,10 +331,18 @@ let count_archived_children doc child_ids =
       | _ -> n)
     0 child_ids
 
+let count_snoozed_children ~now_ms doc child_ids =
+  List.fold_left
+    (fun n bid ->
+      match get_block doc bid with
+      | Some b when is_block_snoozed ~now_ms b -> n + 1
+      | _ -> n)
+    0 child_ids
+
 (* Visible flattened block IDs in display order (respects collapsed state,
-   archived visibility via [expanded_archives], and zoom root). *)
-let visible_block_ids ?(expanded_archives = StringSet.empty) doc ~page_id
-    ~zoom_block_id =
+   snoozed/archived visibility via [expanded_snoozed]/[expanded_archives], and zoom root). *)
+let visible_block_ids ?(now_ms = 0.0) ?(expanded_archives = StringSet.empty)
+    ?(expanded_snoozed = StringSet.empty) doc ~page_id ~zoom_block_id =
   let root_key, start_ids =
     match zoom_block_id with
     | Some zid -> (
@@ -320,21 +354,30 @@ let visible_block_ids ?(expanded_archives = StringSet.empty) doc ~page_id
         | Some p -> ("page:" ^ page_id, p.children)
         | None -> ("page:" ^ page_id, []))
   in
-  let rec go_children ~archives_first parent_key visited acc ids =
-    let active_ids, archived_ids = partition_archived_children doc ids in
+  let rec go_children ~drawers_first parent_key visited acc ids =
+    let active_ids, snoozed_ids, archived_ids =
+      partition_children ~now_ms doc ids
+    in
+    let show_snoozed =
+      snoozed_ids <> [] && StringSet.mem parent_key expanded_snoozed
+    in
     let show_archived =
       archived_ids <> [] && StringSet.mem parent_key expanded_archives
     in
-    if archives_first then
+    let go_drawers visited acc =
       let visited, acc =
-        if show_archived then go_list visited acc archived_ids
+        if show_snoozed then go_list visited acc snoozed_ids
         else (visited, acc)
       in
+      if show_archived then go_list visited acc archived_ids
+      else (visited, acc)
+    in
+    if drawers_first then
+      let visited, acc = go_drawers visited acc in
       go_list visited acc active_ids
     else
       let visited, acc = go_list visited acc active_ids in
-      if show_archived then go_list visited acc archived_ids
-      else (visited, acc)
+      go_drawers visited acc
   and go_list visited acc = function
     | [] -> (visited, acc)
     | bid :: rest ->
@@ -347,19 +390,23 @@ let visible_block_ids ?(expanded_archives = StringSet.empty) doc ~page_id
               let acc = bid :: acc in
               let visited, acc =
                 if blk.collapsed then
-                  (* Even if active children are collapsed, if archived drawer is open include archived children *)
-                  let _, archived_ids =
-                    partition_archived_children doc blk.children
+                  let _, snoozed_ids, archived_ids =
+                    partition_children ~now_ms doc blk.children
+                  in
+                  let visited, acc =
+                    if snoozed_ids <> [] && StringSet.mem bid expanded_snoozed
+                    then go_list visited acc snoozed_ids
+                    else (visited, acc)
                   in
                   if archived_ids <> [] && StringSet.mem bid expanded_archives
                   then go_list visited acc archived_ids
                   else (visited, acc)
-                else go_children ~archives_first:true bid visited acc blk.children
+                else go_children ~drawers_first:true bid visited acc blk.children
               in
               go_list visited acc rest
   in
   let _, rev_ids =
-    go_children ~archives_first:false root_key StringSet.empty [] start_ids
+    go_children ~drawers_first:false root_key StringSet.empty [] start_ids
   in
   List.rev rev_ids
 
@@ -378,15 +425,16 @@ type page_stats = {
   total_blocks : int;
 }
 
-let page_stats_cache_doc : t option ref = ref None
+let page_stats_cache_key : (t * int) option ref = ref None
 let page_stats_cache_tbl : (page_id, page_stats) Hashtbl.t = Hashtbl.create 32
 
-let page_stats doc page_id =
-  (match !page_stats_cache_doc with
-  | Some d when d == doc -> ()
+let page_stats ?(now_ms = 0.0) doc page_id =
+  let bucket = int_of_float (now_ms /. 30000.0) in
+  (match !page_stats_cache_key with
+  | Some (d, b) when d == doc && b = bucket -> ()
   | _ ->
       Hashtbl.clear page_stats_cache_tbl;
-      page_stats_cache_doc := Some doc);
+      page_stats_cache_key := Some (doc, bucket));
   match Hashtbl.find_opt page_stats_cache_tbl page_id with
   | Some st -> st
   | None ->
@@ -403,8 +451,8 @@ let page_stats doc page_id =
                     match get_block doc bid with
                     | None -> walk_stats visited st rest
                     | Some blk ->
-                        if blk.archived then
-                          (* Keep completed pomos from archived items, skip open/done todo counts *)
+                        if is_block_hidden ~now_ms blk then
+                          (* Keep completed pomos from hidden items, skip open/done todo counts *)
                           let st =
                             { st with pomos_done = st.pomos_done + blk.pomo_done }
                           in

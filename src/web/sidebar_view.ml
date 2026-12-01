@@ -95,7 +95,9 @@ let render_left_rail (st : State.t) dispatch =
 
     let nav = div ~cls:"rail-nav" () in
     let today_pid = State.current_today_page_id st in
-    let today_stats = Query.page_stats st.doc ~today:st.today today_pid in
+    let today_stats =
+      Query.page_stats ~now_ms:(now_ms ()) st.doc ~today:st.today today_pid
+    in
     let is_today_active =
       match st.main_view with
       | State.Page_view { page_id; _ } -> page_id = today_pid
@@ -364,7 +366,7 @@ let render_right_pane (st : State.t) dispatch =
               append tab (svg_icon ~cls:"icon-xs tab-ico" Icons.list_checks);
             append tab (span ~cls:"right-tab-label" ~txt:page.title ());
             if is_todos then (
-              let stats = Doc.page_stats st.doc todos_id in
+              let stats = Doc.page_stats ~now_ms:(now_ms ()) st.doc todos_id in
               append tab
                 (span ~cls:"tab-count" ~txt:(string_of_int stats.todos_open) ()))
             else (

@@ -328,6 +328,11 @@ let commit_doc_diff ~(prev : Doc.t) ~(next : Doc.t) (h : doc_handle) =
                         if pb.archived <> nb.archived then
                           Js.Unsafe.set existing_js (Js.string "archived")
                             (Js.Unsafe.inject (Js.bool nb.archived));
+                        if pb.snoozed_until <> nb.snoozed_until then
+                          Js.Unsafe.set existing_js (Js.string "snoozed_until")
+                            (match nb.snoozed_until with
+                            | Some ts -> Js.Unsafe.inject ts
+                            | None -> Js.Unsafe.inject Js.null);
                         if pb.pomo_done <> nb.pomo_done then
                           Js.Unsafe.set existing_js (Js.string "pomo_done")
                             (Js.Unsafe.inject nb.pomo_done);

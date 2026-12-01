@@ -48,13 +48,14 @@ let get_children doc = function
       match get_block doc bid with Some b -> b.children | None -> [])
 
 let make_block ~now ?(id = Id.fresh ()) ?(collapsed = false) ?(archived = false)
-    ?(pomo_done = 0) ?(children = []) content =
+    ?(snoozed_until = None) ?(pomo_done = 0) ?(children = []) content =
   {
     id;
     content;
     children;
     collapsed;
     archived;
+    snoozed_until;
     pomo_done;
     created_at = now;
     updated_at = now;
@@ -210,6 +211,7 @@ let toggle_archive ~now doc block_id =
           target with
           content = next_content;
           archived = next_archived;
+          snoozed_until = (if next_archived then None else target.snoozed_until);
           updated_at = now;
         }
 
@@ -229,8 +231,43 @@ let set_archived ~now ~archived doc block_ids =
               else target.content
             in
             put_block acc
-              { target with content = next_content; archived; updated_at = now })
+              {
+                target with
+                content = next_content;
+                archived;
+                snoozed_until = (if archived then None else target.snoozed_until);
+                updated_at = now;
+              })
     doc block_ids
+
+let set_snoozed ~now ~(until : float option) doc block_ids =
+  List.fold_left
+    (fun acc bid ->
+      match get_block acc bid with
+      | None -> acc
+      | Some b ->
+          let target =
+            match resolved_ref_block acc b with Some t -> t | None -> b
+          in
+          if target.snoozed_until = until then acc
+          else
+            put_block acc
+              { target with snoozed_until = until; updated_at = now })
+    doc block_ids
+
+let wake_expired_snoozes ~now doc =
+  let woke = ref 0 in
+  let blocks =
+    StringMap.map
+      (fun (b : block) ->
+        match b.snoozed_until with
+        | Some ts when ts <= now ->
+            incr woke;
+            { b with snoozed_until = None; updated_at = now }
+        | _ -> b)
+      doc.blocks
+  in
+  if !woke = 0 then (doc, 0) else ({ doc with blocks }, !woke)
 
 let toggle_todo ~now doc block_id =
   match get_block doc block_id with
@@ -587,7 +624,9 @@ let indent_block ~now doc block_id =
             else
               let sib_id = List.nth siblings i in
               match get_block doc sib_id with
-              | Some sb when (not cur_blk.archived) && sb.archived ->
+              | Some sb
+                when (not (is_block_hidden ~now_ms:now cur_blk))
+                     && is_block_hidden ~now_ms:now sb ->
                   find_prev (i - 1)
               | Some sb -> Some sb
               | None -> find_prev (i - 1)
