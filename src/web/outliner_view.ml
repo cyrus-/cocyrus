@@ -2127,24 +2127,29 @@ let build_embedded_row (st : State.t) dispatch (opts : pane_opts)
   append row body_wrap;
 
   if is_raw_editing then append row (make_raw_badge dispatch);
-
-  (* Lazy hover actions: materialize Archive / Pomodoro / × today / ↗ buttons only on hover *)
-  let act = div ~cls:"query-result-actions" () in
-  let populated = ref false in
-  ignore
-    (Dom_html.addEventListener row (Dom.Event.make "mouseenter")
-       (Dom_html.handler (fun _ ->
-            if not !populated then (
-              populated := true;
-              populate_embed_hover_actions st dispatch ~source_page
-                ~ancestor_labels ~depth src act);
-            Js._true))
-       Js._false);
-  append row act;
   if archived_count > 0 then
     append row
       (make_archived_count_pill st dispatch ~drawer_key:src.id
          ~count:archived_count);
+
+  (* Lazy hover actions (eagerly populated when archived_count > 0 so the
+     archived count pill to its left never shifts on hover!) *)
+  let act = div ~cls:"query-result-actions" () in
+  if archived_count > 0 then
+    populate_embed_hover_actions st dispatch ~source_page ~ancestor_labels
+      ~depth src act
+  else (
+    let populated = ref false in
+    ignore
+      (Dom_html.addEventListener row (Dom.Event.make "mouseenter")
+         (Dom_html.handler (fun _ ->
+              if not !populated then (
+                populated := true;
+                populate_embed_hover_actions st dispatch ~source_page
+                  ~ancestor_labels ~depth src act);
+              Js._true))
+         Js._false));
+  append row act;
   row
 
 (* Render an embedded block (and its child sub-bullets) INLINE inside a live
@@ -2400,7 +2405,7 @@ let populate_hover_actions (st : State.t) dispatch (opts : pane_opts)
     append tray pomo_btn)
 
 let render_hover_actions (st : State.t) dispatch (opts : pane_opts)
-    (row : Dom_html.divElement Js.t) (blk : Doc.block) =
+    ?(eager = false) (row : Dom_html.divElement Js.t) (blk : Doc.block) =
   let has_today = Syntax.has_tag ~tag:"today" blk.content in
   let pinned_today =
     has_today && (not opts.is_daily_note) && not opts.is_template
@@ -2412,7 +2417,7 @@ let render_hover_actions (st : State.t) dispatch (opts : pane_opts)
            (if pinned_today then " has-pinned-pill" else ""))
       ()
   in
-  if pinned_today then populate_hover_actions st dispatch opts blk tray
+  if pinned_today || eager then populate_hover_actions st dispatch opts blk tray
   else (
     let populated = ref false in
     ignore
@@ -2606,11 +2611,12 @@ let build_block_row (st : State.t) dispatch (opts : pane_opts) ~depth
   append row body_wrap;
 
   if is_raw_editing then append row (make_raw_badge dispatch);
-  append row (render_hover_actions st dispatch opts row blk);
-  if archived_count > 0 && not is_query then
+  let has_arch_pill = archived_count > 0 && not is_query in
+  if has_arch_pill then
     append row
       (make_archived_count_pill st dispatch ~drawer_key:blk.id
          ~count:archived_count);
+  append row (render_hover_actions st dispatch opts ~eager:has_arch_pill row blk);
   row
 
 let rec render_block_node (st : State.t) dispatch (opts : pane_opts) ~depth
