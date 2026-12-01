@@ -1140,6 +1140,10 @@ let render_editor (st : State.t) dispatch (opts : pane_opts)
                            });
                       Js._false)
                     else Js._true
+                | ("Home" | "End") when not meta_or_ctrl && not alt ->
+                    Dom.preventDefault ev;
+                    move_textarea_home_end ta ~to_end:(key = "End") ~extend:shift;
+                    Js._false
                 | ("e" | "E") when meta_or_ctrl ->
                     Dom.preventDefault ev;
                     dispatch (State.Switch_edit_mode State.Wysiwyg);
@@ -1439,6 +1443,10 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
                        || (Js.to_bool ev##.metaKey && shift) ->
                     Dom.preventDefault ev;
                     if toggle_selection_highlight ed then sync_live_content ();
+                    Js._false
+                | ("Home" | "End") when not meta_or_ctrl && not alt ->
+                    Dom.preventDefault ev;
+                    move_editable_home_end ed ~to_end:(key = "End") ~extend:shift;
                     Js._false
                 | ("e" | "E") when meta_or_ctrl ->
                     Dom.preventDefault ev;

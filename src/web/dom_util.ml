@@ -909,6 +909,89 @@ let get_editable_caret_info (el : #Dom_html.element Js.t) =
       (caret_offset, sel_len, total_len, at_first, at_last)
   with _ -> (0, 0, 0, true, true)
 
+(* Move or extend selection to start/end of visual line inside a contenteditable
+   block without letting macOS browsers scroll the outer scroll container. *)
+let move_editable_home_end (el : #Dom_html.element Js.t) ~(to_end : bool)
+    ~(extend : bool) =
+  try
+    let sel = Js.Unsafe.meth_call win "getSelection" [||] in
+    let has_modify =
+      Js.Optdef.test (Js.Unsafe.get sel (Js.string "modify"))
+    in
+    if has_modify then (
+      let alter = if extend then "extend" else "move" in
+      let dir = if to_end then "forward" else "backward" in
+      ignore
+        (Js.Unsafe.meth_call sel "modify"
+           [|
+             Js.Unsafe.inject (Js.string alter);
+             Js.Unsafe.inject (Js.string dir);
+             Js.Unsafe.inject (Js.string "lineboundary");
+           |]);
+      (* Safety guard: ensure focusNode stayed inside [el] *)
+      let fn = Js.Unsafe.get sel (Js.string "focusNode") in
+      let inside =
+        Js.Opt.test fn
+        && Js.to_bool
+             (Js.Unsafe.meth_call el "contains" [| Js.Unsafe.inject fn |])
+      in
+      if not inside then
+        if to_end then place_caret_end_editable el
+        else place_caret_in_editable el 0)
+    else if to_end then place_caret_end_editable el
+    else place_caret_in_editable el 0
+  with _ ->
+    if to_end then place_caret_end_editable el
+    else place_caret_in_editable el 0
+
+(* Move or extend selection to start/end of logical line inside a <textarea>
+   without letting macOS scroll the outer container. *)
+let move_textarea_home_end (ta : Dom_html.textAreaElement Js.t) ~(to_end : bool)
+    ~(extend : bool) =
+  try
+    let s = Js.to_string ta##.value in
+    let len = String.length s in
+    let sel_start : int = Js.Unsafe.get ta (Js.string "selectionStart") in
+    let sel_end : int = Js.Unsafe.get ta (Js.string "selectionEnd") in
+    let dir_str =
+      try Js.to_string (Js.Unsafe.get ta (Js.string "selectionDirection"))
+      with _ -> "forward"
+    in
+    let anchor, focus =
+      if dir_str = "backward" then (sel_end, sel_start) else (sel_start, sel_end)
+    in
+    let line_start pos =
+      let rec find i =
+        if i <= 0 then 0
+        else if s.[i - 1] = '\n' then i
+        else find (i - 1)
+      in
+      find (min pos len)
+    in
+    let line_end pos =
+      let rec find i =
+        if i >= len then len
+        else if s.[i] = '\n' then i
+        else find (i + 1)
+      in
+      find (min pos len)
+    in
+    let target = if to_end then line_end focus else line_start focus in
+    if extend then
+      let lo, hi, next_dir =
+        if target < anchor then (target, anchor, "backward")
+        else (anchor, target, "forward")
+      in
+      ignore
+        (Js.Unsafe.meth_call ta "setSelectionRange"
+           [|
+             Js.Unsafe.inject lo;
+             Js.Unsafe.inject hi;
+             Js.Unsafe.inject (Js.string next_dir);
+           |])
+    else set_caret ta target
+  with _ -> ()
+
 (* Clone editable element contents before & after the current caret into two DocumentFragments *)
 let clone_editable_split (el : #Dom_html.element Js.t) =
   try
