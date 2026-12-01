@@ -409,6 +409,7 @@ let import_yojson ?(config = default_config) ?(now = 1795950000000.0)
             content;
             children = child_ids;
             collapsed;
+            archived = false;
             pomo_done;
             created_at = rb.create_time;
             updated_at = rb.edit_time;

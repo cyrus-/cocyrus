@@ -3092,3 +3092,84 @@ button {
   color: var(--danger);
   text-align: center;
 }
+
+/* Archived items: ultra-compact parent count pill & expandable drawer */
+.archived-count-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5px;
+  height: 16px;
+  padding: 0 5px;
+  margin-left: 4px;
+  margin-top: 2px;
+  border-radius: var(--radius-pill);
+  border: 1px solid transparent;
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0.72;
+  transition: opacity 0.12s, background 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.archived-count-pill svg {
+  width: 9.5px;
+  height: 9.5px;
+}
+
+.archived-count-pill:hover {
+  opacity: 1;
+  color: var(--text-secondary);
+  border-color: var(--border);
+}
+
+.archived-count-pill.is-open {
+  opacity: 1;
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.archived-children-tray {
+  margin-left: 14px;
+  padding-left: 8px;
+  margin-top: 2px;
+  margin-bottom: 3px;
+  border-left: 1.5px dashed var(--border);
+}
+
+.archived-children-tray.is-root-tray {
+  margin-left: 4px;
+  padding-left: 8px;
+}
+
+.block-node.is-archived > .block-row,
+.embed-node.is-archived > .block-row {
+  opacity: 0.62;
+}
+
+.block-node.is-archived > .block-row:hover,
+.block-node.is-archived.is-editing > .block-row,
+.embed-node.is-archived > .block-row:hover,
+.embed-node.is-archived.is-editing > .block-row {
+  opacity: 0.96;
+}
+
+.block-action-icon.is-restore {
+  color: var(--accent);
+}
+
+.page-archived-footer {
+  margin-top: 8px;
+  padding-left: 18px;
+}
+
+.page-archived-footer .archived-count-pill {
+  height: 19px;
+  padding: 0 7px;
+  font-size: 10px;
+}

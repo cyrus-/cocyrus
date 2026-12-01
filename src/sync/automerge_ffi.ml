@@ -325,6 +325,9 @@ let commit_doc_diff ~(prev : Doc.t) ~(next : Doc.t) (h : doc_handle) =
                         if pb.collapsed <> nb.collapsed then
                           Js.Unsafe.set existing_js (Js.string "collapsed")
                             (Js.Unsafe.inject (Js.bool nb.collapsed));
+                        if pb.archived <> nb.archived then
+                          Js.Unsafe.set existing_js (Js.string "archived")
+                            (Js.Unsafe.inject (Js.bool nb.archived));
                         if pb.pomo_done <> nb.pomo_done then
                           Js.Unsafe.set existing_js (Js.string "pomo_done")
                             (Js.Unsafe.inject nb.pomo_done);

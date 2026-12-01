@@ -662,6 +662,10 @@ let render_editor (st : State.t) dispatch (opts : pane_opts)
             | _ -> (
                 (* 3. Standard Outliner Shortcuts *)
                 match key with
+                | "Enter" when meta_or_ctrl && shift ->
+                    Dom.preventDefault ev;
+                    dispatch (State.Toggle_archive blk.id);
+                    Js._false
                 | "Enter" when meta_or_ctrl ->
                     Dom.preventDefault ev;
                     dispatch (State.Toggle_todo blk.id);
@@ -1107,6 +1111,10 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
                 | ("e" | "E") when meta_or_ctrl ->
                     Dom.preventDefault ev;
                     dispatch (State.Switch_edit_mode State.Raw);
+                    Js._false
+                | "Enter" when meta_or_ctrl && shift ->
+                    Dom.preventDefault ev;
+                    dispatch (State.Toggle_archive blk.id);
                     Js._false
                 | "Enter" when meta_or_ctrl ->
                     Dom.preventDefault ev;
@@ -1576,10 +1584,55 @@ let embed_dom_index : (string, embed_node_entry) Hashtbl.t = Hashtbl.create 128
 let embed_index_key pane query_blk_id bid =
   pane_attr pane ^ ":" ^ query_blk_id ^ ":" ^ bid
 
+let make_archived_count_pill ?(suffix = "") (st : State.t) dispatch ~drawer_key
+    ~count =
+  let is_open = Doc.StringSet.mem drawer_key st.expanded_archives in
+  let b =
+    btn
+      ~cls:
+        (Printf.sprintf "archived-count-pill%s"
+           (if is_open then " is-open" else ""))
+      ~title:
+        (Printf.sprintf "%s %d archived item%s"
+           (if is_open then "Hide" else "Show")
+           count
+           (if count = 1 then "" else "s"))
+      ~on_click:(fun ev ->
+        Dom_html.stopPropagation ev;
+        pending_blur := None;
+        dispatch (State.Toggle_archive_drawer drawer_key))
+      ()
+  in
+  append b (svg_icon ~cls:"icon-xxs" Icons.archive);
+  append b
+    (span
+       ~txt:
+         (if suffix = "" then string_of_int count
+          else Printf.sprintf "%d %s" count suffix)
+       ());
+  b
+
 let populate_embed_hover_actions (st : State.t) dispatch ~(source_page : Doc.page)
     ~(ancestor_labels : string list) ~depth (src : Doc.block)
     (act : Dom_html.divElement Js.t) =
   if String.trim src.content <> "" then (
+    let arch_btn =
+      btn
+        ~cls:
+          (if src.archived then "block-action-icon is-restore"
+           else "block-action-icon")
+        ~title:
+          (if src.archived then "Restore from archive (⌘⇧Enter)"
+           else "Archive item (⌘⇧Enter)")
+        ~on_click:(fun ev ->
+          Dom_html.stopPropagation ev;
+          dispatch (State.Toggle_archive src.id))
+        ()
+    in
+    append arch_btn
+      (svg_icon ~cls:"icon-xs"
+         (if src.archived then Icons.archive_restore else Icons.archive));
+    append act arch_btn;
     let mins =
       Option.value
         (Syntax.extract_pomo_minutes src.content)
@@ -1643,7 +1696,11 @@ let build_embedded_row (st : State.t) dispatch (opts : pane_opts)
     ~(query_blk_id : Doc.block_id) ~(source_page : Doc.page)
     ~(ancestor_labels : string list) ~depth
     ~(node_el : Dom_html.divElement Js.t) (src : Doc.block) =
-  let has_children = src.children <> [] in
+  let active_children, archived_children =
+    Doc.partition_archived_children st.doc src.children
+  in
+  let has_children = active_children <> [] in
+  let archived_count = List.length archived_children in
   let edit_mode =
     match st.focused with
     | Some f
@@ -1660,11 +1717,12 @@ let build_embedded_row (st : State.t) dispatch (opts : pane_opts)
     is_block_selected st ~pane:opts.pane ~embed_host:(Some query_blk_id) src.id
   in
   set_classes node_el
-    (Printf.sprintf "embed-node%s%s%s%s"
+    (Printf.sprintf "embed-node%s%s%s%s%s"
        (if is_editing then " is-editing" else "")
        (if is_raw_editing then " is-raw-editing" else "")
        (if is_pomo_active then " is-pomo-active" else "")
-       (if is_sel then " is-selected" else ""));
+       (if is_sel then " is-selected" else "")
+       (if src.archived then " is-archived" else ""));
   set_attr node_el "data-embed-block-id" src.id;
 
   let row = div ~cls:"block-row query-result-row" () in
@@ -1797,8 +1855,12 @@ let build_embedded_row (st : State.t) dispatch (opts : pane_opts)
   append row body_wrap;
 
   if is_raw_editing then append row (make_raw_badge dispatch);
+  if archived_count > 0 then
+    append row
+      (make_archived_count_pill st dispatch ~drawer_key:src.id
+         ~count:archived_count);
 
-  (* Lazy hover actions: materialize Pomodoro / × today / ↗ buttons only on hover *)
+  (* Lazy hover actions: materialize Archive / Pomodoro / × today / ↗ buttons only on hover *)
   let act = div ~cls:"query-result-actions" () in
   let populated = ref false in
   ignore
@@ -1818,7 +1880,9 @@ let build_embedded_row (st : State.t) dispatch (opts : pane_opts)
 let rec render_embedded_node (st : State.t) dispatch (opts : pane_opts)
     ~(query_blk_id : Doc.block_id) ~(source_page : Doc.page)
     ~(ancestor_labels : string list) ~depth (src : Doc.block) =
-  let has_children = src.children <> [] in
+  let active_children, archived_children =
+    Doc.partition_archived_children st.doc src.children
+  in
   let node_el = div ~cls:"embed-node" () in
   Hashtbl.replace embed_dom_index
     (embed_index_key opts.pane query_blk_id src.id)
@@ -1829,7 +1893,7 @@ let rec render_embedded_node (st : State.t) dispatch (opts : pane_opts)
   in
   append node_el row;
 
-  if has_children && not src.collapsed then (
+  if active_children <> [] && not src.collapsed then (
     let children_wrap = div ~cls:"block-children" () in
     List.iter
       (fun cid ->
@@ -1839,8 +1903,21 @@ let rec render_embedded_node (st : State.t) dispatch (opts : pane_opts)
             append children_wrap
               (render_embedded_node st dispatch opts ~query_blk_id ~source_page
                  ~ancestor_labels ~depth:(depth + 1) child))
-      src.children;
+      active_children;
     append node_el children_wrap);
+
+  if archived_children <> [] && Doc.StringSet.mem src.id st.expanded_archives then (
+    let tray = div ~cls:"archived-children-tray" () in
+    List.iter
+      (fun cid ->
+        match Doc.get_block st.doc cid with
+        | None -> ()
+        | Some child ->
+            append tray
+              (render_embedded_node st dispatch opts ~query_blk_id ~source_page
+                 ~ancestor_labels ~depth:(depth + 1) child))
+      archived_children;
+    append node_el tray);
 
   node_el
 
@@ -2016,6 +2093,23 @@ let populate_hover_actions (st : State.t) dispatch (opts : pane_opts)
     append tray today_btn);
 
   if (not is_query) && meta.heading = 0 && String.trim blk.content <> "" then (
+    let arch_btn =
+      btn
+        ~cls:
+          (if blk.archived then "block-action-icon is-restore"
+           else "block-action-icon")
+        ~title:
+          (if blk.archived then "Restore from archive (⌘⇧Enter)"
+           else "Archive item (⌘⇧Enter)")
+        ~on_click:(fun ev ->
+          Dom_html.stopPropagation ev;
+          dispatch (State.Toggle_archive blk.id))
+        ()
+    in
+    append arch_btn
+      (svg_icon ~cls:"icon-xs"
+         (if blk.archived then Icons.archive_restore else Icons.archive));
+    append tray arch_btn;
     let mins =
       Option.value
         (Syntax.extract_pomo_minutes blk.content)
@@ -2060,7 +2154,11 @@ let render_hover_actions (st : State.t) dispatch (opts : pane_opts)
 
 let build_block_row (st : State.t) dispatch (opts : pane_opts) ~depth
     ~(node_el : Dom_html.divElement Js.t) (blk : Doc.block) =
-  let has_children = blk.children <> [] in
+  let active_children, archived_children =
+    Doc.partition_archived_children st.doc blk.children
+  in
+  let has_children = active_children <> [] in
+  let archived_count = List.length archived_children in
   let edit_mode =
     match st.focused with
     | Some f
@@ -2078,13 +2176,14 @@ let build_block_row (st : State.t) dispatch (opts : pane_opts) ~depth
   in
   let meta = Syntax.parse_block_meta blk.content in
   set_classes node_el
-    (Printf.sprintf "block-node%s%s%s%s%s%s"
+    (Printf.sprintf "block-node%s%s%s%s%s%s%s"
        (if is_editing then " is-editing" else "")
        (if is_raw_editing then " is-raw-editing" else "")
        (if is_pomo_active then " is-pomo-active" else "")
        (if meta.heading > 0 && depth = 0 then " is-section-root" else "")
        (if is_query then " is-query-node" else "")
-       (if is_sel then " is-selected" else ""));
+       (if is_sel then " is-selected" else "")
+       (if blk.archived then " is-archived" else ""));
   set_attr node_el "data-block-id" blk.id;
   set_attr node_el "data-node-pane" (pane_attr opts.pane);
   set_attr node_el "data-node-depth" (string_of_int depth);
@@ -2234,18 +2333,24 @@ let build_block_row (st : State.t) dispatch (opts : pane_opts) ~depth
   append row body_wrap;
 
   if is_raw_editing then append row (make_raw_badge dispatch);
+  if archived_count > 0 && not is_query then
+    append row
+      (make_archived_count_pill st dispatch ~drawer_key:blk.id
+         ~count:archived_count);
   append row (render_hover_actions st dispatch opts row blk);
   row
 
 let rec render_block_node (st : State.t) dispatch (opts : pane_opts) ~depth
     (blk : Doc.block) =
-  let has_children = blk.children <> [] in
+  let active_children, archived_children =
+    Doc.partition_archived_children st.doc blk.children
+  in
   let node_el = div ~cls:"block-node" () in
   Hashtbl.replace node_dom_index (node_index_key opts.pane blk.id) (node_el, depth);
   let row = build_block_row st dispatch opts ~depth ~node_el blk in
   append node_el row;
 
-  if has_children && not blk.collapsed then (
+  if active_children <> [] && not blk.collapsed then (
     let children_wrap = div ~cls:"block-children" () in
     List.iter
       (fun cid ->
@@ -2254,8 +2359,20 @@ let rec render_block_node (st : State.t) dispatch (opts : pane_opts) ~depth
         | Some child ->
             append children_wrap
               (render_block_node st dispatch opts ~depth:(depth + 1) child))
-      blk.children;
+      active_children;
     append node_el children_wrap);
+
+  if archived_children <> [] && Doc.StringSet.mem blk.id st.expanded_archives then (
+    let tray = div ~cls:"archived-children-tray" () in
+    List.iter
+      (fun cid ->
+        match Doc.get_block st.doc cid with
+        | None -> ()
+        | Some child ->
+            append tray
+              (render_block_node st dispatch opts ~depth:(depth + 1) child))
+      archived_children;
+    append node_el tray);
 
   node_el
 
@@ -2291,13 +2408,37 @@ let patch_block_row_in_place (st : State.t) dispatch (opts : pane_opts)
 let render_tree (st : State.t) dispatch (opts : pane_opts) root_ids =
   clear_node_index_for_pane opts.pane;
   let container = div ~cls:"outliner-tree" () in
+  let active_roots, archived_roots =
+    Doc.partition_archived_children st.doc root_ids
+  in
   List.iter
     (fun bid ->
       match Doc.get_block st.doc bid with
       | None -> ()
       | Some blk ->
           append container (render_block_node st dispatch opts ~depth:0 blk))
-    root_ids;
+    active_roots;
+  if archived_roots <> [] then (
+    let drawer_key =
+      match opts.zoom_block_id with
+      | Some zid -> zid
+      | None -> "page:" ^ opts.page_id
+    in
+    let footer = div ~cls:"page-archived-footer" () in
+    append footer
+      (make_archived_count_pill ~suffix:"archived" st dispatch ~drawer_key
+         ~count:(List.length archived_roots));
+    append container footer;
+    if Doc.StringSet.mem drawer_key st.expanded_archives then (
+      let tray = div ~cls:"archived-children-tray is-root-tray" () in
+      List.iter
+        (fun bid ->
+          match Doc.get_block st.doc bid with
+          | None -> ()
+          | Some blk ->
+              append tray (render_block_node st dispatch opts ~depth:0 blk))
+        archived_roots;
+      append container tray));
   let tail = div ~cls:"outliner-tail-click" () in
   tail##.onclick :=
     Dom_html.handler (fun _ ->
@@ -2516,6 +2657,20 @@ let render_floating_popups (st : State.t) dispatch =
       in
       append todo_btn (svg_icon ~cls:"icon-sm" Icons.check_square);
       append bar todo_btn;
+      let is_archived =
+        match blk_opt with Some b -> b.archived | None -> false
+      in
+      let arch_btn =
+        mk_btn
+          ~cls:(if is_archived then "mkbd-btn is-active" else "mkbd-btn")
+          ~label:""
+          ~title:(if is_archived then "Restore from archive" else "Archive item")
+          (fun () -> dispatch (State.Toggle_archive f.block_id))
+      in
+      append arch_btn
+        (svg_icon ~cls:"icon-sm"
+           (if is_archived then Icons.archive_restore else Icons.archive));
+      append bar arch_btn;
       if f.mode = State.Wysiwyg then
         append bar
           (mk_btn ~label:"^^" ~title:"Highlight selection" (fun () ->

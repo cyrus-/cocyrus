@@ -257,6 +257,7 @@ let eval doc ~context_date ~self_block_id (q : t) : result list =
                   let visited = StringSet.add bid visited in
                   match get_block doc bid with
                   | None -> ()
+                  | Some blk when blk.archived -> ()
                   | Some blk ->
                       if
                         bid <> self_block_id
@@ -297,13 +298,13 @@ let page_stats doc ~today page_id : Doc.page_stats =
         | Daily iso -> Option.value (Date.of_iso iso) ~default:today
         | _ -> today
       in
-      let ids = subtree_ids doc page.children in
       let seen_todo_blocks = Hashtbl.create 32 in
       let todos_open = ref 0 in
       let todos_done = ref 0 in
       let pomos_done = ref 0 in
+      let total_blocks = ref 0 in
       let count_todo_of (blk : block) =
-        if not (Hashtbl.mem seen_todo_blocks blk.id) then (
+        if (not blk.archived) && not (Hashtbl.mem seen_todo_blocks blk.id) then (
           Hashtbl.add seen_todo_blocks blk.id ();
           let meta = Syntax.parse_block_meta blk.content in
           match meta.todo with
@@ -311,33 +312,43 @@ let page_stats doc ~today page_id : Doc.page_stats =
           | Some (Syntax.Done, _) -> incr todos_done
           | None -> ())
       in
-      List.iter
-        (fun bid ->
-          match get_block doc bid with
-          | None -> ()
-          | Some blk -> (
-              pomos_done := !pomos_done + blk.pomo_done;
-              match parse_block blk.content with
-              | Some q ->
-                  let hits = eval doc ~context_date ~self_block_id:blk.id q in
-                  List.iter
-                    (fun h ->
-                      count_todo_of h.block;
-                      pomos_done := !pomos_done + h.block.pomo_done)
-                    hits
-              | None ->
-                  let effective =
-                    match resolved_ref_block doc blk with
-                    | Some t -> t
-                    | None -> blk
-                  in
-                  count_todo_of effective))
-        ids;
+      let rec walk_page visited = function
+        | [] -> visited
+        | bid :: rest ->
+            if StringSet.mem bid visited then walk_page visited rest
+            else
+              let visited = StringSet.add bid visited in
+              match get_block doc bid with
+              | None -> walk_page visited rest
+              | Some blk ->
+                  pomos_done := !pomos_done + blk.pomo_done;
+                  if blk.archived then walk_page visited rest
+                  else (
+                    incr total_blocks;
+                    (match parse_block blk.content with
+                    | Some q ->
+                        let hits = eval doc ~context_date ~self_block_id:blk.id q in
+                        List.iter
+                          (fun h ->
+                            count_todo_of h.block;
+                            pomos_done := !pomos_done + h.block.pomo_done)
+                          hits
+                    | None ->
+                        let effective =
+                          match resolved_ref_block doc blk with
+                          | Some t -> t
+                          | None -> blk
+                        in
+                        count_todo_of effective);
+                    let visited = walk_page visited blk.children in
+                    walk_page visited rest)
+      in
+      ignore (walk_page StringSet.empty page.children);
       {
         todos_open = !todos_open;
         todos_done = !todos_done;
         pomos_done = !pomos_done;
-        total_blocks = List.length ids;
+        total_blocks = !total_blocks;
       }
 
 (* Given a query, compute (prefix, suffix) to pre-seed a newly created block so

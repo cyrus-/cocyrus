@@ -217,6 +217,24 @@ let test_outliner_ops () =
   let cloned_blk = Option.get (Doc.get_block doc (Option.get first_cloned)) in
   Alcotest.(check bool) "apply_template preserves collapsed state" true
     cloned_blk.collapsed;
+
+  (* Archiving hides a block from visible_block_ids & Query.eval unless drawer expanded *)
+  let doc = Ops.toggle_archive ~now doc sub_item in
+  let parent_after = Option.get (Doc.get_block doc parent_item) in
+  Alcotest.(check int) "parent counts 1 archived child" 1
+    (Doc.count_archived_children doc parent_after.children);
+  let vis_closed =
+    Doc.visible_block_ids doc ~page_id:today_id ~zoom_block_id:None
+  in
+  Alcotest.(check bool) "archived child hidden when drawer closed" false
+    (List.mem sub_item vis_closed);
+  let vis_open =
+    Doc.visible_block_ids
+      ~expanded_archives:(Doc.StringSet.singleton parent_item)
+      doc ~page_id:today_id ~zoom_block_id:None
+  in
+  Alcotest.(check bool) "archived child visible when parent drawer expanded" true
+    (List.mem sub_item vis_open);
   ignore doc
 
 let test_queries () =

@@ -47,9 +47,18 @@ let get_children doc = function
   | Block_parent bid -> (
       match get_block doc bid with Some b -> b.children | None -> [])
 
-let make_block ~now ?(id = Id.fresh ()) ?(collapsed = false) ?(pomo_done = 0)
-    ?(children = []) content =
-  { id; content; children; collapsed; pomo_done; created_at = now; updated_at = now }
+let make_block ~now ?(id = Id.fresh ()) ?(collapsed = false) ?(archived = false)
+    ?(pomo_done = 0) ?(children = []) content =
+  {
+    id;
+    content;
+    children;
+    collapsed;
+    archived;
+    pomo_done;
+    created_at = now;
+    updated_at = now;
+  }
 
 let put_block doc (blk : block) =
   { doc with blocks = StringMap.add blk.id blk doc.blocks }
@@ -183,6 +192,28 @@ let toggle_collapse doc block_id =
   | Some b ->
       if b.children = [] then doc
       else put_block doc { b with collapsed = not b.collapsed }
+
+let toggle_archive ~now doc block_id =
+  match get_block doc block_id with
+  | None -> doc
+  | Some b ->
+      let target =
+        match resolved_ref_block doc b with Some t -> t | None -> b
+      in
+      put_block doc { target with archived = not target.archived; updated_at = now }
+
+let set_archived ~now ~archived doc block_ids =
+  List.fold_left
+    (fun acc bid ->
+      match get_block acc bid with
+      | None -> acc
+      | Some b ->
+          let target =
+            match resolved_ref_block acc b with Some t -> t | None -> b
+          in
+          if target.archived = archived then acc
+          else put_block acc { target with archived; updated_at = now })
+    doc block_ids
 
 let toggle_todo ~now doc block_id =
   match get_block doc block_id with
@@ -527,16 +558,24 @@ let append_block_to_parent ~now ~content doc parent =
 let split_block_in_query ~now ~ensure_query doc ~block_id ~caret_pos =
   split_block ~now ~ensure_query doc ~block_id ~caret_pos
 
-(* Tab: indent block under its immediately preceding sibling *)
+(* Tab: indent block under its immediately preceding visible sibling *)
 let indent_block ~now doc block_id =
-  match find_parent doc block_id with
-  | None -> doc
-  | Some parent -> (
+  match (get_block doc block_id, find_parent doc block_id) with
+  | Some cur_blk, Some parent -> (
       let siblings = get_children doc parent in
       match list_index_of block_id siblings with
       | Some idx when idx > 0 -> (
-          let prev_sib_id = List.nth siblings (idx - 1) in
-          match get_block doc prev_sib_id with
+          let rec find_prev i =
+            if i < 0 then None
+            else
+              let sib_id = List.nth siblings i in
+              match get_block doc sib_id with
+              | Some sb when (not cur_blk.archived) && sb.archived ->
+                  find_prev (i - 1)
+              | Some sb -> Some sb
+              | None -> find_prev (i - 1)
+          in
+          match find_prev (idx - 1) with
           | None -> doc
           | Some prev_sib ->
               let new_siblings = list_remove block_id siblings in
@@ -551,6 +590,7 @@ let indent_block ~now doc block_id =
               in
               put_block doc updated_prev)
       | _ -> doc)
+  | _ -> doc
 
 (* Shift+Tab: outdent block one level up (after its parent).
    Does not outdent past [zoom_block_id] if zoomed in. *)

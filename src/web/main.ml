@@ -111,7 +111,17 @@ let visible_embed_block_ids (st : State.t) ~host_block_id =
                 | None -> true)
               raw
           in
-          let rec walk visited acc = function
+          let rec walk_children parent_id visited acc ids =
+            let active_ids, archived_ids =
+              Doc.partition_archived_children st.doc ids
+            in
+            let visited, acc = walk visited acc active_ids in
+            if
+              archived_ids <> []
+              && Doc.StringSet.mem parent_id st.expanded_archives
+            then walk visited acc archived_ids
+            else (visited, acc)
+          and walk visited acc = function
             | [] -> (visited, acc)
             | bid :: rest ->
                 if Doc.StringSet.mem bid visited then walk visited acc rest
@@ -122,8 +132,16 @@ let visible_embed_block_ids (st : State.t) ~host_block_id =
                   | Some b ->
                       let acc = bid :: acc in
                       let visited, acc =
-                        if b.collapsed then (visited, acc)
-                        else walk visited acc b.children
+                        if b.collapsed then
+                          let _, archived_ids =
+                            Doc.partition_archived_children st.doc b.children
+                          in
+                          if
+                            archived_ids <> []
+                            && Doc.StringSet.mem bid st.expanded_archives
+                          then walk visited acc archived_ids
+                          else (visited, acc)
+                        else walk_children bid visited acc b.children
                       in
                       walk visited acc rest
           in
@@ -179,7 +197,8 @@ let selectable_visible_ids (st : State.t) ~embed_host ~page_id ~zoom =
   match embed_host with
   | Some qid -> visible_embed_block_ids st ~host_block_id:qid
   | None ->
-      Doc.visible_block_ids st.doc ~page_id ~zoom_block_id:zoom
+      Doc.visible_block_ids ~expanded_archives:st.expanded_archives st.doc
+        ~page_id ~zoom_block_id:zoom
       |> List.filter (fun bid ->
              match Doc.get_block st.doc bid with
              | Some b -> not (Query.is_query_block b.content)
@@ -188,7 +207,11 @@ let selectable_visible_ids (st : State.t) ~embed_host ~page_id ~zoom =
 (* Memoized unified top-to-bottom navigation slots for ↑/↓: O(1) cache hit while
    holding down ArrowUp/ArrowDown without re-walking all visible blocks! *)
 let nav_slots_cache :
-    (Doc.t * Doc.page_id * Doc.block_id option * (Doc.block_id option * Doc.block_id) array)
+    (Doc.t
+    * Doc.StringSet.t
+    * Doc.page_id
+    * Doc.block_id option
+    * (Doc.block_id option * Doc.block_id) array)
     option
     ref =
   ref None
@@ -196,9 +219,14 @@ let nav_slots_cache :
 let navigable_slots_arr (st : State.t) ~page_id ~zoom :
     (Doc.block_id option * Doc.block_id) array =
   match !nav_slots_cache with
-  | Some (d, pid, z, arr) when d == st.doc && pid = page_id && z = zoom -> arr
+  | Some (d, ea, pid, z, arr)
+    when d == st.doc && ea == st.expanded_archives && pid = page_id && z = zoom ->
+      arr
   | _ ->
-      let raw_ids = Doc.visible_block_ids st.doc ~page_id ~zoom_block_id:zoom in
+      let raw_ids =
+        Doc.visible_block_ids ~expanded_archives:st.expanded_archives st.doc
+          ~page_id ~zoom_block_id:zoom
+      in
       let lst =
         List.concat_map
           (fun bid ->
@@ -211,7 +239,7 @@ let navigable_slots_arr (st : State.t) ~page_id ~zoom :
           raw_ids
       in
       let arr = Array.of_list lst in
-      nav_slots_cache := Some (st.doc, page_id, zoom, arr);
+      nav_slots_cache := Some (st.doc, st.expanded_archives, page_id, zoom, arr);
       arr
 
 let delete_selection_and_focus ~now (st : State.t) (s : State.block_selection) =
@@ -1361,9 +1389,79 @@ let boot () =
             else
               show_toast
                 (Printf.sprintf "Copied %d block%s" n (if n = 1 then "" else "s")))
+    | State.Selection_archive -> (
+        match st.selection with
+        | None -> ()
+        | Some s ->
+            let n = List.length s.block_ids in
+            State.push_undo st;
+            st.doc <- Ops.set_archived ~now ~archived:true st.doc s.block_ids;
+            st.selection <- None;
+            st.focused <- None;
+            save_and_render ();
+            show_toast
+              (Printf.sprintf "Archived %d item%s" n (if n = 1 then "" else "s")))
     | State.Toggle_collapse block_id ->
         st.doc <- Ops.toggle_collapse st.doc block_id;
         save_and_render ()
+    | State.Toggle_archive block_id ->
+        let was_archived =
+          match Doc.get_block st.doc block_id with
+          | Some b ->
+              let t = Option.value (Doc.resolved_ref_block st.doc b) ~default:b in
+              t.archived
+          | None -> false
+        in
+        let next_focus_if_hidden =
+          if was_archived then st.focused
+          else
+            match st.focused with
+            | Some f when f.block_id = block_id -> (
+                match pane_opts_for f.pane with
+                | None -> None
+                | Some opts ->
+                    let slots =
+                      navigable_slots_arr st ~page_id:opts.page_id
+                        ~zoom:opts.zoom_block_id
+                    in
+                    let slen = Array.length slots in
+                    let rec find i =
+                      if i >= slen then None
+                      else if slots.(i) = (f.embed_host, block_id) then Some i
+                      else find (i + 1)
+                    in
+                    match find 0 with
+                    | Some idx ->
+                        let pick =
+                          if idx + 1 < slen then Some slots.(idx + 1)
+                          else if idx - 1 >= 0 then Some slots.(idx - 1)
+                          else None
+                        in
+                        Option.map
+                          (fun (eh, bid) ->
+                            {
+                              f with
+                              embed_host = eh;
+                              block_id = bid;
+                              caret = `Start;
+                            })
+                          pick
+                    | None -> None)
+            | other -> other
+        in
+        State.push_undo st;
+        st.doc <- Ops.toggle_archive ~now st.doc block_id;
+        st.focused <- next_focus_if_hidden;
+        st.slash_menu <- None;
+        st.link_menu <- None;
+        save_and_render ();
+        show_toast (if was_archived then "Restored from archive" else "Archived")
+    | State.Toggle_archive_drawer drawer_key ->
+        st.expanded_archives <-
+          (if Doc.StringSet.mem drawer_key st.expanded_archives then
+             Doc.StringSet.remove drawer_key st.expanded_archives
+           else Doc.StringSet.add drawer_key st.expanded_archives);
+        render_all ()
     | State.Toggle_todo block_id ->
         let old_content =
           match Doc.get_block st.doc block_id with Some b -> b.content | None -> ""
@@ -1687,44 +1785,49 @@ let boot () =
         match Doc.get_block st.doc block_id with
         | None -> render_floating ()
         | Some blk ->
-            State.push_undo st;
-            let cleaned = Outliner_view.strip_trailing_slash_token blk.content in
-            let next_content =
-              match cmd_id with
-              | "todo" -> Syntax.set_todo_state cleaned Syntax.Todo
-              | "today-tag" -> Syntax.add_tag ~tag:"today" cleaned
-              | "query" -> "{{query: #today}}"
-              | "query-cat" -> {|{{query: under:"Professional Popcorn" todo}}|}
-              | "query-todo" -> "{{query: #cocyrus todo}}"
-              | "pomo25" -> Syntax.ensure_pomo ~minutes:25 cleaned
-              | "pomo15" -> Syntax.ensure_pomo ~minutes:15 cleaned
-              | "pomo50" -> Syntax.ensure_pomo ~minutes:50 cleaned
-              | "h2" -> "## " ^ (Syntax.parse_block_meta cleaned).body
-              | "h3" -> "### " ^ (Syntax.parse_block_meta cleaned).body
-              | "now" ->
-                  if cleaned = "" then now_hhmm () ^ " "
-                  else cleaned ^ " " ^ now_hhmm () ^ " "
-              | "today" ->
-                  let t = Date.format_long st.today in
-                  if cleaned = "" then Printf.sprintf "[[%s]] " t
-                  else Printf.sprintf "%s [[%s]] " cleaned t
-              | "todos" ->
-                  if cleaned = "" then "[[Long-Term Todos]] "
-                  else cleaned ^ " [[Long-Term Todos]] "
-              | _ -> cleaned
-            in
-            let next_mode =
-              match cmd_id with
-              | "query" | "query-cat" | "query-todo" -> State.Raw
-              | _ -> (
-                  match st.focused with Some f -> f.mode | None -> State.Wysiwyg)
-            in
-            st.doc <- Ops.update_block_content ~now st.doc block_id next_content;
-            sync_pomo_duration_if_changed st ~block_id ~old_content:blk.content
-              ~new_content:next_content;
-            st.focused <-
-              Some { pane; embed_host; block_id; mode = next_mode; caret = `End };
-            save_and_render ())
+            if cmd_id = "archive" then (
+              let cleaned = Outliner_view.strip_trailing_slash_token blk.content in
+              st.doc <- Ops.update_block_content ~now st.doc block_id cleaned;
+              dispatch (State.Toggle_archive block_id))
+            else (
+              State.push_undo st;
+              let cleaned = Outliner_view.strip_trailing_slash_token blk.content in
+              let next_content =
+                match cmd_id with
+                | "todo" -> Syntax.set_todo_state cleaned Syntax.Todo
+                | "today-tag" -> Syntax.add_tag ~tag:"today" cleaned
+                | "query" -> "{{query: #today}}"
+                | "query-cat" -> {|{{query: under:"Professional Popcorn" todo}}|}
+                | "query-todo" -> "{{query: #cocyrus todo}}"
+                | "pomo25" -> Syntax.ensure_pomo ~minutes:25 cleaned
+                | "pomo15" -> Syntax.ensure_pomo ~minutes:15 cleaned
+                | "pomo50" -> Syntax.ensure_pomo ~minutes:50 cleaned
+                | "h2" -> "## " ^ (Syntax.parse_block_meta cleaned).body
+                | "h3" -> "### " ^ (Syntax.parse_block_meta cleaned).body
+                | "now" ->
+                    if cleaned = "" then now_hhmm () ^ " "
+                    else cleaned ^ " " ^ now_hhmm () ^ " "
+                | "today" ->
+                    let t = Date.format_long st.today in
+                    if cleaned = "" then Printf.sprintf "[[%s]] " t
+                    else Printf.sprintf "%s [[%s]] " cleaned t
+                | "todos" ->
+                    if cleaned = "" then "[[Long-Term Todos]] "
+                    else cleaned ^ " [[Long-Term Todos]] "
+                | _ -> cleaned
+              in
+              let next_mode =
+                match cmd_id with
+                | "query" | "query-cat" | "query-todo" -> State.Raw
+                | _ -> (
+                    match st.focused with Some f -> f.mode | None -> State.Wysiwyg)
+              in
+              st.doc <- Ops.update_block_content ~now st.doc block_id next_content;
+              sync_pomo_duration_if_changed st ~block_id ~old_content:blk.content
+                ~new_content:next_content;
+              st.focused <-
+                Some { pane; embed_host; block_id; mode = next_mode; caret = `End };
+              save_and_render ()))
     | State.Open_link_menu menu ->
         st.link_menu <- Some menu;
         st.slash_menu <- None;
@@ -2158,6 +2261,10 @@ let boot () =
                   dispatch
                     (if shift then State.Selection_outdent
                      else State.Selection_indent);
+                  Js._false
+              | "Enter" when meta_or_ctrl && shift ->
+                  Dom.preventDefault ev;
+                  dispatch State.Selection_archive;
                   Js._false
               | "Enter" when meta_or_ctrl ->
                   Dom.preventDefault ev;

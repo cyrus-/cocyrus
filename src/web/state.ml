@@ -106,6 +106,7 @@ type t = {
   mutable is_rendering : bool;
   mutable is_loading : bool;
   mutable sync_status : Storage.sync_mode;
+  mutable expanded_archives : Doc.StringSet.t;
   pomo : pomo_runtime;
 }
 
@@ -224,11 +225,14 @@ type action =
   | Selection_delete
   | Selection_toggle_todo
   | Selection_toggle_tag of string
+  | Selection_archive
   | Selection_indent
   | Selection_outdent
   | Selection_copy of { cut : bool }
   | Toggle_collapse of Doc.block_id
   | Toggle_todo of Doc.block_id
+  | Toggle_archive of Doc.block_id
+  | Toggle_archive_drawer of string
   | Toggle_tag of { block_id : Doc.block_id; tag : string }
   | Delete_block of { pane : pane_id; block_id : Doc.block_id }
   | Append_block of {
@@ -370,6 +374,7 @@ let init ?(loading = false) ~(doc : Doc.t) ~prefs ~today =
     is_loading = loading;
     sync_status =
       (if loading then Storage.Prod_connecting else Storage.Dev_local);
+    expanded_archives = Doc.StringSet.empty;
     pomo;
   }
 
@@ -503,6 +508,7 @@ type slash_item = {
 let all_slash_items =
   [
     { cmd_id = "todo"; label = "TODO Checkbox"; hint = "Toggle task checkbox"; category = "Tasks" };
+    { cmd_id = "archive"; label = "Archive Item"; hint = "Hide from view (⌘⇧↵)"; category = "Tasks" };
     { cmd_id = "today-tag"; label = "Mark #today"; hint = "Tag item for Today"; category = "Tasks" };
     { cmd_id = "query"; label = "Embed #today Query"; hint = "{{query: #today}} live list"; category = "Embed" };
     { cmd_id = "query-cat"; label = "Embed Category Todos"; hint = "{{query: under:\"Category\" todo}}"; category = "Embed" };

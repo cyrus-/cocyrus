@@ -22,6 +22,7 @@ type block = {
   content : string;
   children : block_id list;
   collapsed : bool;
+  archived : bool;
   pomo_done : int;
   created_at : float;
   updated_at : float;
@@ -284,36 +285,71 @@ let subtree_ids doc root_ids =
   let _, rev_ids = go StringSet.empty [] root_ids in
   List.rev rev_ids
 
-(* Visible flattened block IDs in display order (respects collapsed state & zoom root) *)
-let visible_block_ids doc ~page_id ~zoom_block_id =
-  let start_ids =
+let partition_archived_children doc child_ids =
+  let active, archived =
+    List.fold_left
+      (fun (act, arc) bid ->
+        match get_block doc bid with
+        | Some b when b.archived -> (act, bid :: arc)
+        | Some _ -> (bid :: act, arc)
+        | None -> (act, arc))
+      ([], []) child_ids
+  in
+  (List.rev active, List.rev archived)
+
+let count_archived_children doc child_ids =
+  List.fold_left
+    (fun n bid ->
+      match get_block doc bid with
+      | Some b when b.archived -> n + 1
+      | _ -> n)
+    0 child_ids
+
+(* Visible flattened block IDs in display order (respects collapsed state,
+   archived visibility via [expanded_archives], and zoom root). *)
+let visible_block_ids ?(expanded_archives = StringSet.empty) doc ~page_id
+    ~zoom_block_id =
+  let root_key, start_ids =
     match zoom_block_id with
     | Some zid -> (
         match get_block doc zid with
-        | Some b -> b.children
-        | None -> [])
+        | Some b -> (zid, b.children)
+        | None -> (zid, []))
     | None -> (
         match get_page doc page_id with
-        | Some p -> p.children
-        | None -> [])
+        | Some p -> ("page:" ^ page_id, p.children)
+        | None -> ("page:" ^ page_id, []))
   in
-  let rec go visited acc = function
+  let rec go_children parent_key visited acc ids =
+    let active_ids, archived_ids = partition_archived_children doc ids in
+    let visited, acc = go_list visited acc active_ids in
+    if archived_ids <> [] && StringSet.mem parent_key expanded_archives then
+      go_list visited acc archived_ids
+    else (visited, acc)
+  and go_list visited acc = function
     | [] -> (visited, acc)
     | bid :: rest ->
-        if StringSet.mem bid visited then go visited acc rest
+        if StringSet.mem bid visited then go_list visited acc rest
         else
           let visited = StringSet.add bid visited in
           match get_block doc bid with
-          | None -> go visited acc rest
+          | None -> go_list visited acc rest
           | Some blk ->
               let acc = bid :: acc in
               let visited, acc =
-                if blk.collapsed then (visited, acc)
-                else go visited acc blk.children
+                if blk.collapsed then
+                  (* Even if active children are collapsed, if archived drawer is open include archived children *)
+                  let _, archived_ids =
+                    partition_archived_children doc blk.children
+                  in
+                  if archived_ids <> [] && StringSet.mem bid expanded_archives
+                  then go_list visited acc archived_ids
+                  else (visited, acc)
+                else go_children bid visited acc blk.children
               in
-              go visited acc rest
+              go_list visited acc rest
   in
-  let _, rev_ids = go StringSet.empty [] start_ids in
+  let _, rev_ids = go_children root_key StringSet.empty [] start_ids in
   List.rev rev_ids
 
 (* Resolve a block's effective content/todo state if it is a single block reference ((id)) *)
@@ -347,33 +383,51 @@ let page_stats doc page_id =
         match get_page doc page_id with
         | None -> { todos_open = 0; todos_done = 0; pomos_done = 0; total_blocks = 0 }
         | Some page ->
-            let ids = subtree_ids doc page.children in
-            List.fold_left
-              (fun st bid ->
-                match get_block doc bid with
-                | None -> st
-                | Some blk ->
-                    let effective_content =
-                      match resolved_ref_block doc blk with
-                      | Some target -> target.content
-                      | None -> blk.content
-                    in
-                    let meta = Syntax.parse_block_meta effective_content in
-                    let todos_open, todos_done =
-                      match meta.todo with
-                      | Some (Syntax.Todo, _) | Some (Syntax.Doing, _) ->
-                          (st.todos_open + 1, st.todos_done)
-                      | Some (Syntax.Done, _) -> (st.todos_open, st.todos_done + 1)
-                      | None -> (st.todos_open, st.todos_done)
-                    in
-                    {
-                      todos_open;
-                      todos_done;
-                      pomos_done = st.pomos_done + blk.pomo_done;
-                      total_blocks = st.total_blocks + 1;
-                    })
-              { todos_open = 0; todos_done = 0; pomos_done = 0; total_blocks = 0 }
-              ids
+            let rec walk_stats visited st = function
+              | [] -> (visited, st)
+              | bid :: rest ->
+                  if StringSet.mem bid visited then walk_stats visited st rest
+                  else
+                    let visited = StringSet.add bid visited in
+                    match get_block doc bid with
+                    | None -> walk_stats visited st rest
+                    | Some blk ->
+                        if blk.archived then
+                          (* Keep completed pomos from archived items, skip open/done todo counts *)
+                          let st =
+                            { st with pomos_done = st.pomos_done + blk.pomo_done }
+                          in
+                          walk_stats visited st rest
+                        else
+                          let effective_content =
+                            match resolved_ref_block doc blk with
+                            | Some target -> target.content
+                            | None -> blk.content
+                          in
+                          let meta = Syntax.parse_block_meta effective_content in
+                          let todos_open, todos_done =
+                            match meta.todo with
+                            | Some (Syntax.Todo, _) | Some (Syntax.Doing, _) ->
+                                (st.todos_open + 1, st.todos_done)
+                            | Some (Syntax.Done, _) ->
+                                (st.todos_open, st.todos_done + 1)
+                            | None -> (st.todos_open, st.todos_done)
+                          in
+                          let st =
+                            {
+                              todos_open;
+                              todos_done;
+                              pomos_done = st.pomos_done + blk.pomo_done;
+                              total_blocks = st.total_blocks + 1;
+                            }
+                          in
+                          let visited, st = walk_stats visited st blk.children in
+                          walk_stats visited st rest
+            in
+            snd
+              (walk_stats StringSet.empty
+                 { todos_open = 0; todos_done = 0; pomos_done = 0; total_blocks = 0 }
+                 page.children)
       in
       Hashtbl.replace page_stats_cache_tbl page_id st;
       st

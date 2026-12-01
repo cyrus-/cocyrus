@@ -237,6 +237,7 @@ let render_shortcuts_modal dispatch =
           ("Drag bullet / checkbox", "Reorder, nest, or move selected block(s) across panes");
           ("Alt + ↑ / ↓", "Move block up / down");
           ("⌘ / Ctrl + Enter", "Toggle TODO ↔ DONE on block(s)");
+          ("⌘ / Ctrl + Shift + Enter", "Archive / restore block(s)");
           ("⌘ / Ctrl + .", "Collapse / expand children");
           ("Click bullet dot", "Zoom into block subtree (Shift+Click checkbox for TODOs)");
         ] );
@@ -335,6 +336,9 @@ let render_overlays (st : State.t) dispatch =
       append bar
         (mk_btn ~title:"Toggle #today on selected" "#today"
            (State.Selection_toggle_tag "today"));
+      append bar
+        (mk_btn ~title:"Archive selected items (⌘⇧Enter)" "Archive"
+           State.Selection_archive);
       append bar
         (mk_btn ~title:"Indent selected (Tab)" "→" State.Selection_indent);
       append bar

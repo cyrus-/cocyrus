@@ -20,6 +20,7 @@ let json_of_block (b : block) : Yojson.Safe.t =
       ("content", `String b.content);
       ("children", `List (List.map (fun s -> `String s) b.children));
       ("collapsed", `Bool b.collapsed);
+      ("archived", `Bool b.archived);
       ("pomo_done", `Int b.pomo_done);
       ("created_at", `Float b.created_at);
       ("updated_at", `Float b.updated_at);
@@ -57,6 +58,7 @@ let block_of_json = function
             content = string_field fields "content" "";
             children = string_list_field fields "children";
             collapsed = bool_field fields "collapsed" false;
+            archived = bool_field fields "archived" false;
             pomo_done = int_field fields "pomo_done" 0;
             created_at = float_field fields "created_at" 0.0;
             updated_at = float_field fields "updated_at" 0.0;
