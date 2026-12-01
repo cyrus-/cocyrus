@@ -1855,10 +1855,6 @@ let build_embedded_row (st : State.t) dispatch (opts : pane_opts)
   append row body_wrap;
 
   if is_raw_editing then append row (make_raw_badge dispatch);
-  if archived_count > 0 then
-    append row
-      (make_archived_count_pill st dispatch ~drawer_key:src.id
-         ~count:archived_count);
 
   (* Lazy hover actions: materialize Archive / Pomodoro / × today / ↗ buttons only on hover *)
   let act = div ~cls:"query-result-actions" () in
@@ -1873,6 +1869,10 @@ let build_embedded_row (st : State.t) dispatch (opts : pane_opts)
             Js._true))
        Js._false);
   append row act;
+  if archived_count > 0 then
+    append row
+      (make_archived_count_pill st dispatch ~drawer_key:src.id
+         ~count:archived_count);
   row
 
 (* Render an embedded block (and its child sub-bullets) INLINE inside a live
@@ -2333,11 +2333,11 @@ let build_block_row (st : State.t) dispatch (opts : pane_opts) ~depth
   append row body_wrap;
 
   if is_raw_editing then append row (make_raw_badge dispatch);
+  append row (render_hover_actions st dispatch opts row blk);
   if archived_count > 0 && not is_query then
     append row
       (make_archived_count_pill st dispatch ~drawer_key:blk.id
          ~count:archived_count);
-  append row (render_hover_actions st dispatch opts row blk);
   row
 
 let rec render_block_node (st : State.t) dispatch (opts : pane_opts) ~depth
