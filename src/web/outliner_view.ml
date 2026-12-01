@@ -1842,8 +1842,8 @@ let make_raw_badge dispatch =
         Js._false);
   b
 
-(* Direct O(1) DOM node registry for embedded query rows: avoids rebuilding the
-   entire pane & re-running Query.eval when arrowing into/through/out of embeds! *)
+(* Direct O(1) DOM node registries for normal and transcluded rows: avoids
+   document.querySelector scans and full-pane rebuilds on arrow navigation! *)
 type embed_node_entry = {
   node_el : Dom_html.divElement Js.t;
   source_page_id : Doc.page_id;
@@ -1851,10 +1851,38 @@ type embed_node_entry = {
   depth : int;
 }
 
+type row_context =
+  | Normal_row
+  | Embed_row of {
+      query_blk_id : Doc.block_id;
+      source_page : Doc.page;
+      ancestor_labels : string list;
+    }
+
+let node_dom_index : (string, Dom_html.divElement Js.t * int) Hashtbl.t =
+  Hashtbl.create 512
+
 let embed_dom_index : (string, embed_node_entry) Hashtbl.t = Hashtbl.create 128
+
+let node_index_key pane bid = pane_attr pane ^ ":" ^ bid
 
 let embed_index_key pane query_blk_id bid =
   pane_attr pane ^ ":" ^ query_blk_id ^ ":" ^ bid
+
+let clear_node_index_for_pane pane =
+  let pref = pane_attr pane ^ ":" in
+  let plen = String.length pref in
+  let clear_tbl tbl =
+    let to_rm = ref [] in
+    Hashtbl.iter
+      (fun k _ ->
+        if String.length k >= plen && String.sub k 0 plen = pref then
+          to_rm := k :: !to_rm)
+      tbl;
+    List.iter (Hashtbl.remove tbl) !to_rm
+  in
+  clear_tbl node_dom_index;
+  clear_tbl embed_dom_index
 
 let make_archived_count_pill ?(suffix = "") (st : State.t) dispatch ~drawer_key
     ~count =
@@ -1884,193 +1912,290 @@ let make_archived_count_pill ?(suffix = "") (st : State.t) dispatch ~drawer_key
        ());
   b
 
-let populate_embed_hover_actions (st : State.t) dispatch ~(source_page : Doc.page)
-    ~(ancestor_labels : string list) ~depth (src : Doc.block)
-    (act : Dom_html.divElement Js.t) =
-  if String.trim src.content <> "" then (
+(* Single unified hover-actions builder used identically for BOTH normal rows
+   and transcluded rows (at every depth!), guaranteeing consistent button order:
+   [✓/+ Today]  [Archive/Restore]  [Pomodoro]  [↗ on depth-0 embed] *)
+let populate_row_actions (st : State.t) dispatch (opts : pane_opts)
+    ~(ctx : row_context) ~depth (blk : Doc.block)
+    (tray : Dom_html.divElement Js.t) =
+  let meta = Syntax.parse_block_meta blk.content in
+  let is_query =
+    match ctx with Normal_row -> Query.is_query_block blk.content | Embed_row _ -> false
+  in
+  let non_empty = (not is_query) && meta.heading = 0 && String.trim blk.content <> "" in
+  let has_today = Syntax.has_tag ~tag:"today" blk.content in
+  let show_today =
+    non_empty
+    &&
+    match ctx with
+    | Normal_row -> (not opts.is_daily_note) && not opts.is_template
+    | Embed_row _ -> true
+  in
+  if show_today then (
+    let today_btn =
+      btn
+        ~cls:
+          (if has_today then "block-action-pill is-today-on"
+           else "block-action-pill is-today-off")
+        ~title:
+          (if has_today then "Unmark #today (removes from Today's live embeds)"
+           else "Mark #today (embeds live into Today's note)")
+        ~txt:(if has_today then "✓ Today" else "+ Today")
+        ~on_click:(fun ev ->
+          Dom_html.stopPropagation ev;
+          dispatch (State.Toggle_tag { block_id = blk.id; tag = "today" }))
+        ()
+    in
+    append tray today_btn);
+
+  if non_empty then (
     let arch_btn =
       btn
         ~cls:
-          (if src.archived then "block-action-icon is-restore"
+          (if blk.archived then "block-action-icon is-restore"
            else "block-action-icon")
         ~title:
-          (if src.archived then "Restore from archive (⌘⇧Enter)"
+          (if blk.archived then "Restore from archive (⌘⇧Enter)"
            else "Archive item (⌘⇧Enter)")
         ~on_click:(fun ev ->
           Dom_html.stopPropagation ev;
-          dispatch (State.Toggle_archive src.id))
+          dispatch (State.Toggle_archive blk.id))
         ()
     in
     append arch_btn
       (svg_icon ~cls:"icon-xs"
-         (if src.archived then Icons.archive_restore else Icons.archive));
-    append act arch_btn;
+         (if blk.archived then Icons.archive_restore else Icons.archive));
+    append tray arch_btn;
+
     let mins =
       Option.value
-        (Syntax.extract_pomo_minutes src.content)
+        (Syntax.extract_pomo_minutes blk.content)
         ~default:st.doc.settings.default_pomo_minutes
     in
     let pomo_btn =
       btn ~cls:"block-action-icon"
-        ~title:(Printf.sprintf "Start %dm Pomodoro" mins)
+        ~title:(Printf.sprintf "Start %dm Pomodoro on this block" mins)
         ~on_click:(fun ev ->
           Dom_html.stopPropagation ev;
-          dispatch
-            (State.Insert_pomo_and_start { block_id = src.id; minutes = mins }))
+          dispatch (State.Insert_pomo_and_start { block_id = blk.id; minutes = mins }))
         ()
     in
     append pomo_btn (svg_icon ~cls:"icon-xs" Icons.timer);
-    append act pomo_btn);
+    append tray pomo_btn);
 
-  if depth = 0 && Syntax.has_tag ~tag:"today" src.content then (
-    let untoday_btn =
-      btn ~cls:"block-action-pill is-today-on"
-        ~title:"Remove #today tag"
-        ~txt:"× today"
-        ~on_click:(fun ev ->
-          Dom_html.stopPropagation ev;
-          dispatch (State.Toggle_tag { block_id = src.id; tag = "today" }))
-        ()
-    in
-    append act untoday_btn);
+  match ctx with
+  | Embed_row { source_page; ancestor_labels; _ } when depth = 0 ->
+      let trail =
+        if ancestor_labels = [] then source_page.title
+        else source_page.title ^ " › " ^ String.concat " › " ancestor_labels
+      in
+      let src_btn =
+        btn ~cls:"query-src-link"
+          ~title:("Open source: " ^ trail)
+          ~txt:"↗"
+          ~on_click:(fun ev ->
+            Dom_html.stopPropagation ev;
+            if source_page.id = st.doc.settings.backlog_page_id && st.right_open
+            then (
+              dispatch (State.Select_right_tab source_page.id);
+              dispatch
+                (State.Focus_block
+                   {
+                     pane = State.Right_pane;
+                     embed_host = None;
+                     block_id = blk.id;
+                     mode = State.Wysiwyg;
+                     caret = `End;
+                   }))
+            else
+              dispatch
+                (State.Open_page { page_id = source_page.id; zoom = None }))
+          ()
+      in
+      append tray src_btn
+  | _ -> ()
 
-  if depth = 0 then (
-    let trail =
-      if ancestor_labels = [] then source_page.title
-      else source_page.title ^ " › " ^ String.concat " › " ancestor_labels
-    in
-    let src_btn =
-      btn ~cls:"query-src-link"
-        ~title:("Open source: " ^ trail)
-        ~txt:"↗"
-        ~on_click:(fun ev ->
-          Dom_html.stopPropagation ev;
-          if source_page.id = st.doc.settings.backlog_page_id && st.right_open
-          then (
-            dispatch (State.Select_right_tab source_page.id);
-            dispatch
-              (State.Focus_block
-                 {
-                   pane = State.Right_pane;
-                   embed_host = None;
-                   block_id = src.id;
-                   mode = State.Wysiwyg;
-                   caret = `End;
-                 }))
-          else
-            dispatch
-              (State.Open_page { page_id = source_page.id; zoom = None }))
-        ()
-    in
-    append act src_btn)
+let render_row_actions (st : State.t) dispatch (opts : pane_opts)
+    ~(ctx : row_context) ~depth (row : Dom_html.divElement Js.t)
+    (blk : Doc.block) =
+  let has_today = Syntax.has_tag ~tag:"today" blk.content in
+  let pinned_today =
+    match ctx with
+    | Normal_row -> has_today && (not opts.is_daily_note) && not opts.is_template
+    | Embed_row _ -> false
+  in
+  let tray =
+    div
+      ~cls:
+        (Printf.sprintf "block-actions%s"
+           (if pinned_today then " has-pinned-pill" else ""))
+      ()
+  in
+  if pinned_today then
+    populate_row_actions st dispatch opts ~ctx ~depth blk tray
+  else (
+    let populated = ref false in
+    ignore
+      (Dom_html.addEventListener row (Dom.Event.make "mouseenter")
+         (Dom_html.handler (fun _ ->
+              if not !populated then (
+                populated := true;
+                populate_row_actions st dispatch opts ~ctx ~depth blk tray);
+              Js._true))
+         Js._false));
+  tray
 
-let build_embedded_row (st : State.t) dispatch (opts : pane_opts)
-    ~(query_blk_id : Doc.block_id) ~(source_page : Doc.page)
-    ~(ancestor_labels : string list) ~depth
-    ~(node_el : Dom_html.divElement Js.t) (src : Doc.block) =
+(* Unified row & subtree renderer shared by BOTH normal outline nodes and
+   transcluded {{query: ...}} nodes so layout, shortcuts, checkboxes, archiving,
+   and hover buttons stay 100% consistent everywhere. *)
+let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context)
+    ~depth ~(node_el : Dom_html.divElement Js.t) (blk : Doc.block) =
+  let embed_host, nav_page_id, sel_zoom =
+    match ctx with
+    | Normal_row -> (None, opts.page_id, opts.zoom_block_id)
+    | Embed_row { query_blk_id; source_page; _ } ->
+        (Some query_blk_id, source_page.id, None)
+  in
   let active_children, archived_children =
-    Doc.partition_archived_children st.doc src.children
+    Doc.partition_archived_children st.doc blk.children
   in
   let has_children = active_children <> [] in
   let archived_count = List.length archived_children in
   let edit_mode =
     match st.focused with
     | Some f
-      when f.pane = opts.pane
-           && f.embed_host = Some query_blk_id
-           && f.block_id = src.id ->
+      when f.pane = opts.pane && f.embed_host = embed_host && f.block_id = blk.id ->
         Some f.mode
     | _ -> None
   in
   let is_editing = Option.is_some edit_mode in
   let is_raw_editing = edit_mode = Some State.Raw in
-  let is_pomo_active = State.is_block_pomo_active st src.id in
-  let is_sel =
-    is_block_selected st ~pane:opts.pane ~embed_host:(Some query_blk_id) src.id
+  let is_pomo_active = State.is_block_pomo_active st blk.id in
+  let is_query =
+    ctx = Normal_row && (not is_editing) && Query.is_query_block blk.content
   in
-  set_classes node_el
-    (Printf.sprintf "embed-node%s%s%s%s%s"
-       (if is_editing then " is-editing" else "")
-       (if is_raw_editing then " is-raw-editing" else "")
-       (if is_pomo_active then " is-pomo-active" else "")
-       (if is_sel then " is-selected" else "")
-       (if src.archived then " is-archived" else ""));
-  set_attr node_el "data-embed-block-id" src.id;
+  let is_sel =
+    (not is_query)
+    && is_block_selected st ~pane:opts.pane ~embed_host blk.id
+  in
+  let meta = Syntax.parse_block_meta blk.content in
+  (match ctx with
+  | Normal_row ->
+      set_classes node_el
+        (Printf.sprintf "block-node%s%s%s%s%s%s%s"
+           (if is_editing then " is-editing" else "")
+           (if is_raw_editing then " is-raw-editing" else "")
+           (if is_pomo_active then " is-pomo-active" else "")
+           (if meta.heading > 0 && depth = 0 then " is-section-root" else "")
+           (if is_query then " is-query-node" else "")
+           (if is_sel then " is-selected" else "")
+           (if blk.archived then " is-archived" else ""));
+      set_attr node_el "data-block-id" blk.id;
+      set_attr node_el "data-node-pane" (pane_attr opts.pane);
+      set_attr node_el "data-node-depth" (string_of_int depth)
+  | Embed_row _ ->
+      set_classes node_el
+        (Printf.sprintf "embed-node%s%s%s%s%s"
+           (if is_editing then " is-editing" else "")
+           (if is_raw_editing then " is-raw-editing" else "")
+           (if is_pomo_active then " is-pomo-active" else "")
+           (if is_sel then " is-selected" else "")
+           (if blk.archived then " is-archived" else ""));
+      set_attr node_el "data-embed-block-id" blk.id);
 
-  let row = div ~cls:"block-row query-result-row" () in
-  attach_selection_mousedown st dispatch row ~pane:opts.pane
-    ~embed_host:(Some query_blk_id) ~page_id:source_page.id ~zoom:None src;
+  let row =
+    div
+      ~cls:(match ctx with Normal_row -> "block-row" | Embed_row _ -> "block-row query-result-row")
+      ()
+  in
+  if not is_query then
+    attach_selection_mousedown st dispatch row ~pane:opts.pane ~embed_host
+      ~page_id:nav_page_id ~zoom:sel_zoom blk;
   if not is_raw_editing then
-    attach_raw_contextmenu dispatch row ~pane:opts.pane
-      ~embed_host:(Some query_blk_id) src.id;
+    attach_raw_contextmenu dispatch row ~pane:opts.pane ~embed_host blk.id;
 
-  (* Collapse chevron for sub-bullets *)
   let collapse_btn =
     btn
       ~cls:
         (Printf.sprintf "block-collapse%s%s"
            (if has_children then " has-children" else "")
-           (if src.collapsed then " is-collapsed" else ""))
-      ~title:(if src.collapsed then "Expand sub-notes" else "Collapse sub-notes")
+           (if blk.collapsed then " is-collapsed" else ""))
+      ~title:(if blk.collapsed then "Expand children" else "Collapse children")
       ~on_click:(fun ev ->
         Dom_html.stopPropagation ev;
-        if has_children then dispatch (State.Toggle_collapse src.id))
+        if has_children then dispatch (State.Toggle_collapse blk.id))
       ()
   in
   if has_children then
     append collapse_btn
       (svg_icon ~cls:"icon-xxs"
-         (if src.collapsed then Icons.chevron_right else Icons.chevron_down));
+         (if blk.collapsed then Icons.chevron_right else Icons.chevron_down));
   append row collapse_btn;
 
   (* Keep checkbox as bullet & drag handle in both resting AND WYSIWYG modes! *)
   let eff_todo =
-    if is_raw_editing then None else Render_inline.effective_todo_of_block st src
+    if is_raw_editing || is_query then None
+    else Render_inline.effective_todo_of_block st blk
   in
-  let is_hr = edit_mode = None && Syntax.is_horizontal_rule src.content in
+  let is_hr = edit_mode = None && Syntax.is_horizontal_rule blk.content in
   let drag_handle =
     match eff_todo with
-    | Some (st_todo, todo_target_id) ->
-        Render_inline.render_checkbox ~extra_cls:"is-bullet-handle" st dispatch
-          ~target_block_id:todo_target_id st_todo
+    | Some (st_todo, todo_target_id) -> (
+        match ctx with
+        | Normal_row ->
+            Render_inline.render_checkbox ~extra_cls:"is-bullet-handle"
+              ~on_shift_click:(fun () ->
+                dispatch
+                  (State.Open_page { page_id = opts.page_id; zoom = Some blk.id }))
+              st dispatch ~target_block_id:todo_target_id st_todo
+        | Embed_row _ ->
+            Render_inline.render_checkbox ~extra_cls:"is-bullet-handle" st
+              dispatch ~target_block_id:todo_target_id st_todo)
     | None ->
         let b =
           btn
             ~cls:
-              (Printf.sprintf "block-bullet-btn%s%s"
-                 (if has_children && src.collapsed then " has-hidden-children" else "")
+              (Printf.sprintf "block-bullet-btn%s%s%s"
+                 (if has_children && blk.collapsed then " has-hidden-children" else "")
+                 (if ctx = Normal_row && meta.heading > 0 then " is-heading-bullet" else "")
                  (if is_hr then " is-hr-bullet" else ""))
-            ~title:"Drag to reorder or nest"
+            ~title:
+              (match ctx with
+              | Normal_row -> "Click to zoom · Drag to reorder or nest"
+              | Embed_row _ -> "Drag to reorder or nest")
             ~on_click:(fun ev ->
               Dom_html.stopPropagation ev;
-              dispatch
-                (State.Focus_block
-                   {
-                     pane = opts.pane;
-                     embed_host = Some query_blk_id;
-                     block_id = src.id;
-                     mode = State.Wysiwyg;
-                     caret = `End;
-                   }))
+              match ctx with
+              | Normal_row ->
+                  dispatch
+                    (State.Open_page { page_id = opts.page_id; zoom = Some blk.id })
+              | Embed_row _ ->
+                  dispatch
+                    (State.Focus_block
+                       {
+                         pane = opts.pane;
+                         embed_host;
+                         block_id = blk.id;
+                         mode = State.Wysiwyg;
+                         caret = `End;
+                       }))
             ()
         in
         append b (span ~cls:"block-bullet-dot" ());
         b
   in
   append row drag_handle;
-
-  attach_drag_and_drop st dispatch node_el row drag_handle src;
+  attach_drag_and_drop st dispatch node_el row drag_handle blk;
 
   let body_wrap = div ~cls:"block-body" () in
+  let show_arch_pill = archived_count > 0 && not is_query in
   (match edit_mode with
   | Some State.Raw ->
       append body_wrap
-        (render_editor st dispatch opts ~embed_host:(Some query_blk_id)
-           ~nav_page_id:source_page.id src)
+        (render_editor st dispatch opts ~embed_host ~nav_page_id blk)
   | Some State.Wysiwyg ->
       let wrap, on_margin_md =
-        render_wysiwyg_editor st dispatch opts ~embed_host:(Some query_blk_id)
-          ~nav_page_id:source_page.id src
+        render_wysiwyg_editor st dispatch opts ~embed_host ~nav_page_id blk
       in
       append body_wrap wrap;
       ignore
@@ -2086,91 +2211,103 @@ let build_embedded_row (st : State.t) dispatch (opts : pane_opts)
                 in
                 if in_wrap then Js._true else on_margin_md ev))
            Js._false)
-  | None ->
-      let display =
-        Render_inline.render_block_display ~show_checkbox:false st dispatch
-          ~pane:opts.pane src
-      in
-      let handle_resting_click ev =
-        if target_is_interactive ev then Js._true
-        else (
-          Dom_html.stopPropagation ev;
-          if
-            !suppress_next_click
-            || (!last_pointer_drag_px > 5.0
-                && Dom_util.browser_selection_non_empty ())
-          then Js._false
-          else (
-            pending_blur := None;
-            let cx = Js.float_of_number ev##.clientX in
-            let cy = Js.float_of_number ev##.clientY in
-            if is_point_past_text_end display cx cy then
-              last_margin_click :=
-                Some (opts.pane, Some query_blk_id, src.id, now_ms (), cx, cy)
-            else last_margin_click := None;
-            let r = display##getBoundingClientRect in
-            let dx = cx -. Js.to_float r##.left in
-            let dy = cy -. Js.to_float r##.top in
-            dispatch
-              (State.Focus_block
-                 {
-                   pane = opts.pane;
-                   embed_host = Some query_blk_id;
-                   block_id = src.id;
-                   mode = State.Wysiwyg;
-                   caret = `Point (dx, dy);
-                 });
-            Js._false))
-      in
-      row##.onclick := Dom_html.handler handle_resting_click;
-      append body_wrap display);
+  | None -> (
+      match (ctx, Query.parse_block blk.content) with
+      | Normal_row, Some q ->
+          append body_wrap (render_query_embed st dispatch opts blk q);
+          let below = div ~cls:"query-below-catcher" () in
+          below##.title :=
+            Js.string "Click to place caret below this transcluded block";
+          let line = span ~cls:"query-below-line" () in
+          let hint = span ~cls:"query-below-hint" ~txt:"+ note below" () in
+          append_all below [ line; hint ];
+          below##.onclick :=
+            Dom_html.handler (fun ev ->
+                Dom_html.stopPropagation ev;
+                pending_blur := None;
+                dispatch
+                  (State.Insert_or_focus_after_block
+                     { pane = opts.pane; block_id = blk.id });
+                Js._false);
+          append body_wrap below
+      | _ ->
+          let display =
+            Render_inline.render_block_display ~show_checkbox:false st dispatch
+              ~pane:opts.pane blk
+          in
+          if show_arch_pill then (
+            let pill =
+              make_archived_count_pill st dispatch ~drawer_key:blk.id
+                ~count:archived_count
+            in
+            match Js.Opt.to_option display##.lastChild with
+            | Some last -> (
+                match Js.Opt.to_option (Dom_html.CoerceTo.element last) with
+                | Some rich_el -> append rich_el pill
+                | None -> append display pill)
+            | None -> append display pill);
+          let handle_resting_click ev =
+            if target_is_interactive ev then Js._true
+            else (
+              Dom_html.stopPropagation ev;
+              if
+                !suppress_next_click
+                || (!last_pointer_drag_px > 5.0
+                    && Dom_util.browser_selection_non_empty ())
+              then Js._false
+              else (
+                pending_blur := None;
+                let cx = Js.float_of_number ev##.clientX in
+                let cy = Js.float_of_number ev##.clientY in
+                if is_point_past_text_end display cx cy then
+                  last_margin_click :=
+                    Some (opts.pane, embed_host, blk.id, now_ms (), cx, cy)
+                else last_margin_click := None;
+                let r = display##getBoundingClientRect in
+                let dx = cx -. Js.to_float r##.left in
+                let dy = cy -. Js.to_float r##.top in
+                dispatch
+                  (State.Focus_block
+                     {
+                       pane = opts.pane;
+                       embed_host;
+                       block_id = blk.id;
+                       mode = State.Wysiwyg;
+                       caret = `Point (dx, dy);
+                     });
+                Js._false))
+          in
+          row##.onclick := Dom_html.handler handle_resting_click;
+          append body_wrap display));
   append row body_wrap;
 
   if is_raw_editing then append row (make_raw_badge dispatch);
-  if archived_count > 0 then
+  if show_arch_pill && is_editing then
     append row
-      (make_archived_count_pill st dispatch ~drawer_key:src.id
+      (make_archived_count_pill st dispatch ~drawer_key:blk.id
          ~count:archived_count);
-
-  (* Lazy hover actions (eagerly populated when archived_count > 0 so the
-     archived count pill to its left never shifts on hover!) *)
-  let act = div ~cls:"query-result-actions" () in
-  if archived_count > 0 then
-    populate_embed_hover_actions st dispatch ~source_page ~ancestor_labels
-      ~depth src act
-  else (
-    let populated = ref false in
-    ignore
-      (Dom_html.addEventListener row (Dom.Event.make "mouseenter")
-         (Dom_html.handler (fun _ ->
-              if not !populated then (
-                populated := true;
-                populate_embed_hover_actions st dispatch ~source_page
-                  ~ancestor_labels ~depth src act);
-              Js._true))
-         Js._false));
-  append row act;
+  append row (render_row_actions st dispatch opts ~ctx ~depth row blk);
   row
 
-(* Render an embedded block (and its child sub-bullets) INLINE inside a live
-   {{query: ...}} container — left-click edits WYSIWYG in place, right-click edits raw! *)
-let rec render_embedded_node (st : State.t) dispatch (opts : pane_opts)
-    ~(query_blk_id : Doc.block_id) ~(source_page : Doc.page)
-    ~(ancestor_labels : string list) ~depth (src : Doc.block) =
+and render_node (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context)
+    ~depth (blk : Doc.block) =
   let active_children, archived_children =
-    Doc.partition_archived_children st.doc src.children
+    Doc.partition_archived_children st.doc blk.children
   in
-  let node_el = div ~cls:"embed-node" () in
-  Hashtbl.replace embed_dom_index
-    (embed_index_key opts.pane query_blk_id src.id)
-    { node_el; source_page_id = source_page.id; ancestor_labels; depth };
-  let row =
-    build_embedded_row st dispatch opts ~query_blk_id ~source_page
-      ~ancestor_labels ~depth ~node_el src
+  let node_el =
+    div ~cls:(match ctx with Normal_row -> "block-node" | Embed_row _ -> "embed-node") ()
   in
+  (match ctx with
+  | Normal_row ->
+      Hashtbl.replace node_dom_index (node_index_key opts.pane blk.id) (node_el, depth)
+  | Embed_row { query_blk_id; source_page; ancestor_labels } ->
+      Hashtbl.replace embed_dom_index
+        (embed_index_key opts.pane query_blk_id blk.id)
+        { node_el; source_page_id = source_page.id; ancestor_labels; depth });
+  let row = build_row st dispatch opts ~ctx ~depth ~node_el blk in
   append node_el row;
 
-  if archived_children <> [] && Doc.StringSet.mem src.id st.expanded_archives then (
+  if archived_children <> [] && Doc.StringSet.mem blk.id st.expanded_archives then (
     let tray = div ~cls:"archived-children-tray" () in
     append tray (div ~cls:"archived-tray-label" ~children:[ text "Archived" ] ());
     List.iter
@@ -2179,12 +2316,11 @@ let rec render_embedded_node (st : State.t) dispatch (opts : pane_opts)
         | None -> ()
         | Some child ->
             append tray
-              (render_embedded_node st dispatch opts ~query_blk_id ~source_page
-                 ~ancestor_labels ~depth:(depth + 1) child))
+              (render_node st dispatch opts ~ctx ~depth:(depth + 1) child))
       archived_children;
     append node_el tray);
 
-  if active_children <> [] && not src.collapsed then (
+  if active_children <> [] && not blk.collapsed then (
     let children_wrap = div ~cls:"block-children" () in
     List.iter
       (fun cid ->
@@ -2192,43 +2328,14 @@ let rec render_embedded_node (st : State.t) dispatch (opts : pane_opts)
         | None -> ()
         | Some child ->
             append children_wrap
-              (render_embedded_node st dispatch opts ~query_blk_id ~source_page
-                 ~ancestor_labels ~depth:(depth + 1) child))
+              (render_node st dispatch opts ~ctx ~depth:(depth + 1) child))
       active_children;
     append node_el children_wrap);
 
   node_el
 
-(* O(1) in-place row swap for embedded transcluded blocks during focus/arrow movement *)
-let patch_embedded_row_in_place (st : State.t) dispatch (opts : pane_opts)
-    ~(query_blk_id : Doc.block_id) ~(block_id : Doc.block_id) : bool =
-  match Doc.get_block st.doc block_id with
-  | None -> false
-  | Some src -> (
-      match
-        Hashtbl.find_opt embed_dom_index
-          (embed_index_key opts.pane query_blk_id block_id)
-      with
-      | Some entry
-        when Js.to_bool (Js.Unsafe.get entry.node_el (Js.string "isConnected")) -> (
-          match
-            ( Doc.get_page st.doc entry.source_page_id,
-              Js.Opt.to_option entry.node_el##.firstChild )
-          with
-          | Some source_page, Some old_row ->
-              let new_row =
-                build_embedded_row st dispatch opts ~query_blk_id ~source_page
-                  ~ancestor_labels:entry.ancestor_labels ~depth:entry.depth
-                  ~node_el:entry.node_el src
-              in
-              ignore
-                (entry.node_el##replaceChild (new_row :> Dom.node Js.t) old_row);
-              true
-          | _ -> false)
-      | _ -> false)
-
 (* Render a live {{query: ...}} / {{embed: ...}} block inline *)
-let render_query_embed (st : State.t) dispatch (opts : pane_opts)
+and render_query_embed (st : State.t) dispatch (opts : pane_opts)
     (blk : Doc.block) (q : Query.t) =
   let ctx_date = context_date_for_page st opts.page_id in
   let raw_results =
@@ -2250,16 +2357,10 @@ let render_query_embed (st : State.t) dispatch (opts : pane_opts)
   in
 
   let box = div ~cls:"query-embed" () in
-  (* Right-clicking anywhere on the transclusion frame, empty state, or filter
-     icon drops into raw {{query: ...}} syntax (individual item rows call
-     stopPropagation so right-clicking an item edits that item's raw syntax). *)
   attach_raw_contextmenu dispatch box ~pane:opts.pane ~embed_host:None blk.id;
 
-  (* Hover-only floating top-right micro controls: no raw syntax shown! *)
   let tools = div ~cls:"query-embed-tools" () in
-  let filter_ico =
-    span ~cls:"query-filter-dot" ()
-  in
+  let filter_ico = span ~cls:"query-filter-dot" () in
   filter_ico##.title := Js.string "Live transclusion · Right-click to edit filter";
   append filter_ico (svg_icon ~cls:"icon-xxs query-ico" Icons.sparkles);
   attach_raw_contextmenu dispatch filter_ico ~pane:opts.pane ~embed_host:None blk.id;
@@ -2309,355 +2410,24 @@ let render_query_embed (st : State.t) dispatch (opts : pane_opts)
     let list_el = div ~cls:"query-results" () in
     List.iter
       (fun (res : Query.result) ->
-        append list_el
-          (render_embedded_node st dispatch opts ~query_blk_id:blk.id
-             ~source_page:res.source_page ~ancestor_labels:res.ancestor_labels
-             ~depth:0 res.block))
+        let ctx =
+          Embed_row
+            {
+              query_blk_id = blk.id;
+              source_page = res.source_page;
+              ancestor_labels = res.ancestor_labels;
+            }
+        in
+        append list_el (render_node st dispatch opts ~ctx ~depth:0 res.block))
       results;
     append box list_el);
   box
 
-(* Direct O(1) DOM node registry: avoids scanning 4,000+ DOM nodes with
-   document.querySelector on every ArrowUp/ArrowDown keypress! *)
-let node_dom_index : (string, Dom_html.divElement Js.t * int) Hashtbl.t =
-  Hashtbl.create 512
-
-let node_index_key pane bid = pane_attr pane ^ ":" ^ bid
-
-let clear_node_index_for_pane pane =
-  let pref = pane_attr pane ^ ":" in
-  let plen = String.length pref in
-  let to_rm = ref [] in
-  Hashtbl.iter
-    (fun k _ ->
-      if String.length k >= plen && String.sub k 0 plen = pref then
-        to_rm := k :: !to_rm)
-    node_dom_index;
-  List.iter (Hashtbl.remove node_dom_index) !to_rm;
-  let embed_rm = ref [] in
-  Hashtbl.iter
-    (fun k _ ->
-      if String.length k >= plen && String.sub k 0 plen = pref then
-        embed_rm := k :: !embed_rm)
-    embed_dom_index;
-  List.iter (Hashtbl.remove embed_dom_index) !embed_rm
-
-(* Lazy hover-actions tray: only materializes the hidden +Today / Pomodoro SVG
-   buttons when the user actually hovers a block (or immediately when #today is
-   pinned), cutting ~2,000 unused DOM/SVG nodes from large outlines! *)
-let populate_hover_actions (st : State.t) dispatch (opts : pane_opts)
-    (blk : Doc.block) (tray : Dom_html.divElement Js.t) =
-  let meta = Syntax.parse_block_meta blk.content in
-  let is_query = Query.is_query_block blk.content in
-  let has_today = Syntax.has_tag ~tag:"today" blk.content in
-  if
-    (not opts.is_daily_note) && (not opts.is_template) && (not is_query)
-    && meta.heading = 0 && String.trim blk.content <> ""
-  then (
-    let today_btn =
-      btn
-        ~cls:
-          (if has_today then "block-action-pill is-today-on"
-           else "block-action-pill is-today-off")
-        ~title:
-          (if has_today then "Unmark #today (removes from Today's live embeds)"
-           else "Mark #today (embeds live into Today's note)")
-        ~txt:(if has_today then "✓ Today" else "+ Today")
-        ~on_click:(fun ev ->
-          Dom_html.stopPropagation ev;
-          dispatch (State.Toggle_tag { block_id = blk.id; tag = "today" }))
-        ()
-    in
-    append tray today_btn);
-
-  if (not is_query) && meta.heading = 0 && String.trim blk.content <> "" then (
-    let arch_btn =
-      btn
-        ~cls:
-          (if blk.archived then "block-action-icon is-restore"
-           else "block-action-icon")
-        ~title:
-          (if blk.archived then "Restore from archive (⌘⇧Enter)"
-           else "Archive item (⌘⇧Enter)")
-        ~on_click:(fun ev ->
-          Dom_html.stopPropagation ev;
-          dispatch (State.Toggle_archive blk.id))
-        ()
-    in
-    append arch_btn
-      (svg_icon ~cls:"icon-xs"
-         (if blk.archived then Icons.archive_restore else Icons.archive));
-    append tray arch_btn;
-    let mins =
-      Option.value
-        (Syntax.extract_pomo_minutes blk.content)
-        ~default:st.doc.settings.default_pomo_minutes
-    in
-    let pomo_btn =
-      btn ~cls:"block-action-icon"
-        ~title:(Printf.sprintf "Start %dm Pomodoro on this block" mins)
-        ~on_click:(fun ev ->
-          Dom_html.stopPropagation ev;
-          dispatch (State.Insert_pomo_and_start { block_id = blk.id; minutes = mins }))
-        ()
-    in
-    append pomo_btn (svg_icon ~cls:"icon-xs" Icons.timer);
-    append tray pomo_btn)
-
-let render_hover_actions (st : State.t) dispatch (opts : pane_opts)
-    ?(eager = false) (row : Dom_html.divElement Js.t) (blk : Doc.block) =
-  let has_today = Syntax.has_tag ~tag:"today" blk.content in
-  let pinned_today =
-    has_today && (not opts.is_daily_note) && not opts.is_template
-  in
-  let tray =
-    div
-      ~cls:
-        (Printf.sprintf "block-actions%s"
-           (if pinned_today then " has-pinned-pill" else ""))
-      ()
-  in
-  if pinned_today || eager then populate_hover_actions st dispatch opts blk tray
-  else (
-    let populated = ref false in
-    ignore
-      (Dom_html.addEventListener row (Dom.Event.make "mouseenter")
-         (Dom_html.handler (fun _ ->
-              if not !populated then (
-                populated := true;
-                populate_hover_actions st dispatch opts blk tray);
-              Js._true))
-         Js._false));
-  tray
-
-let build_block_row (st : State.t) dispatch (opts : pane_opts) ~depth
-    ~(node_el : Dom_html.divElement Js.t) (blk : Doc.block) =
-  let active_children, archived_children =
-    Doc.partition_archived_children st.doc blk.children
-  in
-  let has_children = active_children <> [] in
-  let archived_count = List.length archived_children in
-  let edit_mode =
-    match st.focused with
-    | Some f
-      when f.pane = opts.pane && f.embed_host = None && f.block_id = blk.id ->
-        Some f.mode
-    | _ -> None
-  in
-  let is_editing = Option.is_some edit_mode in
-  let is_raw_editing = edit_mode = Some State.Raw in
-  let is_pomo_active = State.is_block_pomo_active st blk.id in
-  let is_query = (not is_editing) && Query.is_query_block blk.content in
-  let is_sel =
-    (not is_query)
-    && is_block_selected st ~pane:opts.pane ~embed_host:None blk.id
-  in
-  let meta = Syntax.parse_block_meta blk.content in
-  set_classes node_el
-    (Printf.sprintf "block-node%s%s%s%s%s%s%s"
-       (if is_editing then " is-editing" else "")
-       (if is_raw_editing then " is-raw-editing" else "")
-       (if is_pomo_active then " is-pomo-active" else "")
-       (if meta.heading > 0 && depth = 0 then " is-section-root" else "")
-       (if is_query then " is-query-node" else "")
-       (if is_sel then " is-selected" else "")
-       (if blk.archived then " is-archived" else ""));
-  set_attr node_el "data-block-id" blk.id;
-  set_attr node_el "data-node-pane" (pane_attr opts.pane);
-  set_attr node_el "data-node-depth" (string_of_int depth);
-
-  let row = div ~cls:"block-row" () in
-  if not is_query then
-    attach_selection_mousedown st dispatch row ~pane:opts.pane ~embed_host:None
-      ~page_id:opts.page_id ~zoom:opts.zoom_block_id blk;
-  if not is_raw_editing then
-    attach_raw_contextmenu dispatch row ~pane:opts.pane ~embed_host:None blk.id;
-
-  let collapse_btn =
-    btn
-      ~cls:
-        (Printf.sprintf "block-collapse%s%s"
-           (if has_children then " has-children" else "")
-           (if blk.collapsed then " is-collapsed" else ""))
-      ~title:(if blk.collapsed then "Expand children" else "Collapse children")
-      ~on_click:(fun ev ->
-        Dom_html.stopPropagation ev;
-        if has_children then dispatch (State.Toggle_collapse blk.id))
-      ()
-  in
-  if has_children then
-    append collapse_btn
-      (svg_icon ~cls:"icon-xxs"
-         (if blk.collapsed then Icons.chevron_right else Icons.chevron_down));
-  append row collapse_btn;
-
-  (* Keep checkbox as bullet & drag handle in both resting AND WYSIWYG modes! *)
-  let eff_todo =
-    if is_raw_editing || is_query then None
-    else Render_inline.effective_todo_of_block st blk
-  in
-  let is_hr = edit_mode = None && Syntax.is_horizontal_rule blk.content in
-  let drag_handle =
-    match eff_todo with
-    | Some (st_todo, todo_target_id) ->
-        Render_inline.render_checkbox ~extra_cls:"is-bullet-handle"
-          ~on_shift_click:(fun () ->
-            dispatch (State.Open_page { page_id = opts.page_id; zoom = Some blk.id }))
-          st dispatch ~target_block_id:todo_target_id st_todo
-    | None ->
-        let b =
-          btn
-            ~cls:
-              (Printf.sprintf "block-bullet-btn%s%s%s"
-                 (if has_children && blk.collapsed then " has-hidden-children" else "")
-                 (if meta.heading > 0 then " is-heading-bullet" else "")
-                 (if is_hr then " is-hr-bullet" else ""))
-            ~title:"Click to zoom · Drag to reorder or nest"
-            ~on_click:(fun ev ->
-              Dom_html.stopPropagation ev;
-              dispatch
-                (State.Open_page { page_id = opts.page_id; zoom = Some blk.id }))
-            ()
-        in
-        append b (span ~cls:"block-bullet-dot" ());
-        b
-  in
-  append row drag_handle;
-
-  attach_drag_and_drop st dispatch node_el row drag_handle blk;
-
-  let body_wrap = div ~cls:"block-body" () in
-  (match edit_mode with
-  | Some State.Raw ->
-      append body_wrap
-        (render_editor st dispatch opts ~embed_host:None ~nav_page_id:opts.page_id
-           blk)
-  | Some State.Wysiwyg ->
-      let wrap, on_margin_md =
-        render_wysiwyg_editor st dispatch opts ~embed_host:None
-          ~nav_page_id:opts.page_id blk
-      in
-      append body_wrap wrap;
-      ignore
-        (Dom_html.addEventListener row Dom_html.Event.mousedown
-           (Dom_html.handler (fun ev ->
-                let in_wrap =
-                  match Js.Opt.to_option ev##.target with
-                  | Some tgt ->
-                      Js.to_bool
-                        (Js.Unsafe.meth_call wrap "contains"
-                           [| Js.Unsafe.inject tgt |])
-                  | None -> false
-                in
-                if in_wrap then Js._true else on_margin_md ev))
-           Js._false)
-  | None -> (
-      match Query.parse_block blk.content with
-      | Some q ->
-          append body_wrap (render_query_embed st dispatch opts blk q);
-          let below = div ~cls:"query-below-catcher" () in
-          below##.title :=
-            Js.string "Click to place caret below this transcluded block";
-          let line = span ~cls:"query-below-line" () in
-          let hint = span ~cls:"query-below-hint" ~txt:"+ note below" () in
-          append_all below [ line; hint ];
-          below##.onclick :=
-            Dom_html.handler (fun ev ->
-                Dom_html.stopPropagation ev;
-                pending_blur := None;
-                dispatch
-                  (State.Insert_or_focus_after_block
-                     { pane = opts.pane; block_id = blk.id });
-                Js._false);
-          append body_wrap below
-      | None ->
-          let display =
-            Render_inline.render_block_display ~show_checkbox:false st dispatch
-              ~pane:opts.pane blk
-          in
-          let handle_resting_click ev =
-            if target_is_interactive ev then Js._true
-            else (
-              Dom_html.stopPropagation ev;
-              if
-                !suppress_next_click
-                || (!last_pointer_drag_px > 5.0
-                    && Dom_util.browser_selection_non_empty ())
-              then Js._false
-              else (
-                pending_blur := None;
-                let cx = Js.float_of_number ev##.clientX in
-                let cy = Js.float_of_number ev##.clientY in
-                if is_point_past_text_end display cx cy then
-                  last_margin_click :=
-                    Some (opts.pane, None, blk.id, now_ms (), cx, cy)
-                else last_margin_click := None;
-                let r = display##getBoundingClientRect in
-                let dx = cx -. Js.to_float r##.left in
-                let dy = cy -. Js.to_float r##.top in
-                dispatch
-                  (State.Focus_block
-                     {
-                       pane = opts.pane;
-                       embed_host = None;
-                       block_id = blk.id;
-                       mode = State.Wysiwyg;
-                       caret = `Point (dx, dy);
-                     });
-                Js._false))
-          in
-          row##.onclick := Dom_html.handler handle_resting_click;
-          append body_wrap display));
-  append row body_wrap;
-
-  if is_raw_editing then append row (make_raw_badge dispatch);
-  let has_arch_pill = archived_count > 0 && not is_query in
-  if has_arch_pill then
-    append row
-      (make_archived_count_pill st dispatch ~drawer_key:blk.id
-         ~count:archived_count);
-  append row (render_hover_actions st dispatch opts ~eager:has_arch_pill row blk);
-  row
-
-let rec render_block_node (st : State.t) dispatch (opts : pane_opts) ~depth
+let render_block_node (st : State.t) dispatch (opts : pane_opts) ~depth
     (blk : Doc.block) =
-  let active_children, archived_children =
-    Doc.partition_archived_children st.doc blk.children
-  in
-  let node_el = div ~cls:"block-node" () in
-  Hashtbl.replace node_dom_index (node_index_key opts.pane blk.id) (node_el, depth);
-  let row = build_block_row st dispatch opts ~depth ~node_el blk in
-  append node_el row;
+  render_node st dispatch opts ~ctx:Normal_row ~depth blk
 
-  if archived_children <> [] && Doc.StringSet.mem blk.id st.expanded_archives then (
-    let tray = div ~cls:"archived-children-tray" () in
-    append tray (div ~cls:"archived-tray-label" ~children:[ text "Archived" ] ());
-    List.iter
-      (fun cid ->
-        match Doc.get_block st.doc cid with
-        | None -> ()
-        | Some child ->
-            append tray
-              (render_block_node st dispatch opts ~depth:(depth + 1) child))
-      archived_children;
-    append node_el tray);
-
-  if active_children <> [] && not blk.collapsed then (
-    let children_wrap = div ~cls:"block-children" () in
-    List.iter
-      (fun cid ->
-        match Doc.get_block st.doc cid with
-        | None -> ()
-        | Some child ->
-            append children_wrap
-              (render_block_node st dispatch opts ~depth:(depth + 1) child))
-      active_children;
-    append node_el children_wrap);
-
-  node_el
-
-(* O(1) in-place row swap for focus/caret movement: looks up the block node in
-   [node_dom_index] (zero querySelector scans!) and replaces ONLY .block-row. *)
+(* O(1) in-place row swap for focus/caret movement on normal rows *)
 let patch_block_row_in_place (st : State.t) dispatch (opts : pane_opts)
     ~(block_id : Doc.block_id) : bool =
   match Doc.get_block st.doc block_id with
@@ -2665,25 +2435,54 @@ let patch_block_row_in_place (st : State.t) dispatch (opts : pane_opts)
   | Some blk ->
       if Query.is_query_block blk.content then false
       else
-        let target =
-          match Hashtbl.find_opt node_dom_index (node_index_key opts.pane block_id) with
-          | Some (el, depth)
-            when Js.to_bool (Js.Unsafe.get el (Js.string "isConnected")) ->
-              Some (el, depth)
-          | _ -> None
-        in
-        match target with
-        | None -> false
-        | Some (node_el, depth) -> (
+        match Hashtbl.find_opt node_dom_index (node_index_key opts.pane block_id) with
+        | Some (node_el, depth)
+          when Js.to_bool (Js.Unsafe.get node_el (Js.string "isConnected")) -> (
             match Js.Opt.to_option node_el##.firstChild with
             | None -> false
             | Some old_row ->
                 let new_row =
-                  build_block_row st dispatch opts ~depth ~node_el blk
+                  build_row st dispatch opts ~ctx:Normal_row ~depth ~node_el blk
                 in
                 ignore
                   (node_el##replaceChild (new_row :> Dom.node Js.t) old_row);
                 true)
+        | _ -> false
+
+(* O(1) in-place row swap for focus/caret movement on embedded transcluded rows *)
+let patch_embedded_row_in_place (st : State.t) dispatch (opts : pane_opts)
+    ~(query_blk_id : Doc.block_id) ~(block_id : Doc.block_id) : bool =
+  match Doc.get_block st.doc block_id with
+  | None -> false
+  | Some src -> (
+      match
+        Hashtbl.find_opt embed_dom_index
+          (embed_index_key opts.pane query_blk_id block_id)
+      with
+      | Some entry
+        when Js.to_bool (Js.Unsafe.get entry.node_el (Js.string "isConnected")) -> (
+          match
+            ( Doc.get_page st.doc entry.source_page_id,
+              Js.Opt.to_option entry.node_el##.firstChild )
+          with
+          | Some source_page, Some old_row ->
+              let ctx =
+                Embed_row
+                  {
+                    query_blk_id;
+                    source_page;
+                    ancestor_labels = entry.ancestor_labels;
+                  }
+              in
+              let new_row =
+                build_row st dispatch opts ~ctx ~depth:entry.depth
+                  ~node_el:entry.node_el src
+              in
+              ignore
+                (entry.node_el##replaceChild (new_row :> Dom.node Js.t) old_row);
+              true
+          | _ -> false)
+      | _ -> false)
 
 let render_tree (st : State.t) dispatch (opts : pane_opts) root_ids =
   clear_node_index_for_pane opts.pane;
