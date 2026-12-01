@@ -1893,6 +1893,20 @@ let rec render_embedded_node (st : State.t) dispatch (opts : pane_opts)
   in
   append node_el row;
 
+  if archived_children <> [] && Doc.StringSet.mem src.id st.expanded_archives then (
+    let tray = div ~cls:"archived-children-tray" () in
+    append tray (div ~cls:"archived-tray-label" ~children:[ text "Archived" ] ());
+    List.iter
+      (fun cid ->
+        match Doc.get_block st.doc cid with
+        | None -> ()
+        | Some child ->
+            append tray
+              (render_embedded_node st dispatch opts ~query_blk_id ~source_page
+                 ~ancestor_labels ~depth:(depth + 1) child))
+      archived_children;
+    append node_el tray);
+
   if active_children <> [] && not src.collapsed then (
     let children_wrap = div ~cls:"block-children" () in
     List.iter
@@ -1905,19 +1919,6 @@ let rec render_embedded_node (st : State.t) dispatch (opts : pane_opts)
                  ~ancestor_labels ~depth:(depth + 1) child))
       active_children;
     append node_el children_wrap);
-
-  if archived_children <> [] && Doc.StringSet.mem src.id st.expanded_archives then (
-    let tray = div ~cls:"archived-children-tray" () in
-    List.iter
-      (fun cid ->
-        match Doc.get_block st.doc cid with
-        | None -> ()
-        | Some child ->
-            append tray
-              (render_embedded_node st dispatch opts ~query_blk_id ~source_page
-                 ~ancestor_labels ~depth:(depth + 1) child))
-      archived_children;
-    append node_el tray);
 
   node_el
 
@@ -2350,6 +2351,19 @@ let rec render_block_node (st : State.t) dispatch (opts : pane_opts) ~depth
   let row = build_block_row st dispatch opts ~depth ~node_el blk in
   append node_el row;
 
+  if archived_children <> [] && Doc.StringSet.mem blk.id st.expanded_archives then (
+    let tray = div ~cls:"archived-children-tray" () in
+    append tray (div ~cls:"archived-tray-label" ~children:[ text "Archived" ] ());
+    List.iter
+      (fun cid ->
+        match Doc.get_block st.doc cid with
+        | None -> ()
+        | Some child ->
+            append tray
+              (render_block_node st dispatch opts ~depth:(depth + 1) child))
+      archived_children;
+    append node_el tray);
+
   if active_children <> [] && not blk.collapsed then (
     let children_wrap = div ~cls:"block-children" () in
     List.iter
@@ -2361,18 +2375,6 @@ let rec render_block_node (st : State.t) dispatch (opts : pane_opts) ~depth
               (render_block_node st dispatch opts ~depth:(depth + 1) child))
       active_children;
     append node_el children_wrap);
-
-  if archived_children <> [] && Doc.StringSet.mem blk.id st.expanded_archives then (
-    let tray = div ~cls:"archived-children-tray" () in
-    List.iter
-      (fun cid ->
-        match Doc.get_block st.doc cid with
-        | None -> ()
-        | Some child ->
-            append tray
-              (render_block_node st dispatch opts ~depth:(depth + 1) child))
-      archived_children;
-    append node_el tray);
 
   node_el
 

@@ -320,12 +320,21 @@ let visible_block_ids ?(expanded_archives = StringSet.empty) doc ~page_id
         | Some p -> ("page:" ^ page_id, p.children)
         | None -> ("page:" ^ page_id, []))
   in
-  let rec go_children parent_key visited acc ids =
+  let rec go_children ~archives_first parent_key visited acc ids =
     let active_ids, archived_ids = partition_archived_children doc ids in
-    let visited, acc = go_list visited acc active_ids in
-    if archived_ids <> [] && StringSet.mem parent_key expanded_archives then
-      go_list visited acc archived_ids
-    else (visited, acc)
+    let show_archived =
+      archived_ids <> [] && StringSet.mem parent_key expanded_archives
+    in
+    if archives_first then
+      let visited, acc =
+        if show_archived then go_list visited acc archived_ids
+        else (visited, acc)
+      in
+      go_list visited acc active_ids
+    else
+      let visited, acc = go_list visited acc active_ids in
+      if show_archived then go_list visited acc archived_ids
+      else (visited, acc)
   and go_list visited acc = function
     | [] -> (visited, acc)
     | bid :: rest ->
@@ -345,11 +354,13 @@ let visible_block_ids ?(expanded_archives = StringSet.empty) doc ~page_id
                   if archived_ids <> [] && StringSet.mem bid expanded_archives
                   then go_list visited acc archived_ids
                   else (visited, acc)
-                else go_children bid visited acc blk.children
+                else go_children ~archives_first:true bid visited acc blk.children
               in
               go_list visited acc rest
   in
-  let _, rev_ids = go_children root_key StringSet.empty [] start_ids in
+  let _, rev_ids =
+    go_children ~archives_first:false root_key StringSet.empty [] start_ids
+  in
   List.rev rev_ids
 
 (* Resolve a block's effective content/todo state if it is a single block reference ((id)) *)

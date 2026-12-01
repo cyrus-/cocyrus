@@ -115,12 +115,14 @@ let visible_embed_block_ids (st : State.t) ~host_block_id =
             let active_ids, archived_ids =
               Doc.partition_archived_children st.doc ids
             in
-            let visited, acc = walk visited acc active_ids in
-            if
-              archived_ids <> []
-              && Doc.StringSet.mem parent_id st.expanded_archives
-            then walk visited acc archived_ids
-            else (visited, acc)
+            let visited, acc =
+              if
+                archived_ids <> []
+                && Doc.StringSet.mem parent_id st.expanded_archives
+              then walk visited acc archived_ids
+              else (visited, acc)
+            in
+            walk visited acc active_ids
           and walk visited acc = function
             | [] -> (visited, acc)
             | bid :: rest ->

@@ -3135,16 +3135,36 @@ button {
 }
 
 .archived-children-tray {
-  margin-left: 14px;
-  padding-left: 8px;
-  margin-top: 2px;
-  margin-bottom: 3px;
-  border-left: 1.5px dashed var(--border);
+  margin-left: 10px;
+  padding-left: 3px;
+  padding-top: 2px;
+  padding-bottom: 3px;
+  margin-bottom: 2px;
+  border-left: 1px dashed var(--guide-line-hover);
+  background: color-mix(in srgb, var(--bg-subtle) 55%, transparent);
+  border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
+}
+
+.right-pane-body .archived-children-tray,
+.embed-node .archived-children-tray {
+  margin-left: 9px;
+  padding-left: 2px;
 }
 
 .archived-children-tray.is-root-tray {
-  margin-left: 4px;
-  padding-left: 8px;
+  margin-left: 0;
+  padding-left: 4px;
+}
+
+.archived-tray-label {
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  padding: 1px 0 2px 18px;
+  opacity: 0.75;
+  user-select: none;
 }
 
 .block-node.is-archived > .block-row,
