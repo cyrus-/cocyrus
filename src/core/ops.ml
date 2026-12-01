@@ -200,7 +200,18 @@ let toggle_archive ~now doc block_id =
       let target =
         match resolved_ref_block doc b with Some t -> t | None -> b
       in
-      put_block doc { target with archived = not target.archived; updated_at = now }
+      let next_archived = not target.archived in
+      let next_content =
+        if next_archived then Syntax.remove_tag ~tag:"today" target.content
+        else target.content
+      in
+      put_block doc
+        {
+          target with
+          content = next_content;
+          archived = next_archived;
+          updated_at = now;
+        }
 
 let set_archived ~now ~archived doc block_ids =
   List.fold_left
@@ -212,7 +223,13 @@ let set_archived ~now ~archived doc block_ids =
             match resolved_ref_block acc b with Some t -> t | None -> b
           in
           if target.archived = archived then acc
-          else put_block acc { target with archived; updated_at = now })
+          else
+            let next_content =
+              if archived then Syntax.remove_tag ~tag:"today" target.content
+              else target.content
+            in
+            put_block acc
+              { target with content = next_content; archived; updated_at = now })
     doc block_ids
 
 let toggle_todo ~now doc block_id =

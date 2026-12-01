@@ -218,8 +218,14 @@ let test_outliner_ops () =
   Alcotest.(check bool) "apply_template preserves collapsed state" true
     cloned_blk.collapsed;
 
-  (* Archiving hides a block from visible_block_ids & Query.eval unless drawer expanded *)
+  (* Archiving hides a block from visible_block_ids & Query.eval unless drawer expanded,
+     and strips #today so unarchiving later won't re-inject it into Today *)
+  let doc = Ops.toggle_block_tag ~now ~tag:"today" doc sub_item in
+  Alcotest.(check bool) "sub_item has #today before archive" true
+    (Syntax.has_tag ~tag:"today" (Option.get (Doc.get_block doc sub_item)).content);
   let doc = Ops.toggle_archive ~now doc sub_item in
+  Alcotest.(check bool) "archiving removes #today tag" false
+    (Syntax.has_tag ~tag:"today" (Option.get (Doc.get_block doc sub_item)).content);
   let parent_after = Option.get (Doc.get_block doc parent_item) in
   Alcotest.(check int) "parent counts 1 archived child" 1
     (Doc.count_archived_children doc parent_after.children);
