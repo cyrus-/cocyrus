@@ -1990,7 +1990,7 @@ let make_drawer_count_pill ?(suffix = "") ~kind (st : State.t) dispatch
 
 (* Single unified hover-actions builder used identically for BOTH normal rows
    and transcluded rows (at every depth!), guaranteeing consistent button order:
-   [✓/+ Today]  [Snooze]  [Archive/Restore]  [Pomodoro]  [↗ on depth-0 embed] *)
+   [✓/+ Today]  [Snooze]  [Archive/Restore]  [↗ on depth-0 embed] *)
 let populate_row_actions (st : State.t) dispatch (opts : pane_opts)
     ~(ctx : row_context) ~depth (blk : Doc.block)
     (tray : Dom_html.divElement Js.t) =
@@ -2060,23 +2060,7 @@ let populate_row_actions (st : State.t) dispatch (opts : pane_opts)
     append arch_btn
       (svg_icon ~cls:"icon-xs"
          (if blk.archived then Icons.archive_restore else Icons.archive));
-    append tray arch_btn;
-
-    let mins =
-      Option.value
-        (Syntax.extract_pomo_minutes blk.content)
-        ~default:st.doc.settings.default_pomo_minutes
-    in
-    let pomo_btn =
-      btn ~cls:"block-action-icon"
-        ~title:(Printf.sprintf "Start %dm Pomodoro on this block" mins)
-        ~on_click:(fun ev ->
-          Dom_html.stopPropagation ev;
-          dispatch (State.Insert_pomo_and_start { block_id = blk.id; minutes = mins }))
-        ()
-    in
-    append pomo_btn (svg_icon ~cls:"icon-xs" Icons.timer);
-    append tray pomo_btn);
+    append tray arch_btn);
 
   match ctx with
   | Embed_row { source_page; ancestor_labels; _ } when depth = 0 ->
