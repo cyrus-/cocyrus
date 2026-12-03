@@ -22,7 +22,7 @@ A local-first personal outliner built in **OCaml / `js_of_ocaml`**, designed aro
   - Persistent top **Pomodoro Focus Dock** with circular progress ring, `Focus / Short Break / Long Break` modes, `+5m`, Reset, Finish & Log, browser tab countdown (`24:37 · Task — cocyrus`), and a gentle synthesized Web Audio chime (with mute toggle).
   - Tracks completed pomodoros (`×N`) per block and per day.
 - **Automerge CRDT Sync, Bidirectional Markdown Mirror & Automatic Backups**
-  - **100% OCaml Sync Daemon (`js_of_ocaml` → Node.js)**: only ~73 lines of JS glue expose external npm packages (`@automerge/*`, `ws`, `chokidar`); all CRDT diffing, Markdown parsing/reconciliation, HTTP/WebSocket serving, and backup logic are written in OCaml.
+  - **100% OCaml Sync Daemon (`js_of_ocaml` → Node.js)**: only a few dozen lines of JS glue expose external npm packages (`@automerge/*`, `ws`, `chokidar`); all CRDT diffing, Markdown parsing/reconciliation, HTTP/WebSocket serving, and backup logic are written in OCaml.
   - **Bidirectional Filesystem Mirror (`~/cocyrus-data/pages/**/*.md`)**: every page is mirrored as clean 2-space indented Markdown (no inline ID comments). Local AI agents and editors can read or edit `Long-Term Todos.md` or `daily/YYYY-MM-DD.md` directly and changes sync live into Automerge and open browser tabs (~300ms) while preserving block IDs and Pomodoro history.
   - **Defense-in-Depth Persistence**: browser IndexedDB cache + daemon Automerge NodeFS store (`crdt/`) + atomic `snapshot.json` + daily rolling `.automerge` & `.json` backups (`backups/`) + periodic auto-commit & push to your own private GitHub backup repo.
   - **Strict Dev vs. Daily-Driver Isolation**: your daily-driver runs from an isolated deployed release bundle (`~/.cocyrus/{app,daemon}`) on `http://localhost:4242` backed by `~/cocyrus-data`, while `make serve` runs a dev sandbox on `http://localhost:8765` backed by isolated `localStorage` so experiments can never corrupt your real notes.
@@ -45,7 +45,7 @@ A local-first personal outliner built in **OCaml / `js_of_ocaml`**, designed aro
 ### 1. Build, deploy, and install auto-start service (survives reboots)
 
 ```bash
-git clone https://github.com/cyrus-/cocyrus.git
+git clone --recurse-submodules https://github.com/cyrus-/cocyrus.git
 cd cocyrus
 
 # Builds release bundle, runs OCaml test suite, copies stable app + daemon
@@ -76,7 +76,7 @@ Clone your private data repo into `~/cocyrus-data` **before** starting the servi
 
 ```bash
 git clone git@github.com:<your-username>/cocyrus-data.git ~/cocyrus-data
-git clone https://github.com/cyrus-/cocyrus.git ~/cocyrus
+git clone --recurse-submodules https://github.com/cyrus-/cocyrus.git ~/cocyrus
 cd ~/cocyrus
 make install-service
 ```
@@ -102,7 +102,7 @@ Because cocyrus compiles both its UI (`web/cocyrus.js`) and Node.js sync daemon 
    ```bash
    ssh <your-server> 'bash -s' < scripts/install-service.sh
    ```
-4. **Place behind HTTPS (nginx + Let's Encrypt, or Caddy)** proxying `/` and WebSocket `/sync` to `http://127.0.0.1:4242` with `X-Forwarded-Proto https` and `X-Real-IP`.
+4. **Place behind HTTPS (nginx + Let's Encrypt, or Caddy)** proxying to `http://127.0.0.1:4242` with `X-Forwarded-Proto https` and `X-Real-IP`, either at the root (`/` plus the WebSocket `/sync`) or under a path prefix. For a prefix, strip it in the proxy and pass it as `X-Forwarded-Prefix` (trusted from 127.0.0.1 only; used for the cookie `Path` and the reported `wsPath`). The client uses only page-relative URLs, so the same build works either way. [`deploy/nginx-purkinje.conf`](deploy/nginx-purkinje.conf) serves cocyrus at `/cocyrus/`; see [`deploy/README.md`](deploy/README.md) for the steps and the root service-worker kill switch.
 5. **Install on Android:** open your `https://...` URL in Chrome on Android, unlock once with your access token, and tap **Install app** (Add to Home Screen):
    - Works offline via Service Worker (`sw.js`) + Automerge IndexedDB and CRDT-merges automatically on reconnect.
    - Narrow screens (`<= 680px`) switch cleanly full-height between `Today` and `Todos` with a sticky touch keyboard toolbar (`⇤`, `⇥`, `☑`, `^^`, `Today`, `↑/↓`, `Raw`, `Done`); unfolded foldables/tablets show the side-by-side split pane.
@@ -215,7 +215,15 @@ Recognized todo formats: `TODO ` / `DOING ` / `DONE `, Roam `{{[[TODO]]}}` / `{{
 
 ## Architecture
 
+Generic OCaml/jsoo + Automerge plumbing (Automerge Repo bindings, Node FFI, HTTP
+helpers, token auth, static serving, WebSocket sync server, DOM builders,
+service-worker registration, browser vendor bundling) lives in
+[cycommon](https://github.com/cyrus-/cycommon), included as the git submodule
+`vendor/cycommon` (`make` initializes it if missing). cocyrus keeps everything
+specific to its document schema and UI.
+
 ```
+vendor/cycommon/           # git submodule: shared libraries (cycommon.{pure,js,automerge,node,web})
 src/
 ├── core/                  # Pure OCaml library (cocyrus.core), zero JS/browser deps
 │   ├── id.ml              # Stable globally unique block & page IDs
@@ -231,9 +239,9 @@ src/
 ├── cli/                   # Native OCaml CLI tools (compiled via ocamlopt)
 │   └── roam_import.ml     # Fast native Roam JSON -> cocyrus snapshot CLI (cocyrus-roam-import)
 ├── sync/                  # Shared OCaml Automerge CRDT FFI + minimal diff/splice engine
-│   └── automerge_ffi.ml   # Typed js_of_ocaml bindings to Automerge (updateText, list splice, Repo)
+│   └── automerge_ffi.ml   # Doc <-> Automerge mapping: hydrate, canonicalize, fine-grained diff commits
 ├── daemon/                # OCaml Node.js sync daemon (compiled via js_of_ocaml -> sync/daemon.bc.js)
-│   ├── node_ffi.ml        # Typed bindings to Node fs/http/child_process, ws, chokidar
+│   ├── node_ffi.ml        # cycommon Node_ffi + cocyrus log tag / today_date
 │   └── daemon_main.ml     # Static server, /sync WS, /api/*, Markdown watcher, rolling & git backups
 └── web/                   # js_of_ocaml browser UI
     ├── state.ml           # UI state, actions & Pomodoro runtime
@@ -246,13 +254,16 @@ src/
     ├── modal_view.ml      # Cmd+K palette, shortcuts sheet, toasts
     ├── audio.ml           # Web Audio API completion chime
     └── main.ml            # Bootstrap & event wiring
-sync/                      # Minimal JS external-lib glue (~73 LOC total)
-├── vendor_browser.mjs     # Re-exports slim Automerge + IndexedDB + WS client for browser
-├── build_vendor.mjs       # Bundles web/automerge_vendor.js + copies web/automerge.wasm
+sync/                      # Minimal JS external-lib glue
+├── build_vendor.mjs       # Bundles web/automerge_vendor.js + copies web/automerge.wasm (via cycommon/js)
 └── run_daemon.mjs         # Exposes npm deps onto globalThis & boots sync/daemon.bc.js
 scripts/
 ├── install-service.sh     # Generic macOS launchd / Linux systemd --user installer
 └── uninstall-service.sh   # Clean service uninstaller
+deploy/
+├── nginx-purkinje.conf    # nginx site: cocyrus under /cocyrus/ (+ placeholder /mergemageddon/)
+├── sw-root-killswitch.js  # Served at /sw.js to retire the pre-prefix root-scope service worker
+└── README.md              # Ordered deploy + rollback steps for the move under /cocyrus/
 ```
 
 ---
