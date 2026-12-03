@@ -1,121 +1,12 @@
-(* Shared js_of_ocaml FFI bindings to @automerge/automerge & @automerge/automerge-repo.
-   Used identically in BOTH the browser app (src/web/) and the Node.js daemon (src/daemon/).
-   All CRDT diffing logic (character-level updateText, minimal list splices, field-level
-   updates, and schema hydration) lives here in typed OCaml. *)
+(* cocyrus-specific Automerge glue: the Doc schema <-> Automerge document mapping
+   (hydration, canonicalization, fine-grained diff commits). Used identically in
+   the browser app (src/web/) and the Node daemon (src/daemon/). The generic
+   Repo / handle / text & list-splice bindings live in cycommon
+   (vendor/cycommon/src/automerge). *)
 
 open Js_of_ocaml
 open Cocyrus_core
-
-type repo = Js.Unsafe.any
-type doc_handle = Js.Unsafe.any
-
-let vendor_opt () : Js.Unsafe.any option =
-  let v = Js.Unsafe.get Js.Unsafe.global (Js.string "AutomergeVendor") in
-  if Js.Optdef.test v then Some v else None
-
-let vendor_exn () =
-  match vendor_opt () with
-  | Some v -> v
-  | None -> failwith "AutomergeVendor not loaded on globalThis"
-
-let automerge_api () = Js.Unsafe.get (vendor_exn ()) (Js.string "Automerge")
-
-let json_stringify (v : Js.Unsafe.any) : string =
-  let json_obj = Js.Unsafe.get Js.Unsafe.global (Js.string "JSON") in
-  let s : Js.js_string Js.t =
-    Js.Unsafe.meth_call json_obj "stringify" [| v |]
-  in
-  Js.to_string s
-
-let json_parse (s : string) : Js.Unsafe.any =
-  let json_obj = Js.Unsafe.get Js.Unsafe.global (Js.string "JSON") in
-  Js.Unsafe.meth_call json_obj "parse" [| Js.Unsafe.inject (Js.string s) |]
-
-let promise_then (p : Js.Unsafe.any) ~(on_ok : Js.Unsafe.any -> unit)
-    ~(on_err : string -> unit) =
-  let ok_cb = Js.wrap_callback (fun v -> on_ok v) in
-  let err_cb =
-    Js.wrap_callback (fun e ->
-        let msg =
-          try
-            let m = Js.Unsafe.get e (Js.string "message") in
-            if Js.Optdef.test m then Js.to_string (Js.Unsafe.coerce m)
-            else Js.to_string (Js.Unsafe.meth_call e "toString" [||])
-          with _ -> "Unknown Automerge error"
-        in
-        on_err msg)
-  in
-  ignore
-    (Js.Unsafe.meth_call p "then"
-       [| Js.Unsafe.inject ok_cb; Js.Unsafe.inject err_cb |])
-
-let init_browser_wasm ?(wasm_url = "automerge.wasm") ~on_ready ~on_err () =
-  match vendor_opt () with
-  | None -> on_err "AutomergeVendor unavailable"
-  | Some v ->
-      let fn = Js.Unsafe.get v (Js.string "initWasm") in
-      if Js.Optdef.test fn then
-        let p =
-          Js.Unsafe.meth_call v "initWasm"
-            [| Js.Unsafe.inject (Js.string wasm_url) |]
-        in
-        promise_then p ~on_ok:(fun _ -> on_ready ()) ~on_err
-      else on_ready ()
-
-let create_repo ~storage ~network : repo =
-  let v = vendor_exn () in
-  let repo_ctor = Js.Unsafe.get v (Js.string "Repo") in
-  let opts =
-    Js.Unsafe.obj
-      [|
-        ("storage", storage);
-        ("network", Js.Unsafe.inject (Js.array (Array.of_list network)));
-      |]
-  in
-  Js.Unsafe.new_obj repo_ctor [| Js.Unsafe.inject opts |]
-
-let create_browser_idb_storage () : Js.Unsafe.any =
-  let v = vendor_exn () in
-  let ctor = Js.Unsafe.get v (Js.string "IndexedDBStorageAdapter") in
-  Js.Unsafe.new_obj ctor [| Js.Unsafe.inject (Js.string "cocyrus-automerge") |]
-
-let create_browser_ws_adapter (ws_url : string) : Js.Unsafe.any =
-  let v = vendor_exn () in
-  let ctor = Js.Unsafe.get v (Js.string "BrowserWebSocketClientAdapter") in
-  Js.Unsafe.new_obj ctor [| Js.Unsafe.inject (Js.string ws_url) |]
-
-let repo_create (r : repo) : doc_handle =
-  Js.Unsafe.meth_call r "create" [||]
-
-let repo_find (r : repo) (url : string) : doc_handle =
-  Js.Unsafe.meth_call r "find" [| Js.Unsafe.inject (Js.string url) |]
-
-let handle_url (h : doc_handle) : string =
-  let s : Js.js_string Js.t = Js.Unsafe.get h (Js.string "url") in
-  Js.to_string s
-
-let when_ready (h : doc_handle) ~on_ready ~on_err =
-  let p = Js.Unsafe.meth_call h "whenReady" [||] in
-  promise_then p ~on_ok:(fun _ -> on_ready ()) ~on_err
-
-let on_handle_change (h : doc_handle) (cb : unit -> unit) =
-  let f = Js.wrap_callback (fun _ -> cb ()) in
-  ignore
-    (Js.Unsafe.meth_call h "on"
-       [| Js.Unsafe.inject (Js.string "change"); Js.Unsafe.inject f |])
-
-let raw_doc_sync (h : doc_handle) : Js.Unsafe.any option =
-  let d = Js.Unsafe.meth_call h "docSync" [||] in
-  if Js.Optdef.test d && Js.Opt.test d then Some d else None
-
-let save_binary (h : doc_handle) : Js.Unsafe.any option =
-  match raw_doc_sync h with
-  | None -> None
-  | Some d -> (
-      try
-        let am = automerge_api () in
-        Some (Js.Unsafe.meth_call am "save" [| d |])
-      with _ -> None)
+include Cycommon_automerge
 
 (* Deduplicate any block ID that might appear twice in children lists after
    a concurrent cross-parent move across two devices. *)
@@ -156,48 +47,6 @@ let doc_of_handle (h : doc_handle) : Doc.t option =
           | Ok doc -> Some (canonicalize_doc doc)
           | Error _ -> None
       with _ -> None)
-
-(* Minimal common-prefix / common-suffix array splice so concurrent sibling
-   insertions merge cleanly as Automerge list ops instead of overwriting! *)
-let splice_string_list (arr_js : Js.Unsafe.any) (next_ids : string list) =
-  let cur_len : int = Js.Unsafe.get arr_js (Js.string "length") in
-  let cur_arr =
-    Array.init cur_len (fun i ->
-        let v : Js.js_string Js.t = Js.Unsafe.get arr_js i in
-        Js.to_string v)
-  in
-  let next_arr = Array.of_list next_ids in
-  let next_len = Array.length next_arr in
-  let pref = ref 0 in
-  while
-    !pref < cur_len && !pref < next_len && cur_arr.(!pref) = next_arr.(!pref)
-  do
-    incr pref
-  done;
-  let suff = ref 0 in
-  while
-    !suff < cur_len - !pref
-    && !suff < next_len - !pref
-    && cur_arr.(cur_len - 1 - !suff) = next_arr.(next_len - 1 - !suff)
-  do
-    incr suff
-  done;
-  let del_count = cur_len - !pref - !suff in
-  let ins_count = next_len - !pref - !suff in
-  if del_count > 0 || ins_count > 0 then (
-    let args = Array.make (2 + ins_count) (Js.Unsafe.inject 0) in
-    args.(0) <- Js.Unsafe.inject !pref;
-    args.(1) <- Js.Unsafe.inject del_count;
-    for i = 0 to ins_count - 1 do
-      args.(2 + i) <- Js.Unsafe.inject (Js.string next_arr.(!pref + i))
-    done;
-    ignore (Js.Unsafe.meth_call arr_js "splice" args))
-
-let update_text_path am d (path : string array) (next_str : string) =
-  let js_path = Js.array (Array.map Js.string path) in
-  ignore
-    (Js.Unsafe.meth_call am "updateText"
-       [| d; Js.Unsafe.inject js_path; Js.Unsafe.inject (Js.string next_str) |])
 
 let hydrate_in_change d (doc : Doc.t) =
   let raw = json_parse (Codec.to_string doc) in

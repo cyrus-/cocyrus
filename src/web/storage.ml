@@ -159,49 +159,16 @@ let load_doc () : Doc.t option =
           | Ok doc -> Some doc
           | Error _ -> None))
 
-let fetch_text ?(method_ = "GET") ?body (url : string)
-    (cb : (int * string, string) result -> unit) =
-  try
-    let opts_fields =
-      [
-        ("method", Js.Unsafe.inject (Js.string method_));
-        ("credentials", Js.Unsafe.inject (Js.string "same-origin"));
-      ]
-      @
-      match body with
-      | Some b ->
-          let hdrs =
-            Js.Unsafe.obj
-              [| ("Content-Type", Js.Unsafe.inject (Js.string "application/json")) |]
-          in
-          [
-            ("headers", Js.Unsafe.inject hdrs);
-            ("body", Js.Unsafe.inject (Js.string b));
-          ]
-      | None -> []
-    in
-    let opts = Js.Unsafe.obj (Array.of_list opts_fields) in
-    let p =
-      Js.Unsafe.fun_call
-        (Js.Unsafe.get Js.Unsafe.global (Js.string "fetch"))
-        [| Js.Unsafe.inject (Js.string url); Js.Unsafe.inject opts |]
-    in
-    Automerge_ffi.promise_then p
-      ~on_ok:(fun resp ->
-        let status : int = Js.Unsafe.get resp (Js.string "status") in
-        let tp = Js.Unsafe.meth_call resp "text" [||] in
-        Automerge_ffi.promise_then tp
-          ~on_ok:(fun txt -> cb (Ok (status, Js.to_string (Js.Unsafe.coerce txt))))
-          ~on_err:(fun e -> cb (Error e)))
-      ~on_err:(fun e -> cb (Error e))
-  with _ -> cb (Error "fetch unavailable")
+(* All daemon URLs are relative to the page ("api/...", "sync"), so the same
+   build works at http://localhost:4242/ and behind a reverse proxy at
+   https://host/cocyrus/ (see deploy/nginx-purkinje.conf). *)
+let fetch_text = Cycommon_web.Fetch.text
 
-let build_ws_url (ws_path : string) =
-  let loc = Dom_html.window##.location in
-  let proto = Js.to_string loc##.protocol in
-  let host = Js.to_string loc##.host in
-  let ws_proto = if proto = "https:" then "wss:" else "ws:" in
-  ws_proto ^ "//" ^ host ^ ws_path
+(* The WebSocket lives at <app base>/sync. Derived from the page URL rather than
+   the daemon-reported wsPath so a cached offline config from an older
+   deployment (e.g. wsPath "/sync" before the move under /cocyrus/) can't point
+   at the wrong place. *)
+let sync_ws_url () = Cycommon_web.App_base.ws_url "sync"
 
 let save_cached_sync_config ~doc_url ~ws_path ~build_version =
   match get_storage () with
@@ -249,7 +216,7 @@ let clear_cached_sync_config () =
 
 let login_with_token (token : string) (cb : (unit, string) result -> unit) =
   let body = Yojson.Safe.to_string (`Assoc [ ("token", `String token) ]) in
-  fetch_text ~method_:"POST" ~body "/api/login" (function
+  fetch_text ~method_:"POST" ~body "api/login" (function
     | Error e -> cb (Error e)
     | Ok (200, _) -> cb (Ok ())
     | Ok (429, _) ->
@@ -257,16 +224,7 @@ let login_with_token (token : string) (cb : (unit, string) result -> unit) =
     | Ok (401, _) -> cb (Error "Invalid access token.")
     | Ok (code, _) -> cb (Error (Printf.sprintf "Login failed (HTTP %d)" code)))
 
-let register_service_worker () =
-  try
-    let nav = Js.Unsafe.get Js.Unsafe.global (Js.string "navigator") in
-    if Js.Optdef.test nav then
-      let sw = Js.Unsafe.get nav (Js.string "serviceWorker") in
-      if Js.Optdef.test sw then
-        ignore
-          (Js.Unsafe.meth_call sw "register"
-             [| Js.Unsafe.inject (Js.string "sw.js") |])
-  with _ -> ()
+let register_service_worker () = Cycommon_web.Service_worker.register ()
 
 let parse_build_version_from_json (body : string) : string option =
   try
@@ -284,32 +242,31 @@ let init_sync ~(on_doc : Doc.t -> unit) ~(on_status : sync_mode -> unit)
     current_mode := m;
     on_status m
   in
-  let update_fired = ref false in
   let start_prod ~doc_url ~ws_path ~initial_bv ~started_offline =
     register_service_worker ();
-    let loaded_bv = ref initial_bv in
+    let build_version = Cycommon_pure.Build_version.create ~initial:initial_bv () in
     set_mode
       (if started_offline then
          Prod_offline "Offline (using local IndexedDB cache)"
        else Prod_connecting);
     let check_daemon_status () =
-      fetch_text "/api/status" (function
+      fetch_text "api/status" (function
         | Ok (401, _) ->
             clear_cached_sync_config ();
             set_mode Prod_auth_required
         | Ok (200, body) ->
             if !current_mode <> Prod_synced then set_mode Prod_synced;
             (match parse_build_version_from_json body with
-            | Some server_bv ->
-                if !loaded_bv = "" then (
-                  loaded_bv := server_bv;
-                  save_cached_sync_config ~doc_url ~ws_path
-                    ~build_version:server_bv)
-                else if server_bv <> !loaded_bv && not !update_fired then (
-                  update_fired := true;
-                  save_cached_sync_config ~doc_url ~ws_path
-                    ~build_version:server_bv;
-                  on_update_available ())
+            | Some server_bv -> (
+                match Cycommon_pure.Build_version.observe build_version server_bv with
+                | `Baseline ->
+                    save_cached_sync_config ~doc_url ~ws_path
+                      ~build_version:server_bv
+                | `Changed ->
+                    save_cached_sync_config ~doc_url ~ws_path
+                      ~build_version:server_bv;
+                    on_update_available ()
+                | `Unchanged -> ())
             | None -> ())
         | _ ->
             if !current_mode = Prod_synced then
@@ -318,8 +275,8 @@ let init_sync ~(on_doc : Doc.t -> unit) ~(on_status : sync_mode -> unit)
     Automerge_ffi.init_browser_wasm ~wasm_url:"automerge.wasm"
       ~on_err:(fun err -> set_mode (Prod_offline err))
       ~on_ready:(fun () ->
-        let ws_url = build_ws_url ws_path in
-        let storage = Automerge_ffi.create_browser_idb_storage () in
+        let ws_url = sync_ws_url () in
+        let storage = Automerge_ffi.create_browser_idb_storage "cocyrus-automerge" in
         let ws_adapter = Automerge_ffi.create_browser_ws_adapter ws_url in
         let repo =
           Automerge_ffi.create_repo ~storage ~network:[ ws_adapter ]
@@ -375,7 +332,7 @@ let init_sync ~(on_doc : Doc.t -> unit) ~(on_status : sync_mode -> unit)
             if started_offline then check_daemon_status ()))
       ()
   in
-  fetch_text "/api/config" (function
+  fetch_text "api/config" (function
     | Error _ -> (
         (* Network unavailable (e.g. Android offline or Mac asleep):
            if we previously connected to a Prod daemon, boot from IndexedDB! *)
@@ -414,7 +371,7 @@ let trigger_backup_now (cb : (string, string) result -> unit) =
   match !current_mode with
   | Dev_local -> cb (Error "Backup daemon only runs in daily-driver mode (:4242)")
   | _ ->
-      fetch_text ~method_:"POST" "/api/backup" (function
+      fetch_text ~method_:"POST" "api/backup" (function
         | Error e -> cb (Error e)
         | Ok (200, body) -> (
             try

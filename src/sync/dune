@@ -1,6 +1,6 @@
 (library
  (name cocyrus_sync)
  (public_name cocyrus.sync)
- (libraries cocyrus.core js_of_ocaml yojson)
+ (libraries cocyrus.core cycommon.automerge js_of_ocaml yojson)
  (preprocess
   (pps js_of_ocaml-ppx)))

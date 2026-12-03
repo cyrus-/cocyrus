@@ -17,7 +17,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..");
 
 globalThis.AutomergeVendor = { Automerge, Repo };
-globalThis.CocyrusNodeDeps = {
+globalThis.CycommonNodeDeps = {
   repoRoot,
   NodeFSStorageAdapter,
   NodeWSServerAdapter,

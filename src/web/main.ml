@@ -391,7 +391,7 @@ let boot () =
   (* Start in a clean loading state until /api/config resolves:
      - Daily-driver Prod mode hydrates directly from Automerge (never flashing demo todos!)
      - Dev sandbox mode (:8765) falls back immediately to localStorage / demo seed. *)
-  let st = State.init ~loading:true ~doc:Doc.empty ~prefs ~today in
+  let st = State.init ~loading:true ~doc:Doc.empty ~prefs ~today () in
   apply_theme st.theme;
 
   let app_root =
@@ -2601,15 +2601,10 @@ let boot () =
   (* Connect to local Automerge sync daemon if served from daily-driver port,
      or stay safely isolated in localStorage Dev sandbox otherwise.
      When a new app bundle is deployed, auto-reload cleanly across all clients! *)
-  let rec schedule_safe_reload () =
-    let since_edit = now_ms () -. st.last_edit_ts in
-    let delay = if since_edit < 1000.0 then 1000.0 else 350.0 in
-    ignore
-      (win##setTimeout
-         (Js.wrap_callback (fun () ->
-              if now_ms () -. st.last_edit_ts < 900.0 then schedule_safe_reload ()
-              else win##.location##reload))
-         (Js.number_of_float delay))
+  let schedule_safe_reload () =
+    Cycommon_web.Live_reload.reload_when_idle
+      ~last_activity_ms:(fun () -> st.last_edit_ts)
+      ()
   in
   Storage.init_sync
     ~on_doc:(fun d -> dispatch (State.Sync_remote_doc d))

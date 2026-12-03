@@ -1,23 +1,21 @@
+// Bundles web/automerge_vendor.js + copies web/automerge.wasm using the generic
+// builder from cycommon (vendor/cycommon/js), resolving npm packages from here.
 import * as esbuild from "esbuild";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const webDir = path.resolve(here, "../web");
+const cycommonJs = path.resolve(here, "../vendor/cycommon/js/build_vendor.mjs");
+if (!fs.existsSync(cycommonJs)) {
+  console.error("vendor/cycommon is missing: run `git submodule update --init`");
+  process.exit(1);
+}
+const { buildBrowserVendor } = await import(pathToFileURL(cycommonJs).href);
 
-await esbuild.build({
-  entryPoints: [path.join(here, "vendor_browser.mjs")],
-  bundle: true,
-  format: "iife",
-  minify: true,
-  target: ["es2020"],
-  outfile: path.join(webDir, "automerge_vendor.js"),
+await buildBrowserVendor({
+  esbuild,
+  nodeModules: path.join(here, "node_modules"),
+  outDir: path.resolve(here, "../web"),
 });
-
-const wasmSrc = path.join(
-  here,
-  "node_modules/@automerge/automerge/dist/mjs/wasm_bindgen_output/web/automerge_wasm_bg.wasm"
-);
-fs.copyFileSync(wasmSrc, path.join(webDir, "automerge.wasm"));
 console.log("Built web/automerge_vendor.js + web/automerge.wasm");

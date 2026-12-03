@@ -13,12 +13,16 @@ else
 DUNE := opam exec -- dune
 endif
 
-.PHONY: sync-install vendor build release test serve daemon deploy-web deploy-local deploy-web-remote deploy-remote install-service uninstall-service backup-now import-snapshot import-roam clean
+.PHONY: submodules sync-install vendor build release test serve daemon deploy-web deploy-local deploy-web-remote deploy-remote install-service uninstall-service backup-now import-snapshot import-roam clean
 
 sync-install:
 	cd sync && npm install
 
-vendor:
+# cycommon (shared OCaml/jsoo + Automerge plumbing) is a git submodule
+submodules:
+	@if [ ! -f vendor/cycommon/dune-project ]; then git submodule update --init vendor/cycommon; fi
+
+vendor: submodules
 	@if [ ! -d sync/node_modules ]; then $(MAKE) sync-install; fi
 	cd sync && npm run build-vendor
 
@@ -28,7 +32,7 @@ build: vendor
 release: vendor
 	$(DUNE) build --profile release
 
-test:
+test: submodules
 	$(DUNE) runtest
 
 # Dev sandbox server (isolated localStorage — cannot modify ~/cocyrus-data)

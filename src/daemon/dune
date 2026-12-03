@@ -1,7 +1,7 @@
 (executable
  (name daemon_main)
  (modes js)
- (libraries cocyrus.core cocyrus.sync js_of_ocaml yojson)
+ (libraries cocyrus.core cocyrus.sync cycommon.pure cycommon.node js_of_ocaml yojson)
  (preprocess
   (pps js_of_ocaml-ppx)))
 

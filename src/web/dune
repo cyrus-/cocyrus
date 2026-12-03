@@ -1,6 +1,6 @@
 (executable
  (name main)
  (modes js)
- (libraries cocyrus_core cocyrus_sync js_of_ocaml yojson)
+ (libraries cocyrus_core cocyrus_sync cycommon.pure cycommon.web js_of_ocaml yojson)
  (preprocess
   (pps js_of_ocaml-ppx)))

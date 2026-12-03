@@ -1,0 +1,3 @@
+[submodule "vendor/cycommon"]
+	path = vendor/cycommon
+	url = https://github.com/cyrus-/cycommon.git

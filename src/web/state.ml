@@ -319,7 +319,7 @@ let current_daily_page_id st =
       | Some p -> p.id
       | None -> current_today_page_id st)
 
-let init ?(loading = false) ~(doc : Doc.t) ~prefs ~today =
+let init ?(loading = false) ~(doc : Doc.t) ~prefs ~today () =
   let now = Dom_util.now_ms () in
   let doc, today_pid, todos_id =
     if loading then
