@@ -467,6 +467,7 @@ let get_selection_offsets_in (container : #Dom_html.element Js.t) :
               let tag = String.uppercase_ascii (Js.to_string el##.tagName) in
               tag = "BUTTON"
               || Js.to_bool (el##.classList##contains (Js.string "inline-pomo"))
+              || Js.to_bool (el##.classList##contains (Js.string "inline-img-wrap"))
         in
         let rec walk (node : Dom.node Js.t) =
           if node##.nodeType = Dom.TEXT then (
@@ -657,7 +658,8 @@ let is_point_past_text_end (container : #Dom_html.element Js.t) (cx : float)
       else
         match Js.Opt.to_option (Dom_html.CoerceTo.element node) with
         | Some el
-          when Js.to_bool (el##.classList##contains (Js.string "inline-pomo")) ->
+          when Js.to_bool (el##.classList##contains (Js.string "inline-pomo"))
+               || Js.to_bool (el##.classList##contains (Js.string "inline-img-wrap")) ->
             ()
         | _ ->
             let children = node##.childNodes in
@@ -1015,7 +1017,7 @@ let normalize_wysiwyg_inline_spans (ed : #Dom_html.element Js.t) =
                       | Some _ ->
                           actions := (fun () -> unwrap_el el) :: !actions
                       | None -> ())
-                  else if md <> "" && md <> "ref" then (
+                  else if md <> "" && md <> "ref" && md <> "img" then (
                     if txt = "" then
                       actions := (fun () -> unwrap_el el) :: !actions
                     else scan ch)
@@ -1394,4 +1396,183 @@ let insert_pasted_parts_in_editable (ed : #Dom_html.element Js.t)
           ignore (Js.Unsafe.meth_call sel "addRange" [| nr |])
       | None -> ());
       true)
+  with _ -> false
+
+(* Check whether a clipboard paste event carries an image file (screenshot,
+   "Copy Image", Finder image copy, or mobile image paste) rather than a
+   rich-text/spreadsheet copy that happens to attach a preview bitmap. *)
+let extract_clipboard_image (cd : Js.Unsafe.any) : (Js.Unsafe.any * string) option =
+  try
+    let plain =
+      try
+        let v : Js.js_string Js.t =
+          Js.Unsafe.meth_call cd "getData"
+            [| Js.Unsafe.inject (Js.string "text/plain") |]
+        in
+        String.trim (Js.to_string v)
+      with _ -> ""
+    in
+    let looks_like_image_filename s =
+      if s = "" then true
+      else if String.contains s '\n' then false
+      else
+        let low = String.lowercase_ascii s in
+        let ends suf =
+          let l = String.length low in
+          let sl = String.length suf in
+          l > sl && String.sub low (l - sl) sl = suf
+        in
+        ends ".png" || ends ".jpg" || ends ".jpeg" || ends ".webp"
+        || ends ".gif" || ends ".avif" || ends ".heic" || ends ".bmp"
+    in
+    if not (looks_like_image_filename plain) then None
+    else
+      let is_image_mime m =
+        let low = String.lowercase_ascii (String.trim m) in
+        String.length low >= 6 && String.sub low 0 6 = "image/"
+        && low <> "image/svg+xml"
+      in
+      let alt_of_file file =
+        let name =
+          try Js.to_string (Js.Unsafe.get file (Js.string "name")) with _ -> ""
+        in
+        let base =
+          if name <> "" && String.lowercase_ascii name <> "image.png" then name
+          else if plain <> "" then plain
+          else "image"
+        in
+        let clean = sanitize_label_for_md base in
+        if clean = "" then "image" else clean
+      in
+      let found = ref None in
+      let items = Js.Unsafe.get cd (Js.string "items") in
+      if Js.Optdef.test items && Js.Opt.test items then (
+        let n : int = Js.Unsafe.get items (Js.string "length") in
+        for i = 0 to n - 1 do
+          if Option.is_none !found then
+            let it = Js.Unsafe.get items i in
+            let kind =
+              try Js.to_string (Js.Unsafe.get it (Js.string "kind")) with _ -> ""
+            in
+            let mime =
+              try Js.to_string (Js.Unsafe.get it (Js.string "type")) with _ -> ""
+            in
+            if kind = "file" && is_image_mime mime then
+              let f = Js.Unsafe.meth_call it "getAsFile" [||] in
+              if Js.Opt.test f && Js.Optdef.test f then
+                found := Some (f, alt_of_file f)
+        done);
+      (if Option.is_none !found then
+         let files = Js.Unsafe.get cd (Js.string "files") in
+         if Js.Optdef.test files && Js.Opt.test files then
+           let n : int = Js.Unsafe.get files (Js.string "length") in
+           for i = 0 to n - 1 do
+             if Option.is_none !found then
+               let f = Js.Unsafe.get files i in
+               let mime =
+                 try Js.to_string (Js.Unsafe.get f (Js.string "type")) with _ -> ""
+               in
+               if is_image_mime mime then found := Some (f, alt_of_file f)
+           done);
+      !found
+  with _ -> None
+
+let make_wysiwyg_image_node ~url ~alt : Dom_html.element Js.t =
+  let wrap = span ~cls:"inline-img-wrap is-editing-img" () in
+  set_attr wrap "data-md" "img";
+  set_attr wrap "data-url" url;
+  set_attr wrap "data-alt" alt;
+  set_attr wrap "contenteditable" "false";
+  let img = Dom_html.createImg doc in
+  set_classes img "inline-img";
+  img##.src := Js.string url;
+  img##.alt := Js.string alt;
+  let rm =
+    btn ~cls:"inline-img-remove" ~title:"Remove image" ~txt:"×" ()
+  in
+  rm##.onmousedown :=
+    Dom_html.handler (fun ev ->
+        Dom.preventDefault ev;
+        Dom_html.stopPropagation ev;
+        Js._false);
+  rm##.onclick :=
+    Dom_html.handler (fun ev ->
+        Dom.preventDefault ev;
+        Dom_html.stopPropagation ev;
+        (match Js.Opt.to_option wrap##.parentNode with
+        | Some parent ->
+            ignore (parent##removeChild (wrap :> Dom.node Js.t));
+            (try
+               let ev_ctor = Js.Unsafe.get Js.Unsafe.global (Js.string "Event") in
+               let inp_ev =
+                 Js.Unsafe.new_obj ev_ctor
+                   [|
+                     Js.Unsafe.inject (Js.string "input");
+                     Js.Unsafe.inject
+                       (Js.Unsafe.obj [| ("bubbles", Js.Unsafe.inject Js._true) |]);
+                   |]
+               in
+               ignore (Js.Unsafe.meth_call parent "dispatchEvent" [| inp_ev |])
+             with _ -> ())
+        | None -> ());
+        Js._false);
+  append wrap img;
+  append wrap rm;
+  (wrap :> Dom_html.element Js.t)
+
+let insert_image_in_editable (ed : #Dom_html.element Js.t) ~url ~alt : bool =
+  try
+    if not (Js.to_bool (Js.Unsafe.get ed (Js.string "isConnected"))) then false
+    else
+      let sel = Js.Unsafe.meth_call win "getSelection" [||] in
+      let range_count : int = Js.Unsafe.get sel (Js.string "rangeCount") in
+      let r =
+        if range_count > 0 then (
+          let cur = Js.Unsafe.meth_call sel "getRangeAt" [| Js.Unsafe.inject 0 |] in
+          let sc : Dom.node Js.t = Js.Unsafe.get cur (Js.string "startContainer") in
+          if Js.to_bool (Js.Unsafe.meth_call ed "contains" [| Js.Unsafe.inject sc |])
+          then cur
+          else (
+            let nr = Js.Unsafe.meth_call doc "createRange" [||] in
+            ignore (Js.Unsafe.meth_call nr "selectNodeContents" [| Js.Unsafe.inject ed |]);
+            ignore (Js.Unsafe.meth_call nr "collapse" [| Js.Unsafe.inject Js._false |]);
+            nr))
+        else (
+          let nr = Js.Unsafe.meth_call doc "createRange" [||] in
+          ignore (Js.Unsafe.meth_call nr "selectNodeContents" [| Js.Unsafe.inject ed |]);
+          ignore (Js.Unsafe.meth_call nr "collapse" [| Js.Unsafe.inject Js._false |]);
+          nr)
+      in
+      ignore (Js.Unsafe.meth_call r "deleteContents" [||]);
+      let rec find_ext_anchor (n : Dom.node Js.t) =
+        if n == (ed :> Dom.node Js.t) then None
+        else
+          match Js.Opt.to_option (Dom_html.CoerceTo.element n) with
+          | Some el
+            when Js.Opt.case
+                   (el##getAttribute (Js.string "data-md"))
+                   (fun () -> "")
+                   Js.to_string
+                 = "ext" ->
+              Some el
+          | _ -> (
+              match Js.Opt.to_option n##.parentNode with
+              | Some p -> find_ext_anchor p
+              | None -> None)
+      in
+      let sc_after : Dom.node Js.t = Js.Unsafe.get r (Js.string "startContainer") in
+      (match find_ext_anchor sc_after with
+      | Some existing_a ->
+          ignore
+            (Js.Unsafe.meth_call r "setStartAfter" [| Js.Unsafe.inject existing_a |]);
+          ignore (Js.Unsafe.meth_call r "collapse" [| Js.Unsafe.inject Js._true |])
+      | None -> ());
+      let node = (make_wysiwyg_image_node ~url ~alt :> Dom.node Js.t) in
+      ignore (Js.Unsafe.meth_call r "insertNode" [| Js.Unsafe.inject node |]);
+      let nr = Js.Unsafe.meth_call doc "createRange" [||] in
+      ignore (Js.Unsafe.meth_call nr "setStartAfter" [| Js.Unsafe.inject node |]);
+      ignore (Js.Unsafe.meth_call nr "collapse" [| Js.Unsafe.inject Js._true |]);
+      ignore (Js.Unsafe.meth_call sel "removeAllRanges" [||]);
+      ignore (Js.Unsafe.meth_call sel "addRange" [| nr |]);
+      true
   with _ -> false

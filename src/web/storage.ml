@@ -489,3 +489,101 @@ let load_prefs () : ui_prefs =
                 }
             | _ -> defaults
           with _ -> defaults))
+
+(* Upload a clipboard/pasted image File/Blob:
+   - In Prod mode: POST binary bytes to relative "api/media" (stored content-addressed
+     in ~/cocyrus-data/media/ and backed up to git; returns "api/media/<hash>.<ext>").
+   - In Dev sandbox (no daemon): encode as inline data URL so local testing works too. *)
+let upload_image (file : Js.Unsafe.any) (cb : (string, string) result -> unit) =
+  let mime =
+    try
+      let t = Js.to_string (Js.Unsafe.get file (Js.string "type")) in
+      if String.trim t <> "" then t else "image/png"
+    with _ -> "image/png"
+  in
+  let read_as_data_url () =
+    try
+      let fr_ctor = Js.Unsafe.get Js.Unsafe.global (Js.string "FileReader") in
+      let fr = Js.Unsafe.new_obj fr_ctor [||] in
+      Js.Unsafe.set fr (Js.string "onload")
+        (Js.wrap_callback (fun _ ->
+             try
+               let res = Js.to_string (Js.Unsafe.get fr (Js.string "result")) in
+               if res <> "" then cb (Ok res)
+               else cb (Error "Could not read image")
+             with _ -> cb (Error "Could not read image")));
+      Js.Unsafe.set fr (Js.string "onerror")
+        (Js.wrap_callback (fun _ -> cb (Error "Failed to read image")));
+      ignore (Js.Unsafe.meth_call fr "readAsDataURL" [| file |])
+    with _ -> cb (Error "FileReader unavailable")
+  in
+  match !current_mode with
+  | Dev_local -> read_as_data_url ()
+  | Prod_auth_required -> cb (Error "Sign in to upload images")
+  | _ -> (
+      try
+        let opts =
+          Js.Unsafe.obj
+            [|
+              ("method", Js.Unsafe.inject (Js.string "POST"));
+              ("credentials", Js.Unsafe.inject (Js.string "same-origin"));
+              ( "headers",
+                Js.Unsafe.inject
+                  (Js.Unsafe.obj
+                     [| ("Content-Type", Js.Unsafe.inject (Js.string mime)) |]) );
+              ("body", file);
+            |]
+        in
+        let p =
+          Js.Unsafe.meth_call Dom_html.window "fetch"
+            [| Js.Unsafe.inject (Js.string "api/media"); Js.Unsafe.inject opts |]
+        in
+        let p2 =
+          Js.Unsafe.meth_call p "then"
+            [|
+              Js.Unsafe.inject
+                (Js.wrap_callback (fun resp ->
+                     let status : int =
+                       Js.Unsafe.get resp (Js.string "status")
+                     in
+                     let tp = Js.Unsafe.meth_call resp "text" [||] in
+                     ignore
+                       (Js.Unsafe.meth_call tp "then"
+                          [|
+                            Js.Unsafe.inject
+                              (Js.wrap_callback (fun body_js ->
+                                   let body = Js.to_string body_js in
+                                   if status = 200 then (
+                                     try
+                                       match Yojson.Safe.from_string body with
+                                       | `Assoc fields -> (
+                                           match List.assoc_opt "url" fields with
+                                           | Some (`String u) when u <> "" ->
+                                               cb (Ok u)
+                                           | _ ->
+                                               cb (Error "Invalid media response"))
+                                       | _ -> cb (Error "Invalid media response")
+                                     with _ -> cb (Error "Invalid media response"))
+                                   else if status = 401 then
+                                     cb (Error "Sign in required to upload image")
+                                   else if status = 413 then
+                                     cb (Error "Image exceeds 20 MB limit")
+                                   else if status = 415 then
+                                     cb (Error "Unsupported image format")
+                                   else
+                                     cb
+                                       (Error
+                                          (Printf.sprintf
+                                             "Image upload failed (HTTP %d)"
+                                             status))));
+                          |])));
+            |]
+        in
+        ignore
+          (Js.Unsafe.meth_call p2 "catch"
+             [|
+               Js.Unsafe.inject
+                 (Js.wrap_callback (fun _ ->
+                      cb (Error "Image upload failed (offline?)")));
+             |])
+      with _ -> cb (Error "Image upload unavailable"))

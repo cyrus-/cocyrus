@@ -53,7 +53,21 @@ let test_syntax () =
     "TODO Refine [[Automerge Sync]] schema #cocyrus #today {{pomo:25}}" edited;
   Alcotest.(check bool) "horizontal rule ---" true (Syntax.is_horizontal_rule "---");
   Alcotest.(check bool) "horizontal rule padded" true (Syntax.is_horizontal_rule "  ----  ");
-  Alcotest.(check bool) "not horizontal rule" false (Syntax.is_horizontal_rule "--- heading")
+  Alcotest.(check bool) "not horizontal rule" false (Syntax.is_horizontal_rule "--- heading");
+  (* Inline Markdown images ![alt](url) *)
+  let img_toks = Syntax.parse_inline "See ![diagram](api/media/abc123.png) and ![](https://example.com/x.jpg)" in
+  let imgs =
+    List.filter_map
+      (function Syntax.Image { alt; url } -> Some (alt, url) | _ -> None)
+      img_toks
+  in
+  Alcotest.(check (list (pair string string))) "parses inline images"
+    [ ("diagram", "api/media/abc123.png"); ("", "https://example.com/x.jpg") ]
+    imgs;
+  Alcotest.(check string) "plain_label for image-only block" "[image]"
+    (Syntax.plain_label "![image](api/media/abc123.png)");
+  Alcotest.(check string) "plain_label for text + image block" "Whiteboard notes"
+    (Syntax.plain_label "Whiteboard notes ![image](api/media/abc123.png)")
 
 let test_outliner_ops () =
   Id.set_deterministic_seed 42;

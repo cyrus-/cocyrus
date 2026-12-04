@@ -3516,3 +3516,120 @@ button {
   outline: none;
   border-color: var(--snooze);
 }
+
+/* Inline Pasted Images & Lightbox */
+.inline-img-wrap {
+  position: relative;
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  margin: 5px 0 3px;
+  line-height: 0;
+}
+
+.inline-img {
+  display: block;
+  max-width: 100%;
+  max-height: 380px;
+  width: auto;
+  height: auto;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  cursor: zoom-in;
+  transition: border-color 0.12s, box-shadow 0.12s;
+}
+
+.inline-img:hover {
+  border-color: var(--border);
+  box-shadow: var(--shadow-sm);
+}
+
+.right-pane-body .inline-img {
+  max-height: 240px;
+}
+
+.inline-img-wrap.is-editing-img .inline-img {
+  cursor: default;
+}
+
+.inline-img-remove {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: rgba(15, 20, 24, 0.72);
+  color: #fff;
+  font-size: 13px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s, background 0.12s;
+}
+
+.inline-img-wrap.is-editing-img:hover .inline-img-remove {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .inline-img-wrap.is-editing-img .inline-img-remove {
+    opacity: 0.9;
+  }
+}
+
+.inline-img-remove:hover {
+  background: var(--accent);
+}
+
+.lightbox-backdrop {
+  background: rgba(10, 14, 18, 0.82);
+  padding: 20px;
+}
+
+.lightbox-frame {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  max-width: 94vw;
+  max-height: 92vh;
+}
+
+.lightbox-img {
+  max-width: 92vw;
+  max-height: calc(90vh - 44px);
+  width: auto;
+  height: auto;
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-lg);
+  cursor: zoom-out;
+}
+
+.lightbox-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lightbox-btn {
+  padding: 5px 11px;
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.12);
+  color: #f3f6f8;
+  font-size: 12px;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background 0.12s;
+}
+
+.lightbox-btn:hover {
+  background: rgba(255, 255, 255, 0.22);
+}

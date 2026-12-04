@@ -207,7 +207,22 @@ let rec render_tokens ?(depth = 0) (st : State.t) dispatch ~(pane : State.pane_i
             Dom_html.handler (fun ev ->
                 Dom_html.stopPropagation ev;
                 Js._true);
-          append container a)
+          append container a
+      | Syntax.Image { alt; url } ->
+          let wrap = span ~cls:"inline-img-wrap" () in
+          let img = Dom_html.createImg doc in
+          set_classes img "inline-img";
+          img##.src := Js.string url;
+          img##.alt := Js.string alt;
+          set_attr img "loading" "lazy";
+          img##.title := Js.string "Click to enlarge";
+          img##.onclick :=
+            Dom_html.handler (fun ev ->
+                Dom_html.stopPropagation ev;
+                dispatch (State.Open_lightbox { url; alt });
+                Js._false);
+          append wrap img;
+          append container wrap)
     tokens
 
 let render_checkbox ?(extra_cls = "") ?on_shift_click (st : State.t) dispatch
@@ -365,6 +380,8 @@ let rec render_wysiwyg_tokens ?(depth = 0) (st : State.t) tokens container =
           set_attr a "data-url" url;
           a##.textContent := Js.some (Js.string label);
           append container a
+      | Syntax.Image { alt; url } ->
+          append container (make_wysiwyg_image_node ~url ~alt)
       | Syntax.Block_ref target_id ->
           let label =
             match Doc.get_block st.doc target_id with
@@ -473,6 +490,21 @@ let serialize_editable_node (root : #Dom.node Js.t) : string =
               if label <> "" then
                 if label = url then Buffer.add_string buf url
                 else Buffer.add_string buf (Printf.sprintf "[%s](%s)" label url)
+          | "img" ->
+              let url =
+                Js.Opt.case
+                  (el##getAttribute (Js.string "data-url"))
+                  (fun () -> "")
+                  Js.to_string
+              in
+              let alt =
+                Js.Opt.case
+                  (el##getAttribute (Js.string "data-alt"))
+                  (fun () -> "image")
+                  Js.to_string
+              in
+              if url <> "" then
+                Buffer.add_string buf (Printf.sprintf "![%s](%s)" alt url)
           | "ref" ->
               let ref_id =
                 Js.Opt.case

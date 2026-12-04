@@ -53,6 +53,114 @@ This folder is the live bidirectional filesystem mirror of **cocyrus** (synced v
 - Preserve existing wording where possible when toggling `TODO` <-> `DONE` or adding `#today` so block IDs and completed Pomodoro counts remain intact.
 |}
 
+let max_media_bytes = 20 * 1024 * 1024
+
+let ext_of_image_mime (raw_ct : string) : (string * string) option =
+  let base =
+    match String.split_on_char ';' raw_ct with
+    | h :: _ -> String.lowercase_ascii (String.trim h)
+    | [] -> ""
+  in
+  match base with
+  | "image/png" -> Some (".png", "image/png")
+  | "image/jpeg" | "image/jpg" -> Some (".jpg", "image/jpeg")
+  | "image/webp" -> Some (".webp", "image/webp")
+  | "image/gif" -> Some (".gif", "image/gif")
+  | "image/avif" -> Some (".avif", "image/avif")
+  | _ -> None
+
+let mime_of_media_filename (name : string) : string option =
+  let len = String.length name in
+  let ok_chars =
+    len >= 5 && len <= 128
+    && not (String.contains name '/' || String.contains name '\\')
+    && name.[0] <> '.'
+    && String.for_all
+         (fun c ->
+           (c >= 'a' && c <= 'z')
+           || (c >= '0' && c <= '9')
+           || c = '.' || c = '-' || c = '_')
+         name
+  in
+  if not ok_chars then None
+  else
+    let ends_with suf =
+      let sl = String.length suf in
+      len > sl && String.sub name (len - sl) sl = suf
+    in
+    if ends_with ".png" then Some "image/png"
+    else if ends_with ".jpg" || ends_with ".jpeg" then Some "image/jpeg"
+    else if ends_with ".webp" then Some "image/webp"
+    else if ends_with ".gif" then Some "image/gif"
+    else if ends_with ".avif" then Some "image/avif"
+    else None
+
+let sha256_hex_buffer (buf : Js.Unsafe.any) : string =
+  let h =
+    Js.Unsafe.meth_call (crypto_mod ()) "createHash"
+      [| Js.Unsafe.inject (Js.string "sha256") |]
+  in
+  ignore (Js.Unsafe.meth_call h "update" [| buf |]);
+  Js.to_string
+    (Js.Unsafe.meth_call h "digest" [| Js.Unsafe.inject (Js.string "hex") |])
+
+let read_body_buffer ~max_bytes (req : Http.req)
+    (cb : (Js.Unsafe.any, [ `Too_large | `Error of string ]) result -> unit) =
+  let chunks = new%js Js.array_empty in
+  let total = ref 0 in
+  let done_ = ref false in
+  let finish r =
+    if not !done_ then (
+      done_ := true;
+      cb r)
+  in
+  let buffer_ctor = Js.Unsafe.get Js.Unsafe.global (Js.string "Buffer") in
+  ignore
+    (Js.Unsafe.meth_call req "on"
+       [|
+         Js.Unsafe.inject (Js.string "data");
+         Js.Unsafe.inject
+           (Js.wrap_callback (fun chunk ->
+                if not !done_ then (
+                  let b =
+                    if
+                      Js.to_bool
+                        (Js.Unsafe.meth_call buffer_ctor "isBuffer" [| chunk |])
+                    then chunk
+                    else
+                      Js.Unsafe.meth_call buffer_ctor "from" [| chunk |]
+                  in
+                  let clen : int = Js.Unsafe.get b (Js.string "length") in
+                  total := !total + clen;
+                  if !total > max_bytes then finish (Error `Too_large)
+                  else ignore (chunks##push b))));
+       |]);
+  ignore
+    (Js.Unsafe.meth_call req "on"
+       [|
+         Js.Unsafe.inject (Js.string "end");
+         Js.Unsafe.inject
+           (Js.wrap_callback (fun () ->
+                if not !done_ then
+                  let merged =
+                    Js.Unsafe.meth_call buffer_ctor "concat"
+                      [| Js.Unsafe.inject chunks |]
+                  in
+                  finish (Ok merged)));
+       |]);
+  ignore
+    (Js.Unsafe.meth_call req "on"
+       [|
+         Js.Unsafe.inject (Js.string "error");
+         Js.Unsafe.inject
+           (Js.wrap_callback (fun err ->
+                let msg =
+                  try Js.to_string (Js.Unsafe.get err (Js.string "message"))
+                  with _ -> "stream error"
+                in
+                finish (Error (`Error msg))));
+       |])
+
 let read_meta_doc_url meta_path : string option =
   match read_file_utf8 meta_path with
   | None -> None
@@ -106,6 +214,7 @@ let main () =
 
   let crdt_dir = path_join [ data_dir; "crdt" ] in
   let pages_dir = path_join [ data_dir; "pages" ] in
+  let media_dir = path_join [ data_dir; "media" ] in
   let backups_dir = path_join [ data_dir; "backups" ] in
   let meta_path = path_join [ data_dir; ".cocyrus-meta.json" ] in
   let snapshot_path = path_join [ data_dir; "snapshot.json" ] in
@@ -114,6 +223,7 @@ let main () =
   mkdir_p crdt_dir;
   mkdir_p (path_join [ pages_dir; "daily" ]);
   mkdir_p (path_join [ pages_dir; "templates" ]);
+  mkdir_p media_dir;
   mkdir_p backups_dir;
   let gi_path = path_join [ data_dir; ".gitignore" ] in
   if not (exists_sync gi_path) then
@@ -263,7 +373,7 @@ let main () =
     else (
       git_busy := true;
       exec_file ~cwd:data_dir "git"
-        [ "add"; "-A"; "pages"; "snapshot.json"; "AGENTS.md"; ".gitignore" ]
+        [ "add"; "-A"; "pages"; "media"; "snapshot.json"; "AGENTS.md"; ".gitignore" ]
         (function
           | Error e ->
               git_busy := false;
@@ -528,6 +638,84 @@ let main () =
                               ("pages", `Int (Doc.StringMap.cardinal imported.pages));
                               ("blocks", `Int (Doc.StringMap.cardinal imported.blocks));
                             ]))
+          | "POST", "/api/media" -> (
+              if not (is_authorized req) then send_unauth res
+              else
+                match ext_of_image_mime (Http.header req "content-type") with
+                | None ->
+                    Http.send_json res 415
+                      (`Assoc
+                        [
+                          ("ok", `Bool false);
+                          ("error", `String "Unsupported image type");
+                        ])
+                | Some (ext, _) ->
+                    read_body_buffer ~max_bytes:max_media_bytes req (function
+                      | Error `Too_large ->
+                          Http.send_json res 413
+                            (`Assoc
+                              [
+                                ("ok", `Bool false);
+                                ("error", `String "Image exceeds 20 MB limit");
+                              ])
+                      | Error (`Error msg) ->
+                          Http.send_json res 400
+                            (`Assoc
+                              [ ("ok", `Bool false); ("error", `String msg) ])
+                      | Ok buf ->
+                          let len : int = Js.Unsafe.get buf (Js.string "length") in
+                          if len <= 0 then
+                            Http.send_json res 400
+                              (`Assoc
+                                [
+                                  ("ok", `Bool false);
+                                  ("error", `String "Empty image body");
+                                ])
+                          else (
+                            let hash = sha256_hex_buffer buf in
+                            let hash24 =
+                              if String.length hash >= 24 then String.sub hash 0 24
+                              else hash
+                            in
+                            let filename = hash24 ^ ext in
+                            let full_path = path_join [ media_dir; filename ] in
+                            if not (exists_sync full_path) then (
+                              write_file_atomic_bytes full_path buf;
+                              dirty_for_git := true;
+                              log_info
+                                (Printf.sprintf "Saved media %s (%d bytes)"
+                                   filename len));
+                            Http.send_json res 200
+                              (`Assoc
+                                [
+                                  ("ok", `Bool true);
+                                  ("url", `String ("api/media/" ^ filename));
+                                  ("filename", `String filename);
+                                  ("bytes", `Int len);
+                                ]))))
+          | ("GET" | "HEAD"), p
+            when String.length p > 11 && String.sub p 0 11 = "/api/media/" -> (
+              if not (is_authorized req) then send_unauth res
+              else
+                let filename = String.sub p 11 (String.length p - 11) in
+                match mime_of_media_filename filename with
+                | None -> Http.send_text res 404 "text/plain" "Not found"
+                | Some mime -> (
+                    let full_path = path_join [ media_dir; filename ] in
+                    match read_file_buffer full_path with
+                    | None -> Http.send_text res 404 "text/plain" "Not found"
+                    | Some buf ->
+                        let len : int = Js.Unsafe.get buf (Js.string "length") in
+                        Http.write_head res 200
+                          [
+                            ("Content-Type", mime);
+                            ("Content-Length", string_of_int len);
+                            ("Cache-Control", "private, max-age=31536000, immutable");
+                            ("X-Content-Type-Options", "nosniff");
+                          ];
+                        if method_ = "HEAD" then
+                          ignore (Js.Unsafe.meth_call res "end" [||])
+                        else ignore (Js.Unsafe.meth_call res "end" [| buf |])))
           | ("GET" | "HEAD"), _ -> Static.serve ~app_dir req res
           | _ -> Http.send_text res 405 "text/plain" "Method not allowed")
     in

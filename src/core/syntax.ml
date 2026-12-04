@@ -37,6 +37,7 @@ type token =
   | Code of string
   | Strike of string
   | Ext_link of { label : string; url : string }
+  | Image of { alt : string; url : string }
 
 let starts_with ~prefix s =
   let plen = String.length prefix in
@@ -223,6 +224,30 @@ let parse_inline s =
             else Buffer.add_string text_buf (String.sub s i (close + 2 - i));
             loop (close + 2)
         | _ ->
+            Buffer.add_char text_buf c;
+            loop (i + 1)
+      (* 3b. Markdown image: ![alt](url) *)
+      else if c = '!' && i + 1 < len && s.[i + 1] = '[' then
+        match find_substring ~needle:"](" s (i + 2) with
+        | Some mid -> (
+            match find_substring ~needle:")" s (mid + 2) with
+            | Some close ->
+                let alt = String.sub s (i + 2) (mid - (i + 2)) in
+                let url = String.trim (String.sub s (mid + 2) (close - (mid + 2))) in
+                if
+                  url <> ""
+                  && (not (String.contains alt '\n'))
+                  && not (String.contains url '\n')
+                then (
+                  push (Image { alt; url });
+                  loop (close + 1))
+                else (
+                  Buffer.add_char text_buf c;
+                  loop (i + 1))
+            | None ->
+                Buffer.add_char text_buf c;
+                loop (i + 1))
+        | None ->
             Buffer.add_char text_buf c;
             loop (i + 1)
       (* 4. Markdown external link: [label](url) *)
@@ -582,7 +607,12 @@ let plain_label raw =
                 Buffer.add_string buf t)
           | Block_ref _ -> ()
           | Pomo _ -> ()
-          | Ext_link { label; _ } -> Buffer.add_string buf label)
+          | Ext_link { label; _ } -> Buffer.add_string buf label
+          | Image { alt; _ } ->
+              let a = String.trim alt in
+              if a <> "" && String.lowercase_ascii a <> "image" then
+                Buffer.add_string buf a
+              else if Buffer.length buf = 0 then Buffer.add_string buf "[image]")
         toks
   in
   emit 0 (parse_inline meta.body);

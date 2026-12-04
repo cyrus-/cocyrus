@@ -103,6 +103,7 @@ type t = {
   mutable cmd_selected : int;
   mutable shortcuts_open : bool;
   mutable snooze_picker : snooze_picker option;
+  mutable lightbox_image : (string * string) option;
   mutable slash_menu : popup_menu option;
   mutable link_menu : popup_menu option;
   mutable toast : string option;
@@ -302,6 +303,10 @@ type action =
   | Sync_remote_doc of Doc.t
   | Sync_status_changed of Storage.sync_mode
   | Trigger_backup
+  | Open_lightbox of { url : string; alt : string }
+  | Close_lightbox
+  | Append_image_to_block of { block_id : Doc.block_id; alt : string; url : string }
+  | Show_toast of string
 
 let current_today_page_id st = Id.daily_page_id (Date.to_iso st.today)
 
@@ -379,6 +384,7 @@ let init ?(loading = false) ~(doc : Doc.t) ~prefs ~today () =
     cmd_selected = 0;
     shortcuts_open = false;
     snooze_picker = None;
+    lightbox_image = None;
     slash_menu = None;
     link_menu = None;
     toast = None;

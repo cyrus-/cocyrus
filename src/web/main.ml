@@ -2332,6 +2332,26 @@ let boot () =
         Storage.trigger_backup_now (function
           | Ok msg -> show_toast msg
           | Error err -> show_toast ("Backup error: " ^ err))
+    | State.Open_lightbox { url; alt } ->
+        st.lightbox_image <- Some (url, alt);
+        render_modals ()
+    | State.Close_lightbox ->
+        st.lightbox_image <- None;
+        render_modals ()
+    | State.Append_image_to_block { block_id; alt; url } -> (
+        match Doc.get_block st.doc block_id with
+        | None -> ()
+        | Some b ->
+            State.push_undo st;
+            let md = Printf.sprintf "![%s](%s)" alt url in
+            let next =
+              if String.trim b.content = "" then md
+              else b.content ^ " " ^ md
+            in
+            st.doc <- Ops.update_block_content ~now st.doc block_id next;
+            save_and_render ();
+            show_toast "Image added")
+    | State.Show_toast msg -> show_toast msg
   in
 
   (* Install Roam-style drag-across-blocks multi-selection listeners *)
@@ -2369,6 +2389,11 @@ let boot () =
             let shift = Js.to_bool ev##.shiftKey in
             let alt = Js.to_bool ev##.altKey in
             let in_input = is_any_text_input_focused () in
+            if key = "Escape" && Option.is_some st.lightbox_image then (
+              Dom.preventDefault ev;
+              dispatch State.Close_lightbox;
+              Js._false)
+            else
             match st.snooze_picker with
             | Some sp ->
                 if key = "Escape" then (

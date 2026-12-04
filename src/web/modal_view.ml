@@ -424,12 +424,52 @@ let render_snooze_picker_modal (st : State.t) dispatch
   append backdrop modal;
   backdrop
 
+let render_lightbox_modal dispatch ~url ~alt =
+  let backdrop = div ~cls:"modal-backdrop lightbox-backdrop" () in
+  backdrop##.onclick :=
+    Dom_html.handler (fun _ ->
+        dispatch State.Close_lightbox;
+        Js._false);
+  let frame = div ~cls:"lightbox-frame" () in
+  frame##.onclick :=
+    Dom_html.handler (fun ev ->
+        Dom_html.stopPropagation ev;
+        Js._true);
+  let img = Dom_html.createImg doc in
+  set_classes img "lightbox-img";
+  img##.src := Js.string url;
+  img##.alt := Js.string alt;
+  img##.onclick :=
+    Dom_html.handler (fun _ ->
+        dispatch State.Close_lightbox;
+        Js._false);
+  let bar = div ~cls:"lightbox-bar" () in
+  let open_a = Dom_html.createA doc in
+  set_classes open_a "lightbox-btn";
+  open_a##.href := Js.string url;
+  open_a##.target := Js.string "_blank";
+  set_attr open_a "rel" "noopener noreferrer";
+  open_a##.textContent := Js.some (Js.string "Open original ↗");
+  let close_b =
+    btn ~cls:"lightbox-btn" ~txt:"Close"
+      ~on_click:(fun _ -> dispatch State.Close_lightbox)
+      ()
+  in
+  append_all bar [ (open_a :> Dom_html.element Js.t); (close_b :> Dom_html.element Js.t) ];
+  append frame img;
+  append frame bar;
+  append backdrop frame;
+  backdrop
+
 let render_overlays (st : State.t) dispatch =
   let frag = div ~cls:"overlays-root" () in
   if st.cmd_palette_open then append frag (render_cmd_palette st dispatch);
   if st.shortcuts_open then append frag (render_shortcuts_modal dispatch);
   (match st.snooze_picker with
   | Some sp -> append frag (render_snooze_picker_modal st dispatch sp)
+  | None -> ());
+  (match st.lightbox_image with
+  | Some (url, alt) -> append frag (render_lightbox_modal dispatch ~url ~alt)
   | None -> ());
 
   (* Pomodoro completion banner *)

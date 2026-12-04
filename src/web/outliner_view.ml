@@ -261,7 +261,7 @@ let target_is_interactive (ev : Dom_html.mouseEvent Js.t) =
           Js.Opt.test
             (el##closest
                (Js.string
-                  "button, a, .wiki-link, .inline-tag, .inline-pomo, .block-ref-badge, .query-embed-hdr")))
+                  "button, a, .wiki-link, .inline-tag, .inline-pomo, .inline-img-wrap, .block-ref-badge, .query-embed-hdr")))
 
 let attach_selection_mousedown (st : State.t) dispatch
     (row : Dom_html.divElement Js.t) ~(pane : State.pane_id)
@@ -899,48 +899,88 @@ let render_editor (st : State.t) dispatch (opts : pane_opts)
                 if Option.is_some st.link_menu then dispatch State.Close_link_menu));
         Js._true);
 
-  (* Smart link paste in Raw mode: browser links -> [title](url), URL onto selection -> [sel](url) *)
+  (* Smart paste in Raw mode: clipboard images -> ![alt](api/media/...),
+     browser links -> [title](url), URL onto selection -> [sel](url) *)
   ignore
     (Dom_html.addEventListener ta (Dom.Event.make "paste")
        (Dom_html.handler (fun ev ->
             try
               let cd = Js.Unsafe.get ev (Js.string "clipboardData") in
               if Js.Optdef.test cd then
-                let s, e = get_caret ta in
-                let cur = Js.to_string ta##.value in
-                let cur_len = String.length cur in
-                let lo = max 0 (min s cur_len) in
-                let hi = max lo (min e cur_len) in
-                let selected_text = String.sub cur lo (hi - lo) in
-                match extract_pasted_parts cd ~selected_text with
-                | Some parts ->
+                match extract_clipboard_image cd with
+                | Some (file, alt) ->
                     Dom.preventDefault ev;
-                    let md = pasted_parts_to_markdown parts in
-                    let ok =
-                      try
-                        Js.to_bool
-                          (Js.Unsafe.meth_call doc "execCommand"
-                             [|
-                               Js.Unsafe.inject (Js.string "insertText");
-                               Js.Unsafe.inject Js._false;
-                               Js.Unsafe.inject (Js.string md);
-                             |])
-                      with _ -> false
-                    in
-                    if not ok then (
-                      let next =
-                        String.sub cur 0 lo ^ md
-                        ^ String.sub cur hi (cur_len - hi)
-                      in
-                      ta##.value := Js.string next;
-                      set_caret ta (lo + String.length md));
-                    let content = Js.to_string ta##.value in
-                    auto_resize_textarea ta;
-                    dispatch
-                      (State.Edit_block_live
-                         { pane = opts.pane; block_id = blk.id; content });
+                    let s, e = get_caret ta in
+                    dispatch (State.Show_toast "Uploading image…");
+                    Storage.upload_image file (function
+                      | Error err -> dispatch (State.Show_toast err)
+                      | Ok url ->
+                          let connected =
+                            Js.to_bool
+                              (Js.Unsafe.get ta (Js.string "isConnected"))
+                          in
+                          if connected then (
+                            let cur = Js.to_string ta##.value in
+                            let cur_len = String.length cur in
+                            let lo = max 0 (min s cur_len) in
+                            let hi = max lo (min e cur_len) in
+                            let md = Printf.sprintf "![%s](%s)" alt url in
+                            let next =
+                              String.sub cur 0 lo ^ md
+                              ^ String.sub cur hi (cur_len - hi)
+                            in
+                            ta##.value := Js.string next;
+                            set_caret ta (lo + String.length md);
+                            auto_resize_textarea ta;
+                            dispatch
+                              (State.Edit_block_live
+                                 {
+                                   pane = opts.pane;
+                                   block_id = blk.id;
+                                   content = next;
+                                 });
+                            dispatch (State.Show_toast "Image added"))
+                          else
+                            dispatch
+                              (State.Append_image_to_block
+                                 { block_id = blk.id; alt; url }));
                     Js._false
-                | None -> Js._true
+                | None -> (
+                    let s, e = get_caret ta in
+                    let cur = Js.to_string ta##.value in
+                    let cur_len = String.length cur in
+                    let lo = max 0 (min s cur_len) in
+                    let hi = max lo (min e cur_len) in
+                    let selected_text = String.sub cur lo (hi - lo) in
+                    match extract_pasted_parts cd ~selected_text with
+                    | Some parts ->
+                        Dom.preventDefault ev;
+                        let md = pasted_parts_to_markdown parts in
+                        let ok =
+                          try
+                            Js.to_bool
+                              (Js.Unsafe.meth_call doc "execCommand"
+                                 [|
+                                   Js.Unsafe.inject (Js.string "insertText");
+                                   Js.Unsafe.inject Js._false;
+                                   Js.Unsafe.inject (Js.string md);
+                                 |])
+                          with _ -> false
+                        in
+                        if not ok then (
+                          let next =
+                            String.sub cur 0 lo ^ md
+                            ^ String.sub cur hi (cur_len - hi)
+                          in
+                          ta##.value := Js.string next;
+                          set_caret ta (lo + String.length md));
+                        let content = Js.to_string ta##.value in
+                        auto_resize_textarea ta;
+                        dispatch
+                          (State.Edit_block_live
+                             { pane = opts.pane; block_id = blk.id; content });
+                        Js._false
+                    | None -> Js._true)
               else Js._true
             with _ -> Js._true))
        Js._false);
@@ -1352,9 +1392,9 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
             Js._true))
        Js._false);
 
-  (* Smart paste: preserve browser links as live [title](url) links (and wrap
-     selected text when pasting a bare URL), otherwise paste clean plain text so
-     arbitrary external HTML never pollutes the outline. *)
+  (* Smart paste: clipboard images -> uploaded ![alt](api/media/...) inline preview,
+     browser links -> live [title](url) links (and wrap selected text on URL paste),
+     otherwise clean plain text so arbitrary external HTML never pollutes the outline. *)
   ignore
     (Dom_html.addEventListener ed (Dom.Event.make "paste")
        (Dom_html.handler (fun ev ->
@@ -1362,40 +1402,55 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
               let cd = Js.Unsafe.get ev (Js.string "clipboardData") in
               if Js.Optdef.test cd then (
                 Dom.preventDefault ev;
-                let selected_text =
-                  try
-                    let sel = Js.Unsafe.meth_call win "getSelection" [||] in
-                    let s : Js.js_string Js.t =
-                      Js.Unsafe.meth_call sel "toString" [||]
-                    in
-                    Js.to_string s
-                  with _ -> ""
-                in
-                (match extract_pasted_parts cd ~selected_text with
-                | Some parts ->
-                    if not (insert_pasted_parts_in_editable ed parts) then
-                      let md = pasted_parts_to_markdown parts in
-                      ignore
-                        (Js.Unsafe.meth_call doc "execCommand"
-                           [|
-                             Js.Unsafe.inject (Js.string "insertText");
-                             Js.Unsafe.inject Js._false;
-                             Js.Unsafe.inject (Js.string md);
-                           |])
+                match extract_clipboard_image cd with
+                | Some (file, alt) ->
+                    dispatch (State.Show_toast "Uploading image…");
+                    Storage.upload_image file (function
+                      | Error err -> dispatch (State.Show_toast err)
+                      | Ok url ->
+                          if insert_image_in_editable ed ~url ~alt then (
+                            sync_live_content ();
+                            dispatch (State.Show_toast "Image added"))
+                          else
+                            dispatch
+                              (State.Append_image_to_block
+                                 { block_id = blk.id; alt; url }));
+                    Js._false
                 | None ->
-                    let plain : Js.js_string Js.t =
-                      Js.Unsafe.meth_call cd "getData"
-                        [| Js.Unsafe.inject (Js.string "text/plain") |]
+                    let selected_text =
+                      try
+                        let sel = Js.Unsafe.meth_call win "getSelection" [||] in
+                        let s : Js.js_string Js.t =
+                          Js.Unsafe.meth_call sel "toString" [||]
+                        in
+                        Js.to_string s
+                      with _ -> ""
                     in
-                    ignore
-                      (Js.Unsafe.meth_call doc "execCommand"
-                         [|
-                           Js.Unsafe.inject (Js.string "insertText");
-                           Js.Unsafe.inject Js._false;
-                           Js.Unsafe.inject plain;
-                         |]));
-                sync_live_content ();
-                Js._false)
+                    (match extract_pasted_parts cd ~selected_text with
+                    | Some parts ->
+                        if not (insert_pasted_parts_in_editable ed parts) then
+                          let md = pasted_parts_to_markdown parts in
+                          ignore
+                            (Js.Unsafe.meth_call doc "execCommand"
+                               [|
+                                 Js.Unsafe.inject (Js.string "insertText");
+                                 Js.Unsafe.inject Js._false;
+                                 Js.Unsafe.inject (Js.string md);
+                               |])
+                    | None ->
+                        let plain : Js.js_string Js.t =
+                          Js.Unsafe.meth_call cd "getData"
+                            [| Js.Unsafe.inject (Js.string "text/plain") |]
+                        in
+                        ignore
+                          (Js.Unsafe.meth_call doc "execCommand"
+                             [|
+                               Js.Unsafe.inject (Js.string "insertText");
+                               Js.Unsafe.inject Js._false;
+                               Js.Unsafe.inject plain;
+                             |]));
+                    sync_live_content ();
+                    Js._false)
               else Js._true
             with _ -> Js._true))
        Js._false);
