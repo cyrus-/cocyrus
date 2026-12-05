@@ -631,3 +631,128 @@ let plain_label raw =
     s;
   let result = String.trim (Buffer.contents out) in
   if result = "" then "Untitled task" else result
+
+(* Recurrence annotations in task text, e.g.:
+   - [daily]
+   - [F], [Tu], [M, W, F]
+   - [F/3], [Tu / 1, 3], [M/2, 4], [W/2,4], [Su/4], [Sa/1, 3] *)
+type recurrence_kind =
+  | Daily
+  | Weekly of int list
+  | Monthly_nth of { weekdays : int list; ordinals : int list }
+
+type recurrence = {
+  raw_label : string;
+  kind : recurrence_kind;
+}
+
+let weekday_of_token s =
+  match String.lowercase_ascii (String.trim s) with
+  | "su" | "sun" | "sunday" -> Some 0
+  | "m" | "mo" | "mon" | "monday" -> Some 1
+  | "tu" | "tue" | "tues" | "tuesday" -> Some 2
+  | "w" | "we" | "wed" | "wednesday" -> Some 3
+  | "th" | "thu" | "thur" | "thurs" | "thursday" -> Some 4
+  | "f" | "fr" | "fri" | "friday" -> Some 5
+  | "sa" | "sat" | "saturday" -> Some 6
+  | _ -> None
+
+let ordinal_of_token s =
+  let t = String.lowercase_ascii (String.trim s) in
+  let len = String.length t in
+  let stripped =
+    if len >= 3 then
+      let suf = String.sub t (len - 2) 2 in
+      if suf = "st" || suf = "nd" || suf = "rd" || suf = "th" then
+        String.sub t 0 (len - 2)
+      else t
+    else t
+  in
+  match int_of_string_opt stripped with
+  | Some n when n >= 1 && n <= 5 -> Some n
+  | _ -> None
+
+let parse_all_csv f s =
+  let parts = String.split_on_char ',' s in
+  let rec go acc = function
+    | [] ->
+        let xs = List.rev acc in
+        if xs = [] then None else Some xs
+    | p :: rest -> (
+        match f p with
+        | Some v -> go (v :: acc) rest
+        | None -> None)
+  in
+  go [] parts
+
+let parse_recurrence_inner inner =
+  let trimmed = String.trim inner in
+  if trimmed = "" then None
+  else if String.lowercase_ascii trimmed = "daily" then
+    Some { raw_label = "[" ^ trimmed ^ "]"; kind = Daily }
+  else
+    match String.split_on_char '/' trimmed with
+    | [ wd_part ] -> (
+        match parse_all_csv weekday_of_token wd_part with
+        | Some wds ->
+            Some { raw_label = "[" ^ trimmed ^ "]"; kind = Weekly wds }
+        | None -> None)
+    | [ wd_part; ord_part ] -> (
+        match
+          (parse_all_csv weekday_of_token wd_part, parse_all_csv ordinal_of_token ord_part)
+        with
+        | Some weekdays, Some ordinals ->
+            Some
+              {
+                raw_label = "[" ^ trimmed ^ "]";
+                kind = Monthly_nth { weekdays; ordinals };
+              }
+        | _ -> None)
+    | _ -> None
+
+let parse_recurrence (raw : string) : recurrence option =
+  let len = String.length raw in
+  let rec scan i =
+    if i >= len then None
+    else if raw.[i] = '[' then
+      (* Skip [[Wiki Links]] *)
+      let prev_bracket = i > 0 && raw.[i - 1] = '[' in
+      let next_bracket = i + 1 < len && raw.[i + 1] = '[' in
+      if prev_bracket || next_bracket then scan (i + 1)
+      else
+        match find_substring ~needle:"]" raw (i + 1) with
+        | None -> None
+        | Some close ->
+            let after_is_bracket = close + 1 < len && raw.[close + 1] = ']' in
+            let after_is_paren = close + 1 < len && raw.[close + 1] = '(' in
+            if after_is_bracket || after_is_paren then scan (close + 1)
+            else
+              let inner = String.sub raw (i + 1) (close - (i + 1)) in
+              if String.contains inner '[' || String.contains inner '\n' then
+                scan (i + 1)
+              else
+                match parse_recurrence_inner inner with
+                | Some _ as hit -> hit
+                | None -> scan (close + 1)
+    else scan (i + 1)
+  in
+  scan 0
+
+let date_matches_recurrence (d : Date.t) (r : recurrence) =
+  match r.kind with
+  | Daily -> true
+  | Weekly wds -> List.mem (Date.day_of_week d) wds
+  | Monthly_nth { weekdays; ordinals } ->
+      let dow = Date.day_of_week d in
+      let nth = ((d.Date.day - 1) / 7) + 1 in
+      List.mem dow weekdays && List.mem nth ordinals
+
+let next_recurrence_date ~(today : Date.t) ~(include_today : bool)
+    (r : recurrence) : Date.t =
+  let start = if include_today then today else Date.next_day today in
+  let rec loop d remaining =
+    if remaining <= 0 then start
+    else if date_matches_recurrence d r then d
+    else loop (Date.next_day d) (remaining - 1)
+  in
+  loop start 400

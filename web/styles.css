@@ -3351,7 +3351,12 @@ button {
   color: #fff;
 }
 
-.swipe-archive-bg.is-snooze.is-armed {
+.block-action-icon.is-recur-snooze:hover {
+  color: var(--snooze);
+}
+
+.swipe-archive-bg.is-snooze.is-armed,
+.swipe-archive-bg.is-recur.is-armed {
   background: var(--snooze);
   color: #fff;
 }

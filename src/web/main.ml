@@ -1430,14 +1430,58 @@ let boot () =
         match st.selection with
         | None -> ()
         | Some s ->
-            let n = List.length s.block_ids in
+            let morning_hour = st.doc.settings.morning_hour in
+            let recur_items, normal_ids =
+              List.fold_left
+                (fun (recs, norms) bid ->
+                  match Doc.get_block st.doc bid with
+                  | Some b -> (
+                      let t =
+                        Option.value (Doc.resolved_ref_block st.doc b) ~default:b
+                      in
+                      if not t.archived then
+                        match Syntax.parse_recurrence t.content with
+                        | Some r -> ((bid, r) :: recs, norms)
+                        | None -> (recs, bid :: norms)
+                      else (recs, bid :: norms))
+                  | None -> (recs, norms))
+                ([], []) s.block_ids
+            in
+            let recur_items = List.rev recur_items in
+            let normal_ids = List.rev normal_ids in
             State.push_undo st;
-            st.doc <- Ops.set_archived ~now ~archived:true st.doc s.block_ids;
+            let doc =
+              List.fold_left
+                (fun d (bid, r) ->
+                  let ts = next_recurrence_ms ~morning_hour r in
+                  Ops.set_snoozed ~now ~until:(Some ts) d [ bid ])
+                st.doc recur_items
+            in
+            let doc =
+              if normal_ids = [] then doc
+              else Ops.set_archived ~now ~archived:true doc normal_ids
+            in
+            st.doc <- doc;
             st.selection <- None;
             st.focused <- None;
             save_and_render ();
-            show_toast
-              (Printf.sprintf "Archived %d item%s" n (if n = 1 then "" else "s")))
+            let nr = List.length recur_items in
+            let na = List.length normal_ids in
+            let msg =
+              match (nr, na) with
+              | 0, n ->
+                  Printf.sprintf "Archived %d item%s" n (if n = 1 then "" else "s")
+              | 1, 0 ->
+                  let _, r = List.hd recur_items in
+                  let ts = next_recurrence_ms ~morning_hour r in
+                  Printf.sprintf "Snoozed until %s (%s)"
+                    (format_snooze_until ts) r.Syntax.raw_label
+              | n, 0 ->
+                  Printf.sprintf "Snoozed %d recurring items to next occurrence" n
+              | r_n, a_n ->
+                  Printf.sprintf "Snoozed %d recurring · archived %d" r_n a_n
+            in
+            show_toast msg)
     | State.Selection_snooze -> (
         match st.selection with
         | None -> ()
@@ -1459,8 +1503,10 @@ let boot () =
     | State.Snooze_picker_select idx -> (
         match st.snooze_picker with
         | Some sp ->
+            let recurrence = shared_recurrence_of_blocks st.doc sp.block_ids in
             let presets =
-              snooze_presets ~morning_hour:st.doc.settings.morning_hour ()
+              snooze_presets ~recurrence
+                ~morning_hour:st.doc.settings.morning_hour ()
             in
             let count = max 1 (List.length presets) in
             let next = ((idx mod count) + count) mod count in
@@ -1540,12 +1586,15 @@ let boot () =
         st.doc <- Ops.toggle_collapse st.doc block_id;
         save_and_render ()
     | State.Toggle_archive block_id ->
-        let was_archived =
+        let was_archived, recur_opt =
           match Doc.get_block st.doc block_id with
           | Some b ->
               let t = Option.value (Doc.resolved_ref_block st.doc b) ~default:b in
-              t.archived
-          | None -> false
+              let rec_o =
+                if t.archived then None else Syntax.parse_recurrence t.content
+              in
+              (t.archived, rec_o)
+          | None -> (false, None)
         in
         let next_focus_if_hidden =
           if was_archived then st.focused
@@ -1585,12 +1634,27 @@ let boot () =
             | other -> other
         in
         State.push_undo st;
-        st.doc <- Ops.toggle_archive ~now st.doc block_id;
-        st.focused <- next_focus_if_hidden;
-        st.slash_menu <- None;
-        st.link_menu <- None;
-        save_and_render ();
-        show_toast (if was_archived then "Restored from archive" else "Archived")
+        (match recur_opt with
+        | Some r ->
+            let ts =
+              next_recurrence_ms ~morning_hour:st.doc.settings.morning_hour r
+            in
+            st.doc <- Ops.set_snoozed ~now ~until:(Some ts) st.doc [ block_id ];
+            st.focused <- next_focus_if_hidden;
+            st.slash_menu <- None;
+            st.link_menu <- None;
+            save_and_render ();
+            show_toast
+              (Printf.sprintf "Snoozed until %s (%s)"
+                 (format_snooze_until ts) r.Syntax.raw_label)
+        | None ->
+            st.doc <- Ops.toggle_archive ~now st.doc block_id;
+            st.focused <- next_focus_if_hidden;
+            st.slash_menu <- None;
+            st.link_menu <- None;
+            save_and_render ();
+            show_toast
+              (if was_archived then "Restored from archive" else "Archived"))
     | State.Toggle_archive_drawer drawer_key ->
         st.expanded_archives <-
           (if Doc.StringSet.mem drawer_key st.expanded_archives then
@@ -2410,8 +2474,12 @@ let boot () =
                   Js._false)
                 else if (not (is_aux_input_focused ())) && key = "Enter" then (
                   Dom.preventDefault ev;
+                  let recurrence =
+                    shared_recurrence_of_blocks st.doc sp.block_ids
+                  in
                   let presets =
-                    snooze_presets ~morning_hour:st.doc.settings.morning_hour ()
+                    snooze_presets ~recurrence
+                      ~morning_hour:st.doc.settings.morning_hour ()
                   in
                   let len = List.length presets in
                   if len > 0 then (

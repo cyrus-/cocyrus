@@ -82,7 +82,42 @@ let parse_custom_snooze ~date_iso ~time_hhmm : float option =
       | _ -> None)
 
 (* Gmail-style snooze presets; index 0 ("Next morning") is always the default. *)
-let snooze_presets ~(morning_hour : int) () : (string * string * float) list =
+let next_recurrence_ms ~(morning_hour : int) (r : Syntax.recurrence) : float =
+  let now_d = new%js Js.date_now in
+  let cur_h = now_d##getHours in
+  let today = today_date () in
+  let date =
+    Syntax.next_recurrence_date ~today ~include_today:(cur_h < morning_hour) r
+  in
+  local_epoch_ms ~date ~hour:morning_hour ~minute:0
+
+let shared_recurrence_of_blocks (doc : Doc.t) (block_ids : Doc.block_id list) :
+    Syntax.recurrence option =
+  match block_ids with
+  | [] -> None
+  | first :: rest -> (
+      let rec_of bid =
+        match Doc.get_block doc bid with
+        | None -> None
+        | Some b ->
+            let t = Option.value (Doc.resolved_ref_block doc b) ~default:b in
+            Syntax.parse_recurrence t.content
+      in
+      match rec_of first with
+      | None -> None
+      | Some r ->
+          if
+            List.for_all
+              (fun bid ->
+                match rec_of bid with
+                | Some r2 -> r2.Syntax.kind = r.Syntax.kind
+                | None -> false)
+              rest
+          then Some r
+          else None)
+
+let snooze_presets ?(recurrence : Syntax.recurrence option = None)
+    ~(morning_hour : int) () : (string * string * float) list =
   let now_d = new%js Js.date_now in
   let cur_h = now_d##getHours in
   let today = today_date () in
@@ -129,11 +164,22 @@ let snooze_presets ~(morning_hour : int) () : (string * string * float) list =
   let base =
     match later_opt with Some x -> base @ [ x ] | None -> base
   in
-  base
-  @ [
-      ("This weekend", format_snooze_until weekend_ms, weekend_ms);
-      ("Next week", format_snooze_until next_week_ms, next_week_ms);
-    ]
+  let std =
+    base
+    @ [
+        ("This weekend", format_snooze_until weekend_ms, weekend_ms);
+        ("Next week", format_snooze_until next_week_ms, next_week_ms);
+      ]
+  in
+  match recurrence with
+  | None -> std
+  | Some r ->
+      let rec_ms = next_recurrence_ms ~morning_hour r in
+      let rec_preset =
+        ("Next " ^ r.Syntax.raw_label, format_snooze_until rec_ms, rec_ms)
+      in
+      let deduped = List.filter (fun (_, _, ts) -> ts <> rec_ms) std in
+      rec_preset :: deduped
 
 (* Crisp 16x16 / 24x24 Lucide-style inline SVGs *)
 module Icons = struct
@@ -184,6 +230,10 @@ module Icons = struct
   let snooze =
     mk
       {|<circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/>|}
+
+  let repeat =
+    mk
+      {|<polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>|}
 
   let timer =
     mk

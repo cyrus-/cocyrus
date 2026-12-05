@@ -532,6 +532,7 @@ let install_drag_select_listeners (st : State.t) dispatch =
   let swipe_bid : string ref = ref "" in
   let swipe_archived : bool ref = ref false in
   let swipe_snoozed : bool ref = ref false in
+  let swipe_recur : Syntax.recurrence option ref = ref None in
   let swipe_start_x : float ref = ref 0.0 in
   let swipe_start_y : float ref = ref 0.0 in
   let swipe_lock : [ `None | `Vertical | `Right | `Left ] ref = ref `None in
@@ -626,7 +627,7 @@ let install_drag_select_listeners (st : State.t) dispatch =
                                   in
                                   let bid = Js.to_string bid_js in
                                   let now = now_ms () in
-                                  let eligible, is_arch, is_snz =
+                                  let eligible, is_arch, is_snz, recur_opt =
                                     match Doc.get_block st.doc bid with
                                     | Some b ->
                                         let meta = Syntax.parse_block_meta b.content in
@@ -636,8 +637,12 @@ let install_drag_select_listeners (st : State.t) dispatch =
                                           && String.trim b.content <> ""
                                           && not (Query.is_query_block b.content)
                                         in
-                                        (ok, b.archived, Doc.is_block_snoozed ~now_ms:now b)
-                                    | None -> (false, false, false)
+                                        let rec_o =
+                                          if b.archived then None
+                                          else Syntax.parse_recurrence b.content
+                                        in
+                                        (ok, b.archived, Doc.is_block_snoozed ~now_ms:now b, rec_o)
+                                    | None -> (false, false, false, None)
                                   in
                                   if eligible then (
                                     swipe_row := Some row_el;
@@ -645,6 +650,7 @@ let install_drag_select_listeners (st : State.t) dispatch =
                                     swipe_bid := bid;
                                     swipe_archived := is_arch;
                                     swipe_snoozed := is_snz;
+                                    swipe_recur := recur_opt;
                                     swipe_start_x := cx;
                                     swipe_start_y := cy;
                                     swipe_lock := `None;
@@ -674,24 +680,32 @@ let install_drag_select_listeners (st : State.t) dispatch =
                       node_el##.classList##add (Js.string "is-swiping");
                       let bg =
                         match dir with
-                        | `Right ->
-                            let el =
-                              div
-                                ~cls:
-                                  (Printf.sprintf "swipe-archive-bg%s"
-                                     (if !swipe_archived then " is-restore" else ""))
-                                ()
-                            in
-                            append el
-                              (svg_icon ~cls:"icon-xs"
-                                 (if !swipe_archived then Icons.archive_restore
-                                  else Icons.archive));
-                            append el
-                              (span
-                                 ~txt:
-                                   (if !swipe_archived then "Restore" else "Archive")
-                                 ());
-                            el
+                        | `Right -> (
+                            match !swipe_recur with
+                            | Some r when not !swipe_archived ->
+                                let el = div ~cls:"swipe-archive-bg is-recur" () in
+                                append el (svg_icon ~cls:"icon-xs" Icons.repeat);
+                                append el
+                                  (span ~txt:("Next " ^ r.Syntax.raw_label) ());
+                                el
+                            | _ ->
+                                let el =
+                                  div
+                                    ~cls:
+                                      (Printf.sprintf "swipe-archive-bg%s"
+                                         (if !swipe_archived then " is-restore" else ""))
+                                    ()
+                                in
+                                append el
+                                  (svg_icon ~cls:"icon-xs"
+                                     (if !swipe_archived then Icons.archive_restore
+                                      else Icons.archive));
+                                append el
+                                  (span
+                                     ~txt:
+                                       (if !swipe_archived then "Restore" else "Archive")
+                                     ());
+                                el)
                         | `Left ->
                             let el =
                               div
@@ -2176,22 +2190,35 @@ let populate_row_actions (st : State.t) dispatch (opts : pane_opts)
       append snz_btn (svg_icon ~cls:"icon-xs" Icons.snooze);
       append tray snz_btn);
 
+    let recur_opt =
+      if blk.archived then None else Syntax.parse_recurrence blk.content
+    in
+    let arch_cls, arch_title, arch_icon =
+      if blk.archived then
+        ( "block-action-icon is-restore",
+          "Restore from archive (⌘⇧Enter)",
+          Icons.archive_restore )
+      else
+        match recur_opt with
+        | Some r ->
+            let ts =
+              next_recurrence_ms ~morning_hour:st.doc.settings.morning_hour r
+            in
+            ( "block-action-icon is-recur-snooze",
+              Printf.sprintf "Snooze until %s (%s) (⌘⇧Enter)"
+                (format_snooze_until ts) r.Syntax.raw_label,
+              Icons.repeat )
+        | None ->
+            ("block-action-icon", "Archive item (⌘⇧Enter)", Icons.archive)
+    in
     let arch_btn =
-      btn
-        ~cls:
-          (if blk.archived then "block-action-icon is-restore"
-           else "block-action-icon")
-        ~title:
-          (if blk.archived then "Restore from archive (⌘⇧Enter)"
-           else "Archive item (⌘⇧Enter)")
+      btn ~cls:arch_cls ~title:arch_title
         ~on_click:(fun ev ->
           Dom_html.stopPropagation ev;
           dispatch (State.Toggle_archive blk.id))
         ()
     in
-    append arch_btn
-      (svg_icon ~cls:"icon-xs"
-         (if blk.archived then Icons.archive_restore else Icons.archive));
+    append arch_btn (svg_icon ~cls:"icon-xs" arch_icon);
     append tray arch_btn);
 
   match ctx with
@@ -3036,16 +3063,25 @@ let render_floating_popups (st : State.t) dispatch =
         in
         append snz_btn (svg_icon ~cls:"icon-sm" Icons.snooze);
         append bar snz_btn);
+      let recur_opt =
+        match blk_opt with
+        | Some b when not b.archived -> Syntax.parse_recurrence b.content
+        | _ -> None
+      in
+      let arch_title, arch_icon =
+        if is_archived then ("Restore from archive", Icons.archive_restore)
+        else
+          match recur_opt with
+          | Some r -> ("Snooze to next " ^ r.Syntax.raw_label, Icons.repeat)
+          | None -> ("Archive item", Icons.archive)
+      in
       let arch_btn =
         mk_btn
           ~cls:(if is_archived then "mkbd-btn is-active" else "mkbd-btn")
-          ~label:""
-          ~title:(if is_archived then "Restore from archive" else "Archive item")
-          (fun () -> dispatch (State.Toggle_archive f.block_id))
+          ~label:"" ~title:arch_title (fun () ->
+            dispatch (State.Toggle_archive f.block_id))
       in
-      append arch_btn
-        (svg_icon ~cls:"icon-sm"
-           (if is_archived then Icons.archive_restore else Icons.archive));
+      append arch_btn (svg_icon ~cls:"icon-sm" arch_icon);
       append bar arch_btn;
       if f.mode = State.Wysiwyg then
         append bar

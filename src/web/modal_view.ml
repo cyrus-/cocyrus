@@ -284,7 +284,8 @@ let render_snooze_picker_modal (st : State.t) dispatch
     (sp : State.snooze_picker) =
   let now = now_ms () in
   let morning_hour = st.doc.settings.morning_hour in
-  let presets = snooze_presets ~morning_hour () in
+  let recurrence = shared_recurrence_of_blocks st.doc sp.block_ids in
+  let presets = snooze_presets ~recurrence ~morning_hour () in
   let preset_count = List.length presets in
   let sel_idx =
     if preset_count = 0 then 0 else max 0 (min (preset_count - 1) sp.selected)

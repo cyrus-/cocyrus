@@ -704,6 +704,60 @@ let test_snooze () =
   Alcotest.(check bool) "archive strips #today" false
     (Syntax.has_tag ~tag:"today" arch_blk.content)
 
+let test_recurrence () =
+  let sat = Date.make ~year:2026 ~month:12 ~day:5 in
+  let next_iso ~today ~include_today s =
+    match Syntax.parse_recurrence s with
+    | None -> Alcotest.fail ("expected recurrence in: " ^ s)
+    | Some r ->
+        Date.to_iso (Syntax.next_recurrence_date ~today ~include_today r)
+  in
+  (* Weekly [F], [Tu], multi-day [M, W, F], [daily] *)
+  Alcotest.(check string) "[F] from Sat Dec 5 -> Fri Dec 11" "2026-12-11"
+    (next_iso ~today:sat ~include_today:false "TODO review [F]");
+  Alcotest.(check string) "[daily] after morning -> tomorrow" "2026-12-06"
+    (next_iso ~today:sat ~include_today:false "TODO meds [daily]");
+  Alcotest.(check string) "[daily] before morning -> today" "2026-12-05"
+    (next_iso ~today:sat ~include_today:true "TODO meds [daily]");
+  Alcotest.(check string) "[Sa] before morning on Sat -> today" "2026-12-05"
+    (next_iso ~today:sat ~include_today:true "TODO errands [Sa]");
+  Alcotest.(check string) "[Sa] after morning on Sat -> next Sat" "2026-12-12"
+    (next_iso ~today:sat ~include_today:false "TODO errands [Sa]");
+  (* Monthly Nth: Dec 2026 has Fridays on 4(1st), 11(2nd), 18(3rd), 25(4th) *)
+  Alcotest.(check string) "[F/2] from Sat Dec 5 -> Fri Dec 11" "2026-12-11"
+    (next_iso ~today:sat ~include_today:false "TODO bills [F/2]");
+  Alcotest.(check string) "[F/3] from Sat Dec 5 -> Fri Dec 18" "2026-12-18"
+    (next_iso ~today:sat ~include_today:false "TODO checkup [F/3]");
+  Alcotest.(check string) "[F/1] from Sat Dec 5 -> rolls over to Jan 1, 2027" "2027-01-01"
+    (next_iso ~today:sat ~include_today:false "TODO monthly [F/1]");
+  (* Multi-ordinal monthly: [M/2, 4], [Tu / 1, 3], [W/2,4] *)
+  Alcotest.(check string) "[M/2, 4] from Sat Dec 5 -> 2nd Mon Dec 14" "2026-12-14"
+    (next_iso ~today:sat ~include_today:false "TODO sync [M/2, 4]");
+  let mon14 = Date.make ~year:2026 ~month:12 ~day:14 in
+  Alcotest.(check string) "[M/2, 4] after morning on 2nd Mon -> 4th Mon Dec 28" "2026-12-28"
+    (next_iso ~today:mon14 ~include_today:false "TODO sync [M/2, 4]");
+  let mon28 = Date.make ~year:2026 ~month:12 ~day:28 in
+  Alcotest.(check string) "[M/2, 4] after morning on 4th Mon -> 2nd Mon Jan 11" "2027-01-11"
+    (next_iso ~today:mon28 ~include_today:false "TODO sync [M/2, 4]");
+  Alcotest.(check string) "[Tu / 1, 3] from Sat Dec 5 -> 3rd Tue Dec 15" "2026-12-15"
+    (next_iso ~today:sat ~include_today:false "TODO __finances__ [Tu / 1, 3]");
+  Alcotest.(check string) "[W/2,4] with other bracket tag [David] first" "2026-12-09"
+    (next_iso ~today:sat ~include_today:false "TODO call [David] [W/2,4]");
+  (* Non-recurrence annotations must return None *)
+  List.iter
+    (fun s ->
+      Alcotest.(check bool) ("not recurrence: " ^ s) true
+        (Option.is_none (Syntax.parse_recurrence s)))
+    [
+      "TODO dishes [5]";
+      "TODO project [30]";
+      "TODO work [4h]";
+      "TODO meet [Matthew, Thomas]";
+      "TODO read [[F]]";
+      "TODO check [F](https://example.com)";
+      "TODO gym [3x a week]";
+    ]
+
 let () =
   Alcotest.run "cocyrus_core"
     [
@@ -715,4 +769,5 @@ let () =
       ("markdown", [ Alcotest.test_case "bidirectional markdown sync" `Quick test_markdown_sync ]);
       ("roam", [ Alcotest.test_case "roam json importer" `Quick test_roam_import ]);
       ("snooze", [ Alcotest.test_case "snooze hide, wake & roundtrip" `Quick test_snooze ]);
+      ("recurrence", [ Alcotest.test_case "recurrence annotations & next dates" `Quick test_recurrence ]);
     ]
