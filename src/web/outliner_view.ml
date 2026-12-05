@@ -2092,16 +2092,40 @@ let embed_dom_index : (string, embed_node_entry) Hashtbl.t = Hashtbl.create 128
 let embed_hosts_by_block : (string, Doc.block_id list) Hashtbl.t =
   Hashtbl.create 128
 
-let main_pane_has_queries = ref false
-let right_pane_has_queries = ref false
+let main_pane_queries : (Date.t * Query.t) list ref = ref []
+let right_pane_queries : (Date.t * Query.t) list ref = ref []
+let main_pane_has_toc = ref false
+let right_pane_has_toc = ref false
+let main_pane_tree_el : Dom_html.divElement Js.t option ref = ref None
+let right_pane_tree_el : Dom_html.divElement Js.t option ref = ref None
 
-let mark_pane_has_queries = function
-  | State.Main_pane -> main_pane_has_queries := true
-  | State.Right_pane -> right_pane_has_queries := true
+let record_pane_query pane ctx_date q =
+  match pane with
+  | State.Main_pane -> main_pane_queries := (ctx_date, q) :: !main_pane_queries
+  | State.Right_pane -> right_pane_queries := (ctx_date, q) :: !right_pane_queries
 
-let pane_has_queries = function
-  | State.Main_pane -> !main_pane_has_queries
-  | State.Right_pane -> !right_pane_has_queries
+let pane_queries = function
+  | State.Main_pane -> !main_pane_queries
+  | State.Right_pane -> !right_pane_queries
+
+let pane_has_queries pane = pane_queries pane <> []
+
+let mark_pane_has_toc = function
+  | State.Main_pane -> main_pane_has_toc := true
+  | State.Right_pane -> right_pane_has_toc := true
+
+let pane_has_toc = function
+  | State.Main_pane -> !main_pane_has_toc
+  | State.Right_pane -> !right_pane_has_toc
+
+let set_pane_tree_el pane el =
+  match pane with
+  | State.Main_pane -> main_pane_tree_el := Some el
+  | State.Right_pane -> right_pane_tree_el := Some el
+
+let get_pane_tree_el = function
+  | State.Main_pane -> !main_pane_tree_el
+  | State.Right_pane -> !right_pane_tree_el
 
 let node_index_key pane bid = pane_attr pane ^ ":" ^ bid
 
@@ -2110,8 +2134,14 @@ let embed_index_key pane query_blk_id bid =
 
 let clear_node_index_for_pane pane =
   (match pane with
-  | State.Main_pane -> main_pane_has_queries := false
-  | State.Right_pane -> right_pane_has_queries := false);
+  | State.Main_pane ->
+      main_pane_queries := [];
+      main_pane_has_toc := false;
+      main_pane_tree_el := None
+  | State.Right_pane ->
+      right_pane_queries := [];
+      right_pane_has_toc := false;
+      right_pane_tree_el := None);
   let pref = pane_attr pane ^ ":" in
   let plen = String.length pref in
   let clear_tbl tbl =
@@ -2428,10 +2458,15 @@ let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context
   let is_query =
     ctx = Normal_row && (not is_editing) && Query.is_query_block blk.content
   in
-  if is_query then mark_pane_has_queries opts.pane;
+  (if is_query then
+     match Query.parse_block blk.content with
+     | Some q ->
+         record_pane_query opts.pane (context_date_for_page st opts.page_id) q
+     | None -> ());
   let is_toc =
     ctx = Normal_row && (not is_editing) && Syntax.is_toc_block blk.content
   in
+  if is_toc then mark_pane_has_toc opts.pane;
   let is_widget = is_query || is_toc in
   let is_sel =
     (not is_widget)
@@ -3115,10 +3150,9 @@ let patch_embedded_row_in_place (st : State.t) dispatch (opts : pane_opts)
 (* O(1) in-place mirror update for live typing: updates ONLY the rendered row(s)
    of [block_id] in [opts.pane] (both normal and embedded occurrences) without
    re-rendering the rest of the pane or re-evaluating queries/streaks! *)
-let patch_block_in_pane (st : State.t) dispatch (opts : pane_opts)
+let patch_embedded_for_block (st : State.t) dispatch (opts : pane_opts)
     ~(block_id : Doc.block_id) : bool =
   let patched = ref false in
-  if patch_block_row_in_place st dispatch opts ~block_id then patched := true;
   let bkey = node_index_key opts.pane block_id in
   (match Hashtbl.find_opt embed_hosts_by_block bkey with
   | None -> ()
@@ -3132,146 +3166,409 @@ let patch_block_in_pane (st : State.t) dispatch (opts : pane_opts)
         qids);
   !patched
 
-(* O(1) in-place DOM insert for Enter / Split_block / Insert_after on normal
-   outline rows: replaces ONLY the split row and inserts ONE new .block-node
-   via insertBefore, leaving all sibling/ancestor/sidebar/opposite-pane DOM
-   untouched (< 2ms per Enter!). *)
-let patch_split_in_place (st : State.t) dispatch (opts : pane_opts)
-    ~(orig_id : Doc.block_id) ~(new_id : Doc.block_id) : bool =
-  if orig_id = new_id then patch_block_row_in_place st dispatch opts ~block_id:orig_id
+let patch_block_in_pane (st : State.t) dispatch (opts : pane_opts)
+    ~(block_id : Doc.block_id) : bool =
+  let p1 = patch_block_row_in_place st dispatch opts ~block_id in
+  let p2 = patch_embedded_for_block st dispatch opts ~block_id in
+  p1 || p2
+
+(* General O(changed) keyed DOM reconciler for ANY outliner mutation in a pane
+   (Enter, Backspace delete/merge, Tab indent, Shift+Tab outdent, Collapse,
+   Toggle TODO/tag, Archive, Snooze, Delete, Move sibling, etc.).
+   Reconciles ONLY the affected rows or parent children lists, leaving all
+   unchanged sibling/ancestor DOM nodes 100% untouched! *)
+let find_direct_children_wrap (node_el : Dom_html.divElement Js.t) =
+  let nodes = node_el##.childNodes in
+  let n = nodes##.length in
+  let found = ref None in
+  for i = n - 1 downto 0 do
+    if Option.is_none !found then
+      match Js.Opt.to_option (nodes##item i) with
+      | Some ch -> (
+          match Js.Opt.to_option (Dom_html.CoerceTo.element ch) with
+          | Some el
+            when Js.to_bool
+                   (el##.classList##contains (Js.string "block-children")) ->
+              found := Some el
+          | _ -> ())
+      | None -> ()
+  done;
+  !found
+
+(* Backward-anchor keyed reconcile of direct .block-node children inside
+   [parent_el] (either .outliner-tree at depth 0 or a .block-children wrapper
+   at depth > 0). Unchanged nodes incur ZERO DOM mutations! *)
+let reconcile_children_container (st : State.t) dispatch (opts : pane_opts)
+    ~(parent_el : #Dom.node Js.t) ~(tail_anchor : Dom.node Js.t Js.opt)
+    ~(depth : int) ~(next_ids : Doc.block_id list)
+    ~(dirty_subtrees : Doc.StringSet.t) ~(dirty_rows : Doc.StringSet.t) =
+  let next_set =
+    List.fold_left (fun s id -> Doc.StringSet.add id s) Doc.StringSet.empty next_ids
+  in
+  let existing : (Doc.block_id, Dom_html.element Js.t) Hashtbl.t =
+    Hashtbl.create (max 8 (List.length next_ids))
+  in
+  let to_remove = ref [] in
+  let chs = parent_el##.childNodes in
+  for i = 0 to chs##.length - 1 do
+    match Js.Opt.to_option (chs##item i) with
+    | None -> ()
+    | Some ch -> (
+        match Js.Opt.to_option (Dom_html.CoerceTo.element ch) with
+        | Some el
+          when Js.to_bool (el##.classList##contains (Js.string "block-node")) -> (
+            match Js.Opt.to_option (el##getAttribute (Js.string "data-block-id")) with
+            | Some bid_js ->
+                let bid = Js.to_string bid_js in
+                if Doc.StringSet.mem bid next_set && not (Hashtbl.mem existing bid)
+                then Hashtbl.add existing bid el
+                else to_remove := (bid, ch) :: !to_remove
+            | None -> ())
+        | _ -> ())
+  done;
+  List.iter
+    (fun (bid, ch) ->
+      ignore (parent_el##removeChild ch);
+      if Option.is_none (Doc.get_block st.doc bid) then
+        Hashtbl.remove node_dom_index (node_index_key opts.pane bid))
+    !to_remove;
+  let anchor = ref tail_anchor in
+  List.iter
+    (fun bid ->
+      match Doc.get_block st.doc bid with
+      | None -> ()
+      | Some blk -> (
+          match Hashtbl.find_opt existing bid with
+          | Some el ->
+              if Doc.StringSet.mem bid dirty_subtrees then (
+                let fresh = render_block_node st dispatch opts ~depth blk in
+                let fresh_node = (fresh :> Dom.node Js.t) in
+                ignore (parent_el##replaceChild fresh_node (el :> Dom.node Js.t));
+                if fresh_node##.nextSibling != !anchor then
+                  ignore (parent_el##insertBefore fresh_node !anchor);
+                anchor := Js.some fresh_node)
+              else (
+                if Doc.StringSet.mem bid dirty_rows then
+                  ignore (patch_block_row_in_place st dispatch opts ~block_id:bid);
+                let el_node = (el :> Dom.node Js.t) in
+                if el_node##.nextSibling != !anchor then
+                  ignore (parent_el##insertBefore el_node !anchor);
+                anchor := Js.some el_node)
+          | None ->
+              let fresh = render_block_node st dispatch opts ~depth blk in
+              let fresh_node = (fresh :> Dom.node Js.t) in
+              ignore (parent_el##insertBefore fresh_node !anchor);
+              anchor := Js.some fresh_node))
+    (List.rev next_ids)
+
+let patch_dirty_pane (st : State.t) dispatch (opts : pane_opts)
+    ~(prev_doc : Doc.t) ~(prev_focus : State.focus_state option)
+    ~(dirty : Doc.dirty_set) : bool =
+  if dirty.dirty_overflow then false
   else
-    (* If new_id is already rendered in this pane (e.g. Insert_or_focus_after_block
-       reused an existing empty sibling), just swap both rows in-place! *)
-    let new_already_in_dom =
-      match Hashtbl.find_opt node_dom_index (node_index_key opts.pane new_id) with
-      | Some (el, _) -> Js.to_bool (Js.Unsafe.get el (Js.string "isConnected"))
+    let focus_in_embed =
+      (match prev_focus with
+      | Some f -> f.pane = opts.pane && Option.is_some f.embed_host
+      | None -> false)
+      ||
+      match st.focused with
+      | Some f -> f.pane = opts.pane && Option.is_some f.embed_host
       | None -> false
     in
-    if new_already_in_dom then
-      patch_block_row_in_place st dispatch opts ~block_id:orig_id
-      && patch_block_row_in_place st dispatch opts ~block_id:new_id
+    if focus_in_embed then false
     else
-    match (Doc.get_block st.doc orig_id, Doc.get_block st.doc new_id) with
-    | Some orig_blk, Some new_blk ->
-        let orig_meta = Syntax.parse_block_meta orig_blk.content in
-        let new_meta = Syntax.parse_block_meta new_blk.content in
-        let is_special =
-          orig_meta.heading > 0 || new_meta.heading > 0
-          || Query.is_query_block orig_blk.content
-          || Query.is_query_block new_blk.content
-          || Syntax.is_toc_block orig_blk.content
-          || Syntax.is_toc_block new_blk.content
+      let has_toc = pane_has_toc opts.pane in
+      let is_special_blk = function
+        | None -> false
+        | Some (b : Doc.block) ->
+            Query.is_query_block b.content
+            || Syntax.is_toc_block b.content
+            || (has_toc && (Syntax.parse_block_meta b.content).heading > 0)
+      in
+      let any_special =
+        List.exists
+          (fun bid ->
+            is_special_blk (Doc.get_block prev_doc bid)
+            || is_special_blk (Doc.get_block st.doc bid))
+          dirty.dirty_blocks
+      in
+      if any_special then false
+      else
+        let now = now_ms () in
+        let focus_bids =
+          let acc = ref [] in
+          (match prev_focus with
+          | Some f when f.pane = opts.pane -> acc := f.block_id :: !acc
+          | _ -> ());
+          (match st.focused with
+          | Some f when f.pane = opts.pane -> acc := f.block_id :: !acc
+          | _ -> ());
+          !acc
         in
-        if is_special then false
-        else (
-          match
-            Hashtbl.find_opt node_dom_index (node_index_key opts.pane orig_id)
-          with
-          | Some (orig_node_el, depth)
-            when Js.to_bool (Js.Unsafe.get orig_node_el (Js.string "isConnected")) -> (
+        let all_bids = Doc.dedup_strings (dirty.dirty_blocks @ focus_bids) in
+        let struct_set = ref Doc.StringSet.empty in
+        let row_set = ref Doc.StringSet.empty in
+        List.iter
+          (fun bid ->
+            match (Doc.get_block prev_doc bid, Doc.get_block st.doc bid) with
+            | Some pb, Some nb ->
+                let is_struct =
+                  pb.children <> nb.children || pb.collapsed <> nb.collapsed
+                  || pb.archived <> nb.archived
+                  || Doc.is_block_hidden ~now_ms:now pb
+                     <> Doc.is_block_hidden ~now_ms:now nb
+                in
+                if is_struct then struct_set := Doc.StringSet.add bid !struct_set
+                else row_set := Doc.StringSet.add bid !row_set
+            | Some _, None | None, Some _ ->
+                struct_set := Doc.StringSet.add bid !struct_set
+            | None, None -> ())
+          all_bids;
+        let root_touched =
+          List.mem opts.page_id dirty.dirty_pages
+          ||
+          match opts.zoom_block_id with
+          | Some zid -> Doc.StringSet.mem zid !struct_set
+          | None -> false
+        in
+        (* Fast path A: pure row-level edits only (Toggle_todo, Toggle_tag, focus) *)
+        if Doc.StringSet.is_empty !struct_set && not root_touched then (
+          let ok = ref true in
+          Doc.StringSet.iter
+            (fun bid ->
               match
-                ( Js.Opt.to_option orig_node_el##.firstChild,
-                  Js.Opt.to_option orig_node_el##.parentNode )
+                Hashtbl.find_opt node_dom_index (node_index_key opts.pane bid)
               with
-              | Some old_row, Some parent_dom -> (
-                  let replace_orig_row () =
-                    let new_row =
-                      build_row st dispatch opts ~ctx:Normal_row ~depth
-                        ~node_el:orig_node_el orig_blk
-                    in
-                    ignore
-                      (orig_node_el##replaceChild
-                         (new_row :> Dom.node Js.t) old_row)
+              | Some (el, _)
+                when Js.to_bool (Js.Unsafe.get el (Js.string "isConnected")) ->
+                  if not (patch_block_row_in_place st dispatch opts ~block_id:bid)
+                  then ok := false
+              | _ -> ())
+            !row_set;
+          !ok)
+        else
+          (* Structural path B: reconcile minimal affected parent container(s) *)
+          let prev_root_ids =
+            match opts.zoom_block_id with
+            | Some zid -> (
+                match Doc.get_block prev_doc zid with
+                | Some b -> b.children
+                | None -> [])
+            | None -> (
+                match Doc.get_page prev_doc opts.page_id with
+                | Some p -> p.children
+                | None -> [])
+          in
+          let next_root_ids =
+            match opts.zoom_block_id with
+            | Some zid -> (
+                match Doc.get_block st.doc zid with
+                | Some b -> b.children
+                | None -> [])
+            | None -> (
+                match Doc.get_page st.doc opts.page_id with
+                | Some p -> p.children
+                | None -> [])
+          in
+          let _, prev_snz_r, prev_arch_r =
+            Doc.partition_children ~now_ms:now prev_doc prev_root_ids
+          in
+          let next_act_r, next_snz_r, next_arch_r =
+            Doc.partition_children ~now_ms:now st.doc next_root_ids
+          in
+          if prev_snz_r <> next_snz_r || prev_arch_r <> next_arch_r then false
+          else
+            let dirty_parents = ref Doc.StringSet.empty in
+            let root_list_dirty = ref root_touched in
+            let mark_parent = function
+              | Some (Doc.Page_root pid) when pid = opts.page_id ->
+                  root_list_dirty := true
+              | Some (Doc.Block_parent pbid) ->
+                  if opts.zoom_block_id = Some pbid then root_list_dirty := true
+                  else dirty_parents := Doc.StringSet.add pbid !dirty_parents
+              | _ -> ()
+            in
+            Doc.StringSet.iter
+              (fun bid ->
+                match (Doc.get_block prev_doc bid, Doc.get_block st.doc bid) with
+                | Some pb, Some nb ->
+                    if pb.children <> nb.children || pb.collapsed <> nb.collapsed
+                    then
+                      if opts.zoom_block_id = Some bid then
+                        root_list_dirty := true
+                      else dirty_parents := Doc.StringSet.add bid !dirty_parents;
+                    if
+                      pb.archived <> nb.archived
+                      || Doc.is_block_hidden ~now_ms:now pb
+                         <> Doc.is_block_hidden ~now_ms:now nb
+                    then (
+                      mark_parent (Doc.find_parent prev_doc bid);
+                      mark_parent (Doc.find_parent st.doc bid));
+                    if pb.content <> nb.content then
+                      row_set := Doc.StringSet.add bid !row_set
+                | Some _, None -> mark_parent (Doc.find_parent prev_doc bid)
+                | None, Some _ -> mark_parent (Doc.find_parent st.doc bid)
+                | None, None -> ())
+              !struct_set;
+            let needs_full_node_replace bid =
+              match (Doc.get_block prev_doc bid, Doc.get_block st.doc bid) with
+              | Some pb, Some nb ->
+                  let _, p_snz, p_arch =
+                    Doc.partition_children ~now_ms:now prev_doc pb.children
                   in
-                  let find_children_wrap () =
-                    let nodes = orig_node_el##.childNodes in
-                    let n = nodes##.length in
-                    let found = ref None in
-                    for i = n - 1 downto 0 do
-                      if Option.is_none !found then
-                        match Js.Opt.to_option (nodes##item i) with
+                  let _, n_snz, n_arch =
+                    Doc.partition_children ~now_ms:now st.doc nb.children
+                  in
+                  pb.collapsed <> nb.collapsed || p_snz <> n_snz
+                  || p_arch <> n_arch
+              | _ -> true
+            in
+            let full_replace_set =
+              Doc.StringSet.filter needs_full_node_replace !dirty_parents
+            in
+            let handled_parents = ref Doc.StringSet.empty in
+            let patched_rows = ref Doc.StringSet.empty in
+            let patch_parent_block (pbid : Doc.block_id) : bool =
+              if Doc.StringSet.mem pbid !handled_parents then true
+              else (
+                handled_parents := Doc.StringSet.add pbid !handled_parents;
+                match
+                  ( Doc.get_block prev_doc pbid,
+                    Doc.get_block st.doc pbid,
+                    Hashtbl.find_opt node_dom_index (node_index_key opts.pane pbid) )
+                with
+                | _, None, _ -> true
+                | _, _, None -> true
+                | _, _, Some (el, _)
+                  when not
+                         (Js.to_bool (Js.Unsafe.get el (Js.string "isConnected")))
+                  ->
+                    true
+                | Some pb, Some nb, Some (p_el, depth)
+                  when not (Doc.StringSet.mem pbid full_replace_set) ->
+                    let n_act, _, _ =
+                      Doc.partition_children ~now_ms:now st.doc nb.children
+                    in
+                    let prev_has_act =
+                      let p_act, _, _ =
+                        Doc.partition_children ~now_ms:now prev_doc pb.children
+                      in
+                      p_act <> []
+                    in
+                    let next_has_act = n_act <> [] in
+                    if
+                      prev_has_act <> next_has_act
+                      || Doc.StringSet.mem pbid !row_set
+                    then (
+                      ignore
+                        (patch_block_row_in_place st dispatch opts ~block_id:pbid);
+                      patched_rows := Doc.StringSet.add pbid !patched_rows);
+                    (match (find_direct_children_wrap p_el, n_act) with
+                    | Some wrap, [] ->
+                        ignore (p_el##removeChild (wrap :> Dom.node Js.t))
+                    | Some wrap, _ ->
+                        reconcile_children_container st dispatch opts
+                          ~parent_el:wrap ~tail_anchor:Js.null
+                          ~depth:(depth + 1) ~next_ids:n_act
+                          ~dirty_subtrees:full_replace_set ~dirty_rows:!row_set;
+                        List.iter
+                          (fun cid ->
+                            if Doc.StringSet.mem cid full_replace_set then
+                              handled_parents :=
+                                Doc.StringSet.add cid !handled_parents;
+                            if Doc.StringSet.mem cid !row_set then
+                              patched_rows := Doc.StringSet.add cid !patched_rows)
+                          n_act
+                    | None, [] -> ()
+                    | None, _ ->
+                        let wrap = div ~cls:"block-children" () in
+                        List.iter
+                          (fun cid ->
+                            match Doc.get_block st.doc cid with
+                            | None -> ()
+                            | Some child ->
+                                append wrap
+                                  (render_block_node st dispatch opts
+                                     ~depth:(depth + 1) child))
+                          n_act;
+                        append p_el wrap);
+                    true
+                | _, Some nb, Some (p_el, depth) -> (
+                    match Js.Opt.to_option p_el##.parentNode with
+                    | None -> false
+                    | Some par ->
+                        let fresh = render_block_node st dispatch opts ~depth nb in
+                        ignore
+                          (par##replaceChild
+                             (fresh :> Dom.node Js.t)
+                             (p_el :> Dom.node Js.t));
+                        patched_rows := Doc.StringSet.add pbid !patched_rows;
+                        true))
+            in
+            let ok = ref true in
+            if !root_list_dirty then (
+              match get_pane_tree_el opts.pane with
+              | Some tree_el
+                when Js.to_bool
+                       (Js.Unsafe.get tree_el (Js.string "isConnected")) ->
+                  let tail_anchor =
+                    let chs = tree_el##.childNodes in
+                    let found = ref Js.null in
+                    for i = 0 to chs##.length - 1 do
+                      if not (Js.Opt.test !found) then
+                        match Js.Opt.to_option (chs##item i) with
                         | Some ch -> (
-                            match
-                              Js.Opt.to_option (Dom_html.CoerceTo.element ch)
-                            with
+                            match Js.Opt.to_option (Dom_html.CoerceTo.element ch) with
                             | Some el
                               when Js.to_bool
                                      (el##.classList##contains
-                                        (Js.string "block-children")) ->
-                                found := Some el
-                            | _ -> ())
+                                        (Js.string "block-node")) ->
+                                ()
+                            | _ -> found := Js.some ch)
                         | None -> ()
                     done;
                     !found
                   in
-                  (* Case 1: new_id inserted as first child of orig_blk *)
-                  match orig_blk.children with
-                  | first :: _ when first = new_id && not orig_blk.collapsed ->
-                      replace_orig_row ();
-                      let new_node =
-                        render_block_node st dispatch opts ~depth:(depth + 1)
-                          new_blk
-                      in
-                      (match find_children_wrap () with
-                      | Some wrap ->
-                          ignore
-                            (wrap##insertBefore
-                               (new_node :> Dom.node Js.t)
-                               wrap##.firstChild)
-                      | None ->
-                          let wrap = div ~cls:"block-children" () in
-                          append wrap new_node;
-                          append orig_node_el wrap);
-                      true
-                  | _ -> (
-                      (* Case 2 / 3: new_id inserted as sibling directly before or after orig_id *)
-                      let siblings =
-                        match Doc.find_parent st.doc orig_id with
-                        | Some (Doc.Page_root pid) -> (
-                            match Doc.get_page st.doc pid with
-                            | Some p -> p.children
-                            | None -> [])
-                        | Some (Doc.Block_parent pbid) -> (
-                            match Doc.get_block st.doc pbid with
-                            | Some pb -> pb.children
-                            | None -> [])
-                        | None -> []
-                      in
-                      let rec find_rel = function
-                        | a :: b :: _ when a = new_id && b = orig_id -> `Before
-                        | a :: b :: _ when a = orig_id && b = new_id -> `After
-                        | _ :: tl -> find_rel tl
-                        | [] -> `Other
-                      in
-                      match find_rel siblings with
-                      | `Before ->
-                          let new_node =
-                            render_block_node st dispatch opts ~depth new_blk
-                          in
-                          ignore
-                            (parent_dom##insertBefore
-                               (new_node :> Dom.node Js.t)
-                               (Js.some (orig_node_el :> Dom.node Js.t)));
-                          replace_orig_row ();
-                          true
-                      | `After ->
-                          replace_orig_row ();
-                          let new_node =
-                            render_block_node st dispatch opts ~depth new_blk
-                          in
-                          ignore
-                            (parent_dom##insertBefore
-                               (new_node :> Dom.node Js.t)
-                               orig_node_el##.nextSibling);
-                          true
-                      | `Other -> false))
-              | _ -> false)
-          | _ -> false)
-    | _ -> false
+                  reconcile_children_container st dispatch opts
+                    ~parent_el:tree_el ~tail_anchor ~depth:0
+                    ~next_ids:next_act_r ~dirty_subtrees:full_replace_set
+                    ~dirty_rows:!row_set;
+                  List.iter
+                    (fun rid ->
+                      if Doc.StringSet.mem rid full_replace_set then
+                        handled_parents := Doc.StringSet.add rid !handled_parents;
+                      if Doc.StringSet.mem rid !row_set then
+                        patched_rows := Doc.StringSet.add rid !patched_rows)
+                    next_act_r;
+                  Doc.StringSet.iter
+                    (fun pbid ->
+                      if not (patch_parent_block pbid) then ok := false)
+                    !dirty_parents
+              | _ -> ok := false)
+            else
+              Doc.StringSet.iter
+                (fun pbid -> if not (patch_parent_block pbid) then ok := false)
+                !dirty_parents;
+            if !ok then
+              Doc.StringSet.iter
+                (fun bid ->
+                  if not (Doc.StringSet.mem bid !patched_rows) then
+                    match
+                      Hashtbl.find_opt node_dom_index (node_index_key opts.pane bid)
+                    with
+                    | Some (el, _)
+                      when Js.to_bool (Js.Unsafe.get el (Js.string "isConnected"))
+                      ->
+                        ignore
+                          (patch_block_row_in_place st dispatch opts ~block_id:bid)
+                    | _ -> ())
+                !row_set;
+            !ok
 
 let render_tree (st : State.t) dispatch (opts : pane_opts) root_ids =
   clear_node_index_for_pane opts.pane;
   let container = div ~cls:"outliner-tree" () in
+  set_pane_tree_el opts.pane container;
   let active_roots, snoozed_roots, archived_roots =
     Doc.partition_children ~now_ms:(now_ms ()) st.doc root_ids
   in

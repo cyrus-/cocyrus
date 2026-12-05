@@ -895,14 +895,49 @@ let test_streaks () =
   let s_still = Option.get (Streak.stats_for_block doc ~as_of:nov20 done_blk) in
   Alcotest.(check int) "unrelated edit preserves streak 4" 4 s_still.current;
 
-  (* Unchecking today via incremental cache drops streak back 4 -> 3 *)
+  (* Unchecking today via general Streak.reconcile drops streak back 4 -> 3 *)
   let prev_doc3 = doc in
-  let doc = Ops.toggle_todo ~now prev_doc3 today_bid in
-  Streak.note_block_change ~prev_doc:prev_doc3 ~next_doc:doc ~block_id:today_bid;
+  let doc, dirty3 =
+    Doc.track_mutations (fun () -> Ops.toggle_todo ~now prev_doc3 today_bid)
+  in
+  Alcotest.(check bool) "track_mutations recorded today_bid" true
+    (List.mem today_bid dirty3.dirty_blocks && not dirty3.dirty_overflow);
+  Doc.reconcile_caches ~prev_doc:prev_doc3 ~next_doc:doc ~dirty:dirty3;
+  Streak.reconcile ~prev_doc:prev_doc3 ~next_doc:doc ~dirty:dirty3;
   let undone_blk = Option.get (Doc.get_block doc today_bid) in
   let s_undone = Option.get (Streak.stats_for_block doc ~as_of:nov20 undone_blk) in
   Alcotest.(check int) "unchecking reverts streak to 3" 3 s_undone.current;
-  Alcotest.(check bool) "done_today is false after uncheck" false s_undone.done_today
+  Alcotest.(check bool) "done_today is false after uncheck" false s_undone.done_today;
+
+  (* Incremental parent_index stays exact across split -> indent -> outdent -> backspace *)
+  let p_nov20 = Id.daily_page_id "2026-11-20" in
+  let (doc, split_f), dirty_split =
+    Doc.track_mutations (fun () ->
+        Ops.split_block_explicit ~now ~at_start:false doc ~block_id:untracked_bid
+          ~before_content:"TODO random errand edited" ~after_content:"child")
+  in
+  let split_id = (Option.get split_f).block_id in
+  Alcotest.(check bool) "split tracked new block & page" true
+    (List.mem split_id dirty_split.dirty_blocks && List.mem p_nov20 dirty_split.dirty_pages);
+  Alcotest.(check bool) "parent_index after split" true
+    (Doc.find_parent doc split_id = Some (Doc.Page_root p_nov20));
+  let doc, _ = Doc.track_mutations (fun () -> Ops.indent_block ~now doc split_id) in
+  Alcotest.(check bool) "parent_index after indent" true
+    (Doc.find_parent doc split_id = Some (Doc.Block_parent untracked_bid));
+  let doc, _ = Doc.track_mutations (fun () -> Ops.outdent_block ~now doc split_id) in
+  Alcotest.(check bool) "parent_index after outdent" true
+    (Doc.find_parent doc split_id = Some (Doc.Page_root p_nov20));
+  let (doc, _), dirty_bs =
+    Doc.track_mutations (fun () ->
+        Ops.backspace_at_start ~now doc ~page_id:p_nov20 ~zoom_block_id:None
+          ~block_id:split_id)
+  in
+  Alcotest.(check bool) "backspace tracked deleted & merged blocks" true
+    (List.mem split_id dirty_bs.dirty_blocks
+    && List.mem untracked_bid dirty_bs.dirty_blocks
+    && not dirty_bs.dirty_overflow);
+  Alcotest.(check bool) "parent_index removes deleted block" true
+    (Option.is_none (Doc.find_parent doc split_id))
 
 let () =
   Alcotest.run "cocyrus_core"

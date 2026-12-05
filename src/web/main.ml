@@ -7,6 +7,22 @@ open Dom_util
 let toast_timer : Dom_html.timeout_id option ref = ref None
 let opposite_pane_timer : Dom_html.timeout_id option ref = ref None
 
+type dispatch_snapshot = {
+  prev_doc : Doc.t;
+  prev_focus : State.focus_state option;
+  prev_had_sel : bool;
+  prev_main_view : State.main_view;
+  prev_right_tab : Doc.page_id;
+  prev_right_open : bool;
+  prev_left_open : bool;
+  prev_theme : [ `Light | `Dark ];
+  prev_overlays : bool * bool * bool * bool * bool;
+  prev_expanded_archives : Doc.StringSet.t;
+  prev_expanded_snoozed : Doc.StringSet.t;
+}
+
+let active_dispatch_snap : dispatch_snapshot option ref = ref None
+
 let apply_theme (theme : [ `Light | `Dark ]) =
   let root = doc##.documentElement in
   set_attr root "data-theme"
@@ -687,106 +703,168 @@ let boot () =
                 render_modals ()))
            (Js.number_of_float 2600.0))
 
-  and save_and_render () =
-    Storage.save_doc st.doc;
-    render_all ()
+  and sync_undo_redo_btns () =
+    (match Js.Opt.to_option (doc##getElementById (Js.string "topbar-undo-btn")) with
+    | Some el ->
+        if st.undo_stack = [] then el##.classList##add (Js.string "is-disabled")
+        else el##.classList##remove (Js.string "is-disabled")
+    | None -> ());
+    match Js.Opt.to_option (doc##getElementById (Js.string "topbar-redo-btn")) with
+    | Some el ->
+        if st.redo_stack = [] then el##.classList##add (Js.string "is-disabled")
+        else el##.classList##remove (Js.string "is-disabled")
+    | None -> ()
 
-  and finish_split_fast ~prev_doc ~pane ~embed_host ~orig_id ~new_id_opt
-      ~prev_content ~was_query () =
-    match new_id_opt with
-    | None -> save_and_render ()
-    | Some new_id ->
-        Streak.note_block_insert ~prev_doc ~next_doc:st.doc ~orig_id ~new_id;
-        let page_ids, parent_block_ids =
-          match Doc.find_parent st.doc new_id with
-          | Some (Doc.Page_root pid) -> ([ pid ], [])
-          | Some (Doc.Block_parent pbid) -> ([], [ pbid ])
-          | None -> ([], [])
-        in
-        let block_ids = orig_id :: new_id :: parent_block_ids in
-        let patched_dom =
-          if Option.is_some embed_host || was_query then false
-          else
-            match pane_opts_for pane with
-            | None -> false
-            | Some opts ->
-                st.is_rendering <- true;
-                Fun.protect
-                  ~finally:(fun () -> st.is_rendering <- false)
-                  (fun () ->
-                    Outliner_view.patch_split_in_place st dispatch opts
-                      ~orig_id ~new_id)
-        in
-        if patched_dom then (
-          let opp_pane =
-            match pane with
-            | State.Main_pane -> State.Right_pane
-            | State.Right_pane -> State.Main_pane
+  and pane_query_membership_changed ~now ~prev_doc ~next_doc
+      ~(dirty_blocks : Doc.block_id list) (p : State.pane_id) =
+    match Outliner_view.pane_queries p with
+    | [] -> false
+    | qs ->
+        List.exists
+          (fun (ctx_date, q) ->
+            List.exists
+              (fun bid ->
+                Query.block_matches_query ~now_ms:now prev_doc
+                  ~context_date:ctx_date q bid
+                <> Query.block_matches_query ~now_ms:now next_doc
+                     ~context_date:ctx_date q bid)
+              dirty_blocks)
+          qs
+
+  (* General incremental render + post-paint Automerge commit used uniformly by
+     ALL outliner operations (Enter, Backspace, Tab, Shift+Tab, Delete, Toggle,
+     Collapse, Archive, Snooze, Move, etc.):
+     1. Reconciles Doc & Streak caches in O(k).
+     2. Patches ONLY affected rows/subtrees in affected pane(s) via
+        Outliner_view.patch_dirty_pane (never rebuilding Topbar, Sidebar, or
+        unaffected panes unless view/layout/page metadata changed!).
+     3. Schedules targeted O(1) Automerge persistence right AFTER paint! *)
+  and save_and_render () =
+    let now = now_ms () in
+    let raw_dirty = Doc.snapshot_current_dirty () in
+    let effective_overflow, snap_opt =
+      match !active_dispatch_snap with
+      | None -> (true, None)
+      | Some s ->
+          let ov =
+            raw_dirty.dirty_overflow
+            || (s.prev_doc != st.doc && raw_dirty.dirty_pages = []
+               && raw_dirty.dirty_blocks = [])
           in
-          let opp_visible =
-            match opp_pane with
-            | State.Right_pane -> st.right_open
-            | State.Main_pane -> true
+          (ov, Some s)
+    in
+    let dirty = { raw_dirty with dirty_overflow = effective_overflow } in
+    (match snap_opt with
+    | Some s ->
+        Doc.reconcile_caches ~prev_doc:s.prev_doc ~next_doc:st.doc ~dirty;
+        Streak.reconcile ~prev_doc:s.prev_doc ~next_doc:st.doc ~dirty
+    | None -> ());
+    let cur_overlays =
+      ( st.cmd_palette_open,
+        st.shortcuts_open,
+        Option.is_some st.snooze_picker,
+        Option.is_some st.lightbox_image,
+        Option.is_some st.streak_modal )
+    in
+    let can_patch =
+      match snap_opt with
+      | None -> false
+      | Some s ->
+          (not effective_overflow) && (not st.is_loading)
+          && st.main_view = s.prev_main_view
+          && st.right_active_tab = s.prev_right_tab
+          && st.right_open = s.prev_right_open
+          && st.left_open = s.prev_left_open
+          && st.theme = s.prev_theme
+          && st.expanded_archives == s.prev_expanded_archives
+          && st.expanded_snoozed == s.prev_expanded_snoozed
+          && (not s.prev_had_sel)
+          && Option.is_none st.selection
+          && s.prev_doc.settings == st.doc.settings
+          && s.prev_doc.pomo == st.doc.pomo
+          && not
+               (List.exists
+                  (fun pid ->
+                    match
+                      (Doc.get_page s.prev_doc pid, Doc.get_page st.doc pid)
+                    with
+                    | Some p1, Some p2 ->
+                        p1.title <> p2.title || p1.pinned <> p2.pinned
+                        || p1.kind <> p2.kind
+                    | _ -> true)
+                  dirty.dirty_pages)
+    in
+    if can_patch then (
+      let s = Option.get snap_opt in
+      let update_pane (p : State.pane_id) =
+        let is_vis =
+          match p with
+          | State.Main_pane -> true
+          | State.Right_pane -> st.right_open
+        in
+        if is_vis then (
+          let rerender_this_pane () =
+            match p with
+            | State.Main_pane -> render_main_slot ()
+            | State.Right_pane -> if st.right_open then render_right_slot ()
           in
-          if opp_visible then (
-            let orig_now =
-              match Doc.get_block st.doc orig_id with
-              | Some b -> b.content
-              | None -> ""
-            in
-            let new_now =
-              match Doc.get_block st.doc new_id with
-              | Some b -> b.content
-              | None -> ""
-            in
-            let opp_has_orig = Outliner_view.pane_has_block opp_pane orig_id in
-            let opp_has_queries = Outliner_view.pane_has_queries opp_pane in
-            let new_matches_query =
-              opp_has_queries
-              && (Syntax.has_tag ~tag:"today" new_now
-                 || Syntax.extract_page_links new_now <> []
-                 || Syntax.has_tag ~tag:"today" prev_content
-                    <> Syntax.has_tag ~tag:"today" orig_now
-                 || Syntax.extract_page_links prev_content
-                    <> Syntax.extract_page_links orig_now)
-            in
-            if new_matches_query then (
-              st.is_rendering <- true;
-              Fun.protect
-                ~finally:(fun () -> st.is_rendering <- false)
-                (fun () ->
-                  match opp_pane with
-                  | State.Right_pane ->
-                      if st.right_open then render_right_slot ()
-                  | State.Main_pane -> render_main_slot ()))
-            else if opp_has_orig then (
-              st.is_rendering <- true;
-              Fun.protect
-                ~finally:(fun () -> st.is_rendering <- false)
-                (fun () ->
-                  match pane_opts_for opp_pane with
-                  | Some o ->
-                      ignore
-                        (Outliner_view.patch_block_in_pane st dispatch o
-                           ~block_id:orig_id)
-                  | None -> ())));
-          if Outliner_view.is_touch_or_narrow () then render_floating ()
+          match pane_opts_for p with
+          | None -> rerender_this_pane ()
+          | Some opts ->
+              let q_changed =
+                pane_query_membership_changed ~now ~prev_doc:s.prev_doc
+                  ~next_doc:st.doc ~dirty_blocks:dirty.dirty_blocks p
+              in
+              if q_changed then rerender_this_pane ()
+              else
+                let focus_in_p =
+                  (match s.prev_focus with
+                  | Some f -> f.pane = p
+                  | None -> false)
+                  ||
+                  match st.focused with Some f -> f.pane = p | None -> false
+                in
+                let page_in_p = List.mem opts.page_id dirty.dirty_pages in
+                let block_in_p =
+                  List.exists
+                    (fun bid ->
+                      Outliner_view.pane_has_block p bid
+                      || Doc.find_page_of_block s.prev_doc bid = Some opts.page_id
+                      || Doc.find_page_of_block st.doc bid = Some opts.page_id)
+                    dirty.dirty_blocks
+                in
+                if focus_in_p || page_in_p || block_in_p then (
+                  let patched =
+                    Outliner_view.patch_dirty_pane st dispatch opts
+                      ~prev_doc:s.prev_doc ~prev_focus:s.prev_focus ~dirty
+                  in
+                  if patched then
+                    (* Also patch any embedded occurrences of dirty blocks in [p] *)
+                    List.iter
+                      (fun bid ->
+                        ignore
+                          (Outliner_view.patch_embedded_for_block st dispatch opts
+                             ~block_id:bid))
+                      dirty.dirty_blocks
+                  else rerender_this_pane ()))
+      in
+      st.is_rendering <- true;
+      Fun.protect
+        ~finally:(fun () -> st.is_rendering <- false)
+        (fun () ->
+          update_pane State.Main_pane;
+          update_pane State.Right_pane;
+          if cur_overlays <> s.prev_overlays then render_modals ();
+          if
+            Option.is_some st.slash_menu || Option.is_some st.link_menu
+            || Outliner_view.is_touch_or_narrow ()
+          then render_floating ()
           else if floating_slot##.childNodes##.length > 0 then
             clear_children floating_slot;
-          Outliner_view.restore_focus st;
-          (match
-             Js.Opt.to_option (doc##getElementById (Js.string "topbar-undo-btn"))
-           with
-          | Some el -> el##.classList##remove (Js.string "is-disabled")
-          | None -> ());
-          if page_ids <> [] || parent_block_ids <> [] then
-            Storage.save_doc_targeted_async ~page_ids ~block_ids st.doc
-          else Storage.save_doc st.doc)
-        else (
-          render_all ();
-          if page_ids <> [] || parent_block_ids <> [] then
-            Storage.save_doc_targeted_async ~page_ids ~block_ids st.doc
-          else Storage.save_doc st.doc)
+          sync_undo_redo_btns ();
+          Outliner_view.restore_focus st))
+    else render_all ();
+    Storage.save_doc_with_dirty_async ~dirty st.doc
 
   and refresh_running_remaining ~now () =
     if st.pomo.running then
@@ -845,6 +923,37 @@ let boot () =
         show_toast "Break complete — ready for next focus session!"
 
   and dispatch (action : State.action) =
+    let prev_snap = !active_dispatch_snap in
+    let snap =
+      {
+        prev_doc = st.doc;
+        prev_focus = st.focused;
+        prev_had_sel = Option.is_some st.selection;
+        prev_main_view = st.main_view;
+        prev_right_tab = st.right_active_tab;
+        prev_right_open = st.right_open;
+        prev_left_open = st.left_open;
+        prev_theme = st.theme;
+        prev_overlays =
+          ( st.cmd_palette_open,
+            st.shortcuts_open,
+            Option.is_some st.snooze_picker,
+            Option.is_some st.lightbox_image,
+            Option.is_some st.streak_modal );
+        prev_expanded_archives = st.expanded_archives;
+        prev_expanded_snoozed = st.expanded_snoozed;
+      }
+    in
+    active_dispatch_snap := Some snap;
+    Fun.protect
+      ~finally:(fun () -> active_dispatch_snap := prev_snap)
+      (fun () ->
+        let (), _ =
+          Doc.track_mutations (fun () -> dispatch_inner action)
+        in
+        ())
+
+  and dispatch_inner (action : State.action) =
     let now = now_ms () in
     let maybe_close_mobile_rail ?(close_right = true) () =
       if win##.innerWidth <= 920 && st.left_open then st.left_open <- false;
@@ -1016,7 +1125,15 @@ let boot () =
           st.last_edit_ts <- now;
           let prev_doc = st.doc in
           let next_doc = Ops.update_block_content ~now prev_doc block_id content in
-          Streak.note_block_change ~prev_doc ~next_doc ~block_id;
+          let live_dirty =
+            {
+              Doc.dirty_pages = [];
+              dirty_blocks = [ block_id ];
+              dirty_overflow = false;
+            }
+          in
+          Doc.reconcile_caches ~prev_doc ~next_doc ~dirty:live_dirty;
+          Streak.reconcile ~prev_doc ~next_doc ~dirty:live_dirty;
           st.doc <- next_doc;
           sync_pomo_duration_if_changed st ~block_id ~old_content:prev_content
             ~new_content:content;
@@ -1033,16 +1150,9 @@ let boot () =
           in
           if opp_visible then (
             let opp_has_blk = Outliner_view.pane_has_block opp_pane block_id in
-            let opp_has_queries = Outliner_view.pane_has_queries opp_pane in
             let query_membership_changed =
-              opp_has_queries
-              && (Query.is_query_block prev_content <> Query.is_query_block content
-                 || Syntax.has_tag ~tag:"today" prev_content
-                    <> Syntax.has_tag ~tag:"today" content
-                 || Syntax.extract_page_links prev_content
-                    <> Syntax.extract_page_links content
-                 || (Syntax.parse_block_meta prev_content).todo
-                    <> (Syntax.parse_block_meta content).todo)
+              pane_query_membership_changed ~now ~prev_doc ~next_doc
+                ~dirty_blocks:[ block_id ] opp_pane
             in
             if opp_has_blk || query_membership_changed then (
               (match !opposite_pane_timer with
@@ -1089,96 +1199,73 @@ let boot () =
         save_and_render ()
     | State.Split_block { pane; embed_host; block_id; caret_pos } ->
         State.push_undo st;
-        let prev_doc = st.doc in
         let cur_mode =
           match st.focused with Some f -> f.mode | None -> State.Raw
         in
-        let prev_content =
-          match Doc.get_block prev_doc block_id with
-          | Some b -> b.content
-          | None -> ""
+        let was_query =
+          match Doc.get_block st.doc block_id with
+          | Some b -> Query.is_query_block b.content
+          | None -> false
         in
-        let was_query = Query.is_query_block prev_content in
         let ensure_query = ensure_query_fn st ~embed_host ~block_id in
         let doc, focus =
-          Ops.split_block_in_query ~now ~ensure_query prev_doc ~block_id ~caret_pos
+          Ops.split_block_in_query ~now ~ensure_query st.doc ~block_id ~caret_pos
         in
         st.doc <- doc;
         st.slash_menu <- None;
         st.link_menu <- None;
-        let new_id_opt =
-          match focus with
-          | Some f ->
-              let next_mode =
-                if was_query && f.block_id <> block_id then State.Wysiwyg
-                else cur_mode
-              in
-              let next_caret =
-                if next_mode = State.Wysiwyg then `Start
-                else (f.caret :> State.caret_pos)
-              in
-              st.focused <-
-                Some
-                  {
-                    pane;
-                    embed_host;
-                    block_id = f.block_id;
-                    mode = next_mode;
-                    caret = next_caret;
-                  };
-              Some f.block_id
-          | None -> None
-        in
+        (match focus with
+        | Some f ->
+            let next_mode =
+              if was_query && f.block_id <> block_id then State.Wysiwyg
+              else cur_mode
+            in
+            let next_caret =
+              if next_mode = State.Wysiwyg then `Start
+              else (f.caret :> State.caret_pos)
+            in
+            st.focused <-
+              Some
+                {
+                  pane;
+                  embed_host;
+                  block_id = f.block_id;
+                  mode = next_mode;
+                  caret = next_caret;
+                }
+        | None -> ());
         st.needs_undo_checkpoint <- true;
-        finish_split_fast ~prev_doc ~pane ~embed_host ~orig_id:block_id
-          ~new_id_opt ~prev_content ~was_query ()
+        save_and_render ()
     | State.Split_block_explicit
         { pane; embed_host; block_id; at_start; before_content; after_content } ->
         State.push_undo st;
-        let prev_doc = st.doc in
-        let prev_content =
-          match Doc.get_block prev_doc block_id with
-          | Some b -> b.content
-          | None -> ""
-        in
-        let was_query = Query.is_query_block prev_content in
         let ensure_query = ensure_query_fn st ~embed_host ~block_id in
         let doc, focus =
-          Ops.split_block_explicit ~now ~ensure_query ~at_start prev_doc ~block_id
+          Ops.split_block_explicit ~now ~ensure_query ~at_start st.doc ~block_id
             ~before_content ~after_content
         in
         st.doc <- doc;
         st.slash_menu <- None;
         st.link_menu <- None;
-        let new_id_opt =
-          match focus with
-          | Some f ->
-              (* In WYSIWYG mode, TODO/#today are rendered as checkbox/hidden meta so body starts at 0 *)
-              st.focused <-
-                Some
-                  {
-                    pane;
-                    embed_host;
-                    block_id = f.block_id;
-                    mode = State.Wysiwyg;
-                    caret = `Start;
-                  };
-              Some f.block_id
-          | None -> None
-        in
+        (match focus with
+        | Some f ->
+            (* In WYSIWYG mode, TODO/#today are rendered as checkbox/hidden meta so body starts at 0 *)
+            st.focused <-
+              Some
+                {
+                  pane;
+                  embed_host;
+                  block_id = f.block_id;
+                  mode = State.Wysiwyg;
+                  caret = `Start;
+                }
+        | None -> ());
         st.needs_undo_checkpoint <- true;
-        finish_split_fast ~prev_doc ~pane ~embed_host ~orig_id:block_id
-          ~new_id_opt ~prev_content ~was_query ()
+        save_and_render ()
     | State.Insert_or_focus_after_block { pane; block_id } ->
         State.push_undo st;
-        let prev_doc = st.doc in
-        let prev_content =
-          match Doc.get_block prev_doc block_id with
-          | Some b -> b.content
-          | None -> ""
-        in
         let doc, target_opt =
-          Ops.insert_or_focus_after_block ~now prev_doc block_id
+          Ops.insert_or_focus_after_block ~now st.doc block_id
         in
         st.doc <- doc;
         st.selection <- None;
@@ -1197,8 +1284,7 @@ let boot () =
                 }
         | None -> ());
         st.needs_undo_checkpoint <- true;
-        finish_split_fast ~prev_doc ~pane ~embed_host:None ~orig_id:block_id
-          ~new_id_opt:target_opt ~prev_content ~was_query:false ()
+        save_and_render ()
     | State.Backspace_start { pane; embed_host; page_id; zoom; block_id } ->
         State.push_undo st;
         let cur_mode =

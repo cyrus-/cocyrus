@@ -244,6 +244,114 @@ let note_block_insert ~(prev_doc : Doc.t) ~(next_doc : Doc.t)
       | _ -> ())
   | _ -> ()
 
+(* General O(k) streak cache reconciliation for ANY tracked mutation (Enter,
+   Backspace, Indent, Outdent, Toggle_todo, Archive, Snooze, Delete, etc.):
+   carries the streak index forward whenever no touched block altered #streak
+   tags or DONE completions, and incrementally patches single-block DONE toggles. *)
+let reconcile ~(prev_doc : Doc.t) ~(next_doc : Doc.t) ~(dirty : Doc.dirty_set) :
+    unit =
+  if prev_doc == next_doc || dirty.dirty_overflow then ()
+  else
+    match !index_cache with
+    | Some (d, idx) when d == prev_doc ->
+        let pages_changed_kind =
+          List.exists
+            (fun pid ->
+              match (Doc.get_page prev_doc pid, Doc.get_page next_doc pid) with
+              | Some p1, Some p2 -> p1.kind <> p2.kind
+              | _ -> true)
+            dirty.dirty_pages
+        in
+        if not pages_changed_kind then (
+          (* Fast check: did any dirty block touch #streak or a tracked DONE item? *)
+          let changed_tracked = ref [] in
+          let needs_rebuild = ref false in
+          List.iter
+            (fun bid ->
+              if not !needs_rebuild then
+                match (Doc.get_block prev_doc bid, Doc.get_block next_doc bid) with
+                | Some pb, Some nb ->
+                    let p_done = is_done_content pb.content in
+                    let n_done = is_done_content nb.content in
+                    let p_tag = Syntax.has_tag ~tag:"streak" pb.content in
+                    let n_tag = Syntax.has_tag ~tag:"streak" nb.content in
+                    if p_tag <> n_tag then needs_rebuild := true
+                    else if p_done || n_done || p_tag then (
+                      let pk = canonical_key pb.content in
+                      let nk = canonical_key nb.content in
+                      if p_done = n_done && pk = nk then ()
+                      else if
+                        (not p_tag)
+                        && (pk = "" || not (Doc.StringSet.mem pk idx.tracked_keys))
+                        && (nk = "" || not (Doc.StringSet.mem nk idx.tracked_keys))
+                      then ()
+                      else if pk = nk && nk <> "" && Doc.StringSet.mem nk idx.tracked_keys
+                      then changed_tracked := (bid, nk, n_done) :: !changed_tracked
+                      else needs_rebuild := true)
+                | Some pb, None ->
+                    let p_done = is_done_content pb.content in
+                    let p_tag = Syntax.has_tag ~tag:"streak" pb.content in
+                    if p_tag then needs_rebuild := true
+                    else if p_done then (
+                      let pk = canonical_key pb.content in
+                      if pk <> "" && Doc.StringSet.mem pk idx.tracked_keys then
+                        needs_rebuild := true)
+                | None, Some nb ->
+                    let n_done = is_done_content nb.content in
+                    let n_tag = Syntax.has_tag ~tag:"streak" nb.content in
+                    if n_tag then needs_rebuild := true
+                    else if n_done then (
+                      let nk = canonical_key nb.content in
+                      if nk <> "" && Doc.StringSet.mem nk idx.tracked_keys then
+                        needs_rebuild := true)
+                | None, None -> ())
+            dirty.dirty_blocks;
+          if not !needs_rebuild then (
+            match !changed_tracked with
+            | [] ->
+                index_cache := Some (next_doc, idx);
+                (match !stats_cache with
+                | Some (sd, iso, t) when sd == prev_doc ->
+                    stats_cache := Some (next_doc, iso, t)
+                | _ -> ())
+            | [ (bid, key, n_done) ] -> (
+                match
+                  Option.bind
+                    (Doc.find_page_of_block next_doc bid)
+                    (Doc.get_page next_doc)
+                with
+                | Some { Doc.kind = Doc.Daily iso; children; _ } ->
+                    let still_done =
+                      n_done
+                      || List.exists
+                           (fun b ->
+                             match Doc.get_block next_doc b with
+                             | Some blk ->
+                                 is_done_content blk.content
+                                 && canonical_key blk.content = key
+                             | None -> false)
+                           (Doc.subtree_ids next_doc children)
+                    in
+                    let done_by_key =
+                      if still_done then add_done idx.done_by_key key iso
+                      else remove_done idx.done_by_key key iso
+                    in
+                    index_cache := Some (next_doc, { idx with done_by_key });
+                    (match !stats_cache with
+                    | Some (sd, s_iso, t) when sd == prev_doc ->
+                        Hashtbl.remove t key;
+                        stats_cache := Some (next_doc, s_iso, t)
+                    | _ -> ())
+                | Some _ ->
+                    index_cache := Some (next_doc, idx);
+                    (match !stats_cache with
+                    | Some (sd, s_iso, t) when sd == prev_doc ->
+                        stats_cache := Some (next_doc, s_iso, t)
+                    | _ -> ())
+                | None -> ())
+            | _ -> ()))
+    | _ -> ()
+
 let is_block_tracked (doc : Doc.t) (blk : Doc.block) : bool =
   let meta = Syntax.parse_block_meta blk.content in
   if meta.heading > 0 || Option.is_none meta.todo then false

@@ -28,18 +28,55 @@ let list_insert_at idx x xs =
 
 let list_remove x xs = List.filter (fun y -> y <> x) xs
 
+let put_block doc (blk : block) =
+  Doc.record_dirty_block blk.id;
+  let next_doc = { doc with blocks = StringMap.add blk.id blk doc.blocks } in
+  (match get_block doc blk.id with
+  | Some prev_b when prev_b.children == blk.children ->
+      Doc.carry_parent_index ~prev_doc:doc ~next_doc ()
+  | _ ->
+      let add_links =
+        List.map (fun cid -> (cid, Block_parent blk.id)) blk.children
+      in
+      Doc.carry_parent_index ~prev_doc:doc ~next_doc ~add_links ());
+  next_doc
+
+let put_page doc (page : page) =
+  Doc.record_dirty_page page.id;
+  let next_doc = { doc with pages = StringMap.add page.id page doc.pages } in
+  (match get_page doc page.id with
+  | Some prev_p when prev_p.children == page.children ->
+      Doc.carry_parent_index ~prev_doc:doc ~next_doc ()
+  | _ ->
+      let add_links =
+        List.map (fun cid -> (cid, Page_root page.id)) page.children
+      in
+      Doc.carry_parent_index ~prev_doc:doc ~next_doc ~add_links ());
+  next_doc
+
+let remove_blocks doc (ids : block_id list) =
+  match ids with
+  | [] -> doc
+  | _ ->
+      List.iter Doc.record_dirty_block ids;
+      let next_doc =
+        List.fold_left
+          (fun d bid -> { d with blocks = StringMap.remove bid d.blocks })
+          doc ids
+      in
+      Doc.carry_parent_index ~prev_doc:doc ~next_doc ~remove_ids:ids ();
+      next_doc
+
 let list_replace_children doc parent new_children =
   match parent with
   | Page_root pid -> (
       match get_page doc pid with
       | None -> doc
-      | Some p ->
-          { doc with pages = StringMap.add pid { p with children = new_children } doc.pages })
+      | Some p -> put_page doc { p with children = new_children })
   | Block_parent bid -> (
       match get_block doc bid with
       | None -> doc
-      | Some b ->
-          { doc with blocks = StringMap.add bid { b with children = new_children } doc.blocks })
+      | Some b -> put_block doc { b with children = new_children })
 
 let get_children doc = function
   | Page_root pid -> (
@@ -85,17 +122,6 @@ let make_block ~now ?(id = Id.fresh ()) ?(collapsed = false) ?(archived = false)
     created_at = now;
     updated_at = now;
   }
-
-let put_block doc (blk : block) =
-  let next_doc = { doc with blocks = StringMap.add blk.id blk doc.blocks } in
-  (match get_block doc blk.id with
-  | Some prev_b when prev_b.children == blk.children ->
-      Doc.carry_parent_index ~prev_doc:doc ~next_doc ()
-  | _ -> ());
-  next_doc
-
-let put_page doc (page : page) =
-  { doc with pages = StringMap.add page.id page doc.pages }
 
 (* Ensure a named page exists; create with one empty block if missing *)
 let ensure_page ~now ?(kind = Normal) ?(pinned = false) doc title =
@@ -165,14 +191,11 @@ let apply_template ~now doc ~template_id ~target_page_id =
       in
       let doc, final_children =
         if is_trivially_empty then
-          let doc =
-            List.fold_left
-              (fun d bid -> { d with blocks = StringMap.remove bid d.blocks })
-              doc target.children
-          in
+          let doc = remove_blocks doc target.children in
           (doc, cloned_ids)
         else (doc, target.children @ cloned_ids)
       in
+      Doc.record_dirty_overflow ();
       let doc = put_page doc { target with children = final_children } in
       (doc, List.nth_opt cloned_ids 0)
   | _ -> (doc, None)
@@ -304,7 +327,12 @@ let wake_expired_snoozes ~now doc =
         | _ -> b)
       doc.blocks
   in
-  if !woke = 0 then (doc, 0) else ({ doc with blocks }, !woke)
+  if !woke = 0 then (doc, 0)
+  else (
+    Doc.record_dirty_overflow ();
+    let next_doc = { doc with blocks } in
+    Doc.carry_parent_index ~prev_doc:doc ~next_doc ();
+    (next_doc, !woke))
 
 let toggle_todo ~now doc block_id =
   match get_block doc block_id with
@@ -435,7 +463,11 @@ let rename_page doc page_id new_title =
     | None -> doc
     | Some p -> put_page doc { p with title = new_title }
 
-let update_settings doc settings = { doc with settings }
+let update_settings doc settings =
+  Doc.record_dirty_overflow ();
+  let next_doc = { doc with settings } in
+  Doc.carry_parent_index ~prev_doc:doc ~next_doc ();
+  next_doc
 
 (* Delete a block and all its descendants. If deleting leaves a page with 0
    blocks, inserts a fresh empty block so the page stays editable. *)
@@ -447,11 +479,7 @@ let delete_block ~now doc block_id =
       let idx = Option.value (list_index_of block_id siblings) ~default:0 in
       let remaining = list_remove block_id siblings in
       let to_delete = subtree_ids doc [ block_id ] in
-      let doc =
-        List.fold_left
-          (fun d bid -> { d with blocks = StringMap.remove bid d.blocks })
-          doc to_delete
-      in
+      let doc = remove_blocks doc to_delete in
       let doc = list_replace_children doc parent remaining in
       (* Ensure page root always has at least one block *)
       match parent with
@@ -1005,7 +1033,6 @@ let expand_ancestors (doc : Doc.t) (block_id : Doc.block_id) : Doc.t * bool =
         (fun (d, changed) aid ->
           match Doc.get_block d aid with
           | Some b when b.collapsed ->
-              ( { d with blocks = Doc.StringMap.add aid { b with collapsed = false } d.blocks },
-                true )
+              (put_block d { b with collapsed = false }, true)
           | _ -> (d, changed))
         (doc, false) ancs

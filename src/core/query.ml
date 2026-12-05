@@ -214,6 +214,43 @@ let matches_clause ~context_date (page : page) (ancestor_labels : string list)
            (Syntax.extract_page_links blk.content)
   | Text needle -> Doc.contains_ci ~needle blk.content
 
+(* O(depth) single-block membership test for a parsed query [q], used by the
+   incremental UI reconciler to tell in O(1) whether a mutated block actually
+   enters or leaves a live query embed in the opposite pane. *)
+let block_matches_query ?(now_ms = 0.0) (doc : Doc.t) ~(context_date : Date.t)
+    (q : t) (bid : Doc.block_id) : bool =
+  match (Doc.get_block doc bid, Doc.find_lineage doc bid) with
+  | Some blk, Some (pid, anc_ids) -> (
+      if Doc.is_block_hidden ~now_ms blk || is_query_block blk.content then
+        false
+      else
+        match Doc.get_page doc pid with
+        | None | Some { kind = Doc.Template; _ } -> false
+        | Some page ->
+            let anc_hidden =
+              List.exists
+                (fun aid ->
+                  match Doc.get_block doc aid with
+                  | Some ab -> Doc.is_block_hidden ~now_ms ab
+                  | None -> false)
+                anc_ids
+            in
+            if anc_hidden then false
+            else
+              let anc_labels =
+                List.filter_map
+                  (fun aid ->
+                    match Doc.get_block doc aid with
+                    | Some ab -> Some (Syntax.plain_label ab.content)
+                    | None -> None)
+                  anc_ids
+              in
+              q.clauses <> []
+              && List.for_all
+                   (matches_clause ~context_date page anc_labels blk)
+                   q.clauses)
+  | _ -> false
+
 (* Memoized per-doc query evaluation cache (keyed by physical equality on [doc] + 30s bucket)
    so repeated evaluations from nav slots, page stats, and query embeds are O(1) while
    still auto-waking expired snoozes promptly. *)

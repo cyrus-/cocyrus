@@ -199,6 +199,84 @@ let latest_daily_page doc =
     doc.pages None
   |> Option.map snd
 
+(* Scoped mutation tracking: Ops primitives automatically record touched
+   page/block IDs so the UI and Automerge sync get exact O(1) dirty sets
+   for EVERY outliner operation without per-action boilerplate. *)
+type dirty_set = {
+  dirty_pages : page_id list;
+  dirty_blocks : block_id list;
+  dirty_overflow : bool;
+}
+
+let empty_dirty = { dirty_pages = []; dirty_blocks = []; dirty_overflow = false }
+
+let active_dirty_frame :
+    (page_id list ref * block_id list ref * bool ref) option ref =
+  ref None
+
+let record_dirty_page pid =
+  match !active_dirty_frame with
+  | Some (ps, _, _) -> ps := pid :: !ps
+  | None -> ()
+
+let record_dirty_block bid =
+  match !active_dirty_frame with
+  | Some (_, bs, _) -> bs := bid :: !bs
+  | None -> ()
+
+let record_dirty_overflow () =
+  match !active_dirty_frame with
+  | Some (_, _, ov) -> ov := true
+  | None -> ()
+
+let dedup_strings xs =
+  match xs with
+  | [] | [ _ ] -> xs
+  | _ ->
+      let seen = Hashtbl.create (List.length xs) in
+      List.filter
+        (fun s ->
+          if Hashtbl.mem seen s then false
+          else (
+            Hashtbl.add seen s ();
+            true))
+        xs
+
+let snapshot_current_dirty () : dirty_set =
+  match !active_dirty_frame with
+  | None -> { dirty_pages = []; dirty_blocks = []; dirty_overflow = true }
+  | Some (ps, bs, ov) ->
+      {
+        dirty_pages = dedup_strings !ps;
+        dirty_blocks = dedup_strings !bs;
+        dirty_overflow = !ov;
+      }
+
+let track_mutations (f : unit -> 'a) : 'a * dirty_set =
+  let prev = !active_dirty_frame in
+  let ps = ref [] in
+  let bs = ref [] in
+  let ov = ref false in
+  active_dirty_frame := Some (ps, bs, ov);
+  Fun.protect
+    ~finally:(fun () -> active_dirty_frame := prev)
+    (fun () ->
+      let res = f () in
+      let dirty =
+        {
+          dirty_pages = dedup_strings !ps;
+          dirty_blocks = dedup_strings !bs;
+          dirty_overflow = !ov;
+        }
+      in
+      (match prev with
+      | Some (pps, pbs, pov) ->
+          pps := dirty.dirty_pages @ !pps;
+          pbs := dirty.dirty_blocks @ !pbs;
+          if dirty.dirty_overflow then pov := true
+      | None -> ());
+      (res, dirty))
+
 let daily_dates_cache : (t * StringSet.t) option ref = ref None
 
 let daily_dates_with_content doc =
@@ -542,6 +620,75 @@ let backlinks_cache : (t * page_id * backlink list) option ref = ref None
 
 (* Single-pass O(N) backlinks search, memoized by physical (doc, target_page_id)
    so caret moves & focus changes hit the cache in O(1)! *)
+(* O(1) incremental cache carry-forward for backlinks & daily_dates_with_content
+   after any tracked Ops mutation, avoiding 20k-block rescans on routine edits. *)
+let reconcile_caches ~(prev_doc : t) ~(next_doc : t) ~(dirty : dirty_set) : unit =
+  if prev_doc == next_doc || dirty.dirty_overflow then ()
+  else (
+    (* 1. Carry daily_dates_cache forward when no daily page changed emptiness *)
+    (match !daily_dates_cache with
+    | Some (d, res) when d == prev_doc ->
+        let check_daily_page pid acc =
+          match (get_page prev_doc pid, get_page next_doc pid) with
+          | _, Some ({ kind = Daily iso; children; _ }) ->
+              let non_empty =
+                List.exists
+                  (fun bid ->
+                    match get_block next_doc bid with
+                    | Some b -> String.trim b.content <> "" || b.children <> []
+                    | None -> false)
+                  children
+              in
+              if non_empty then StringSet.add iso acc else StringSet.remove iso acc
+          | Some ({ kind = Daily iso; _ }), None -> StringSet.remove iso acc
+          | _ -> acc
+        in
+        let next_res =
+          List.fold_left (fun acc pid -> check_daily_page pid acc) res dirty.dirty_pages
+        in
+        let block_emptiness_flipped =
+          List.exists
+            (fun bid ->
+              let is_empty = function
+                | None -> true
+                | Some b -> String.trim b.content = "" && b.children = []
+              in
+              is_empty (get_block prev_doc bid) <> is_empty (get_block next_doc bid))
+            dirty.dirty_blocks
+        in
+        if not block_emptiness_flipped then
+          daily_dates_cache := Some (next_doc, next_res)
+    | _ -> ());
+    (* 2. Carry backlinks_cache forward when no dirty block added/removed/changed
+          a [[link]] or #tag or altered a page title *)
+    match !backlinks_cache with
+    | Some (d, pid, res) when d == prev_doc ->
+        let page_title_changed =
+          List.exists
+            (fun dpid ->
+              match (get_page prev_doc dpid, get_page next_doc dpid) with
+              | Some p1, Some p2 -> p1.title <> p2.title
+              | _ -> true)
+            dirty.dirty_pages
+        in
+        let has_link_char s = String.contains s '[' || String.contains s '#' in
+        let link_changed =
+          page_title_changed
+          || List.exists
+               (fun bid ->
+                 match (get_block prev_doc bid, get_block next_doc bid) with
+                 | Some pb, Some nb ->
+                     if has_link_char pb.content || has_link_char nb.content then
+                       pb.content <> nb.content || pb.children != nb.children
+                     else false
+                 | Some pb, None -> has_link_char pb.content
+                 | None, Some nb -> has_link_char nb.content
+                 | None, None -> false)
+               dirty.dirty_blocks
+        in
+        if not link_changed then backlinks_cache := Some (next_doc, pid, res)
+    | _ -> ())
+
 let backlinks_for_page doc target_page_id =
   match !backlinks_cache with
   | Some (d, pid, res) when d == doc && pid = target_page_id -> res
