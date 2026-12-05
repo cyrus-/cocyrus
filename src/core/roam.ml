@@ -78,12 +78,14 @@ let json_int_field fields k =
   match List.assoc_opt k fields with
   | Some (`Int n) -> n
   | Some (`Float f) -> int_of_float f
+  | Some (`Intlit s) -> (try int_of_string s with Failure _ -> 0)
   | _ -> 0
 
 let json_float_field fields k default =
   match List.assoc_opt k fields with
   | Some (`Int n) -> float_of_int n
   | Some (`Float f) -> f
+  | Some (`Intlit s) -> (try float_of_string s with Failure _ -> default)
   | _ -> default
 
 let has_pomo_prop_in_fields fields =

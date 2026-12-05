@@ -628,6 +628,60 @@ let test_snooze () =
   Alcotest.(check (option (float 0.1))) "snoozed_until roundtrips" (Some wake_ts)
     rt_blk.snoozed_until;
 
+  (* 3b. Simulate 32-bit js_of_ocaml Yojson `Intlit decoding of JS JSON.stringify
+         epoch-ms integers (no decimal point, > 2^31-1)! *)
+  let intlit_block_json =
+    `Assoc
+      [
+        ("id", `String "b_intlit");
+        ("content", `String "TODO Check intlit #today");
+        ("children", `List []);
+        ("collapsed", `Bool false);
+        ("archived", `Bool false);
+        ("snoozed_until", `Intlit "1796562000000");
+        ("pomo_done", `Int 0);
+        ("created_at", `Intlit "1796500000000");
+        ("updated_at", `Intlit "1796500000123");
+      ]
+  in
+  let intlit_doc_json =
+    `Assoc
+      [
+        ("schema_version", `Int 1);
+        ("settings", Codec.json_of_settings Doc.default_settings);
+        ( "pomo",
+          `Assoc
+            [
+              ("active_block_id", `Null);
+              ("mode", `String "focus");
+              ("total_secs", `Int 1500);
+              ("remaining_secs", `Int 1500);
+              ("running", `Bool true);
+              ("started_at_ms", `Intlit "1796500000456");
+              ("block_remaining", `Assoc []);
+              ("session_id", `String "s1");
+              ("last_completed_session_id", `String "");
+              ("updated_at", `Intlit "1796500000456");
+            ] );
+        ("pages", `Assoc []);
+        ("blocks", `Assoc [ ("b_intlit", intlit_block_json) ]);
+      ]
+  in
+  let intlit_doc =
+    match Codec.of_json intlit_doc_json with
+    | Ok d -> d
+    | Error e -> Alcotest.fail ("Codec.of_json Intlit failed: " ^ e)
+  in
+  let ib = Option.get (Doc.get_block intlit_doc "b_intlit") in
+  Alcotest.(check (option (float 0.1))) "Intlit snoozed_until decoded"
+    (Some 1796562000000.0) ib.snoozed_until;
+  Alcotest.(check (float 0.1)) "Intlit created_at decoded"
+    1796500000000.0 ib.created_at;
+  Alcotest.(check (float 0.1)) "Intlit updated_at decoded"
+    1796500000123.0 ib.updated_at;
+  Alcotest.(check (float 0.1)) "Intlit pomo started_at_ms decoded"
+    1796500000456.0 intlit_doc.pomo.started_at_ms;
+
   (* 4. Automatically wakes once wall-clock passes wake_ts *)
   let after_wake = wake_ts +. 1000.0 in
   let res_after =

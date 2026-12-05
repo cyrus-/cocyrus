@@ -35,13 +35,22 @@ let bool_field obj key default =
   match List.assoc_opt key obj with Some (`Bool b) -> b | _ -> default
 
 let int_field obj key default =
-  match List.assoc_opt key obj with Some (`Int i) -> i | _ -> default
+  match List.assoc_opt key obj with
+  | Some (`Int i) -> i
+  | Some (`Float f) -> int_of_float f
+  | Some (`Intlit s) -> (try int_of_string s with Failure _ -> default)
+  | _ -> default
+
+let float_of_json_opt = function
+  | `Float f -> Some f
+  | `Int i -> Some (float_of_int i)
+  | `Intlit s -> (try Some (float_of_string s) with Failure _ -> None)
+  | _ -> None
 
 let float_field obj key default =
   match List.assoc_opt key obj with
-  | Some (`Float f) -> f
-  | Some (`Int i) -> float_of_int i
-  | _ -> default
+  | Some v -> Option.value (float_of_json_opt v) ~default
+  | None -> default
 
 let string_list_field obj key =
   match List.assoc_opt key obj with
@@ -63,9 +72,11 @@ let block_of_json = function
             archived = bool_field fields "archived" false;
             snoozed_until =
               (match List.assoc_opt "snoozed_until" fields with
-              | Some (`Float f) when f > 0.0 -> Some f
-              | Some (`Int i) when i > 0 -> Some (float_of_int i)
-              | _ -> None);
+              | Some v -> (
+                  match float_of_json_opt v with
+                  | Some f when f > 0.0 -> Some f
+                  | _ -> None)
+              | None -> None);
             pomo_done = int_field fields "pomo_done" 0;
             created_at = float_field fields "created_at" 0.0;
             updated_at = float_field fields "updated_at" 0.0;
