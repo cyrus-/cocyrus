@@ -758,6 +758,66 @@ let test_recurrence () =
       "TODO gym [3x a week]";
     ]
 
+let test_streaks () =
+  Id.set_deterministic_seed 202;
+  let now = 1700000000000.0 in
+  let d1 = Date.make ~year:2026 ~month:11 ~day:10 in
+  let doc = Seed.create_initial_doc ~today:d1 ~now in
+  (* Add #streak item to Daily Template *)
+  let tmpl_id = doc.settings.daily_template_id in
+  let doc, _ =
+    Ops.append_block_to_page ~now ~content:"TODO ^^**brush**^^ #streak" doc
+      ~page_id:tmpl_id ~zoom_block_id:None
+  in
+  let add_daily_item doc date content =
+    let doc, p = Ops.ensure_daily_page ~now doc date in
+    let doc, bid =
+      Ops.append_block_to_page ~now ~content doc ~page_id:p.id
+        ~zoom_block_id:None
+    in
+    (doc, bid)
+  in
+  (* Historical 5-day run: Nov 10..14 (without #streak tag on those old days!) *)
+  let doc =
+    List.fold_left
+      (fun d day ->
+        fst (add_daily_item d (Date.make ~year:2026 ~month:11 ~day) "DONE ^^**brush**^^"))
+      doc [ 10; 11; 12; 13; 14 ]
+  in
+  (* Gap on Nov 15..16, then 3-day run Nov 17..19 *)
+  let doc =
+    List.fold_left
+      (fun d day ->
+        fst (add_daily_item d (Date.make ~year:2026 ~month:11 ~day) "DONE ^^**brush**^^"))
+      doc [ 17; 18; 19 ]
+  in
+  (* Today is Nov 20, still TODO (pending) *)
+  let nov20 = Date.make ~year:2026 ~month:11 ~day:20 in
+  let doc, today_bid = add_daily_item doc nov20 "TODO ^^**brush**^^" in
+  let doc, untracked_bid = add_daily_item doc nov20 "TODO random errand" in
+
+  let untracked_blk = Option.get (Doc.get_block doc untracked_bid) in
+  Alcotest.(check bool) "untracked item has no streak" true
+    (Option.is_none (Streak.stats_for_block doc ~as_of:nov20 untracked_blk));
+
+  let today_blk = Option.get (Doc.get_block doc today_bid) in
+  let s_pending =
+    Option.get (Streak.stats_for_block doc ~as_of:nov20 today_blk)
+  in
+  Alcotest.(check int) "pending today keeps 3-day active streak" 3 s_pending.current;
+  Alcotest.(check bool) "done_today is false while TODO" false s_pending.done_today;
+  Alcotest.(check int) "best streak captures earlier 5-day run" 5 s_pending.best;
+  Alcotest.(check int) "total_done counts all 8 historical days" 8 s_pending.total_done;
+
+  (* Checking off today extends current streak 3 -> 4 *)
+  let doc = Ops.toggle_todo ~now doc today_bid in
+  let done_blk = Option.get (Doc.get_block doc today_bid) in
+  let s_done = Option.get (Streak.stats_for_block doc ~as_of:nov20 done_blk) in
+  Alcotest.(check int) "checking off extends streak to 4" 4 s_done.current;
+  Alcotest.(check bool) "done_today is true after DONE" true s_done.done_today;
+  Alcotest.(check int) "best remains 5" 5 s_done.best;
+  Alcotest.(check int) "total_done is now 9" 9 s_done.total_done
+
 let () =
   Alcotest.run "cocyrus_core"
     [
@@ -770,4 +830,5 @@ let () =
       ("roam", [ Alcotest.test_case "roam json importer" `Quick test_roam_import ]);
       ("snooze", [ Alcotest.test_case "snooze hide, wake & roundtrip" `Quick test_snooze ]);
       ("recurrence", [ Alcotest.test_case "recurrence annotations & next dates" `Quick test_recurrence ]);
+      ("streaks", [ Alcotest.test_case "daily routine streaks & history" `Quick test_streaks ]);
     ]

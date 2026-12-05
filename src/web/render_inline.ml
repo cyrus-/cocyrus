@@ -63,13 +63,16 @@ let clean_display_tokens tokens =
       s;
     Buffer.contents buf
   in
+  let is_hidden_display_tag t =
+    let low = String.lowercase_ascii t in
+    low = "today" || low = "streak"
+  in
   let rec merge = function
     | [] -> []
-    | Syntax.Tag t :: rest when String.lowercase_ascii t = "today" -> merge rest
+    | Syntax.Tag t :: rest when is_hidden_display_tag t -> merge rest
     | Syntax.Text a :: Syntax.Text b :: rest ->
         merge (Syntax.Text (collapse_ws (a ^ b)) :: rest)
-    | Syntax.Text a :: Syntax.Tag t :: rest
-      when String.lowercase_ascii t = "today" ->
+    | Syntax.Text a :: Syntax.Tag t :: rest when is_hidden_display_tag t ->
         merge (Syntax.Text a :: rest)
     | tok :: rest -> tok :: merge rest
   in

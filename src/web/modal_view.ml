@@ -462,6 +462,186 @@ let render_lightbox_modal dispatch ~url ~alt =
   append backdrop frame;
   backdrop
 
+let render_streak_modal (st : State.t) dispatch ~key ~label ~as_of =
+  let stats = Streak.stats_for_key st.doc ~as_of ~label key in
+  let backdrop = div ~cls:"modal-backdrop" () in
+  backdrop##.onclick :=
+    Dom_html.handler (fun ev ->
+        match Js.Opt.to_option ev##.target with
+        | Some t when (t :> Dom.node Js.t) == (backdrop :> Dom.node Js.t) ->
+            dispatch State.Close_streak_modal;
+            Js._false
+        | _ -> Js._true);
+
+  let modal = div ~cls:"streak-modal" () in
+  let hdr = div ~cls:"streak-hdr" () in
+  let hdr_left = div ~cls:"streak-hdr-left" () in
+  append hdr_left
+    (svg_icon
+       ~cls:
+         (Printf.sprintf "icon-sm streak-hdr-ico%s"
+            (if stats.done_today && stats.current > 0 then " is-lit" else ""))
+       Icons.flame);
+  append hdr_left (span ~cls:"streak-title" ~txt:stats.label ());
+  append hdr hdr_left;
+  let close_b =
+    btn ~cls:"icon-btn" ~title:"Close (Esc)"
+      ~on_click:(fun _ -> dispatch State.Close_streak_modal)
+      ()
+  in
+  append close_b (svg_icon ~cls:"icon-sm" Icons.x_mark);
+  append hdr close_b;
+  append modal hdr;
+
+  let body = div ~cls:"streak-body" () in
+
+  (* 1. Hero stats grid *)
+  let grid = div ~cls:"streak-stats-grid" () in
+  let mk_stat ?(accent = false) ~val_txt ~lbl_txt ~sub_txt () =
+    let card =
+      div
+        ~cls:(Printf.sprintf "streak-stat-card%s" (if accent then " is-accent" else ""))
+        ()
+    in
+    append card (div ~cls:"streak-stat-val" ~children:[ text val_txt ] ());
+    append card (div ~cls:"streak-stat-lbl" ~children:[ text lbl_txt ] ());
+    if sub_txt <> "" then
+      append card (div ~cls:"streak-stat-sub" ~children:[ text sub_txt ] ());
+    card
+  in
+  let cur_sub =
+    if stats.done_today && stats.current > 0 then "Done today"
+    else if stats.current > 0 then "Pending today"
+    else "Not started"
+  in
+  let pct30 = (stats.last_30_done * 100 + 15) / 30 in
+  append_all grid
+    [
+      mk_stat ~accent:(stats.done_today && stats.current > 0)
+        ~val_txt:(string_of_int stats.current)
+        ~lbl_txt:"Current" ~sub_txt:cur_sub ();
+      mk_stat
+        ~val_txt:(string_of_int stats.best)
+        ~lbl_txt:"Best"
+        ~sub_txt:(if stats.best = 1 then "day" else "days")
+        ();
+      mk_stat
+        ~val_txt:(Printf.sprintf "%d%%" pct30)
+        ~lbl_txt:"Last 30d"
+        ~sub_txt:(Printf.sprintf "%d / 30" stats.last_30_done)
+        ();
+      mk_stat
+        ~val_txt:(string_of_int stats.total_done)
+        ~lbl_txt:"All-time"
+        ~sub_txt:(if stats.total_done = 1 then "day" else "days")
+        ();
+    ];
+  append body grid;
+
+  (* 2. 14-week calendar heatmap (Sun–Sat columns ending on as_of's week) *)
+  let weeks = 14 in
+  let end_dow = Date.day_of_week as_of in
+  let end_sat = Date.add_days as_of (6 - end_dow) in
+  let start_sun = Date.add_days end_sat (-((weeks * 7) - 1)) in
+
+  let hm_sec = div ~cls:"streak-hm-section" () in
+  let hm_months = div ~cls:"streak-hm-months" () in
+  append hm_months (span ~cls:"streak-hm-wd-spacer" ());
+  let prev_month = ref (-1) in
+  for w = 0 to weeks - 1 do
+    let col_sun = Date.add_days start_sun (w * 7) in
+    let col_sat = Date.add_days col_sun 6 in
+    let show_d =
+      if col_sun.Date.month <> !prev_month then Some col_sun
+      else if col_sat.Date.month <> col_sun.Date.month && col_sat.Date.day <= 7
+      then Some col_sat
+      else None
+    in
+    let lbl =
+      match show_d with
+      | Some d when d.Date.month <> !prev_month && Date.compare d as_of <= 0 ->
+          prev_month := d.Date.month;
+          Date.month_short d.Date.month
+      | _ -> ""
+    in
+    append hm_months (span ~cls:"streak-hm-month-lbl" ~txt:lbl ())
+  done;
+  append hm_sec hm_months;
+
+  let hm_row = div ~cls:"streak-hm-row" () in
+  let wd_col = div ~cls:"streak-hm-wds" () in
+  List.iter
+    (fun s -> append wd_col (span ~cls:"streak-hm-wd" ~txt:s ()))
+    [ ""; "M"; ""; "W"; ""; "F"; "" ];
+  append hm_row wd_col;
+
+  let hm_cols = div ~cls:"streak-hm-cols" () in
+  for w = 0 to weeks - 1 do
+    let col = div ~cls:"streak-hm-col" () in
+    for dow = 0 to 6 do
+      let d = Date.add_days start_sun ((w * 7) + dow) in
+      let is_future = Date.compare d as_of > 0 in
+      if is_future then append col (span ~cls:"streak-hm-cell is-future" ())
+      else
+        let iso = Date.to_iso d in
+        let is_done = Doc.StringSet.mem iso stats.done_dates in
+        let has_note = Doc.StringSet.mem iso stats.daily_dates in
+        let is_today = Date.equal d as_of in
+        let cls =
+          Printf.sprintf "streak-hm-cell%s%s"
+            (if is_done then " is-done"
+             else if has_note then " is-missed"
+             else " is-empty")
+            (if is_today then " is-as-of" else "")
+        in
+        let status_txt =
+          if is_done then "Done"
+          else if has_note then "Not done"
+          else "No daily note"
+        in
+        let cell =
+          btn ~cls
+            ~title:(Printf.sprintf "%s — %s" (Date.format_long d) status_txt)
+            ~on_click:(fun _ ->
+              dispatch State.Close_streak_modal;
+              dispatch (State.Open_daily d))
+            ()
+        in
+        append col cell
+    done;
+    append hm_cols col
+  done;
+  append hm_row hm_cols;
+  append hm_sec hm_row;
+  append body hm_sec;
+
+  (* 3. Footer with best run dates & legend *)
+  let foot = div ~cls:"streak-footer" () in
+  let fmt_short (d : Date.t) =
+    Printf.sprintf "%s %d" (Date.month_short d.Date.month) d.Date.day
+  in
+  let best_txt =
+    match stats.best_range with
+    | Some (s, e) when stats.best > 1 ->
+        Printf.sprintf "Best run: %s – %s, %d" (fmt_short s) (fmt_short e)
+          e.Date.year
+    | Some (s, _) ->
+        Printf.sprintf "Last done: %s, %d" (fmt_short s) s.Date.year
+    | None -> "Check off on a daily note to start"
+  in
+  append foot (span ~cls:"streak-foot-info" ~txt:best_txt ());
+  let legend = div ~cls:"streak-legend" () in
+  append legend (span ~cls:"streak-hm-cell is-empty" ());
+  append legend (span ~cls:"streak-hm-cell is-missed" ());
+  append legend (span ~cls:"streak-hm-cell is-done" ());
+  append legend (span ~cls:"streak-legend-lbl" ~txt:"Done" ());
+  append foot legend;
+  append body foot;
+
+  append modal body;
+  append backdrop modal;
+  backdrop
+
 let render_overlays (st : State.t) dispatch =
   let frag = div ~cls:"overlays-root" () in
   if st.cmd_palette_open then append frag (render_cmd_palette st dispatch);
@@ -471,6 +651,10 @@ let render_overlays (st : State.t) dispatch =
   | None -> ());
   (match st.lightbox_image with
   | Some (url, alt) -> append frag (render_lightbox_modal dispatch ~url ~alt)
+  | None -> ());
+  (match st.streak_modal with
+  | Some (key, label, as_of) ->
+      append frag (render_streak_modal st dispatch ~key ~label ~as_of)
   | None -> ());
 
   (* Pomodoro completion banner *)

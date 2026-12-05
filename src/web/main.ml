@@ -2402,6 +2402,15 @@ let boot () =
     | State.Close_lightbox ->
         st.lightbox_image <- None;
         render_modals ()
+    | State.Open_streak_modal { key; label; as_of } ->
+        st.cmd_palette_open <- false;
+        st.shortcuts_open <- false;
+        st.snooze_picker <- None;
+        st.streak_modal <- Some (key, label, as_of);
+        render_modals ()
+    | State.Close_streak_modal ->
+        st.streak_modal <- None;
+        render_modals ()
     | State.Append_image_to_block { block_id; alt; url } -> (
         match Doc.get_block st.doc block_id with
         | None -> ()
@@ -2456,6 +2465,10 @@ let boot () =
             if key = "Escape" && Option.is_some st.lightbox_image then (
               Dom.preventDefault ev;
               dispatch State.Close_lightbox;
+              Js._false)
+            else if key = "Escape" && Option.is_some st.streak_modal then (
+              Dom.preventDefault ev;
+              dispatch State.Close_streak_modal;
               Js._false)
             else
             match st.snooze_picker with

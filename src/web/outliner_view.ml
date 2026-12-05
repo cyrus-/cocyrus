@@ -2451,6 +2451,47 @@ let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context
         Some b
     | _ -> None
   in
+  let make_streak_badge () =
+    if is_query || not (opts.is_daily_note || opts.is_template) then None
+    else
+      let as_of =
+        if opts.is_daily_note then context_date_for_page st opts.page_id
+        else st.today
+      in
+      match Streak.stats_for_block st.doc ~as_of blk with
+      | None -> None
+      | Some s ->
+          let cls =
+            if s.done_today && s.current > 0 then "streak-pill is-done-today"
+            else if s.current > 0 then "streak-pill is-alive"
+            else "streak-pill is-zero"
+          in
+          let title =
+            if s.done_today && s.current > 0 then
+              Printf.sprintf
+                "%d-day streak (done today) · Best: %d · Click for details"
+                s.current s.best
+            else if s.current > 0 then
+              Printf.sprintf
+                "%d-day streak (pending today) · Best: %d · Click for details"
+                s.current s.best
+            else
+              Printf.sprintf "Streak: 0 · Best: %d · Click for details" s.best
+          in
+          let b =
+            btn ~cls ~title
+              ~on_click:(fun ev ->
+                Dom_html.stopPropagation ev;
+                pending_blur := None;
+                dispatch
+                  (State.Open_streak_modal
+                     { key = s.key; label = s.label; as_of = s.as_of }))
+              ()
+          in
+          append b (svg_icon ~cls:"icon-xxs" Icons.flame);
+          append b (span ~txt:(string_of_int s.current) ());
+          Some b
+  in
   (match edit_mode with
   | Some State.Raw ->
       append body_wrap
@@ -2505,6 +2546,9 @@ let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context
                 | None -> append display el)
             | None -> append display el
           in
+          (match make_streak_badge () with
+          | Some badge -> append_inline_chip badge
+          | None -> ());
           (match make_snooze_until_badge () with
           | Some badge -> append_inline_chip badge
           | None -> ());
