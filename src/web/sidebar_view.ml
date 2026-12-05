@@ -82,17 +82,6 @@ let render_left_rail (st : State.t) dispatch =
   in
   if not st.left_open then rail
   else (
-    let brand = div ~cls:"rail-brand" () in
-    let logo = div ~cls:"brand-mark" () in
-    logo##.innerHTML :=
-      Js.string
-        {|<svg viewBox="0 0 24 24" fill="none"><circle cx="9" cy="12" r="5.5" stroke="currentColor" stroke-width="2.2"/><circle cx="15.5" cy="12" r="5.5" stroke="var(--accent)" stroke-width="2.2"/></svg>|};
-    let name_wrap = div ~cls:"brand-text" () in
-    append name_wrap (span ~cls:"brand-name" ~txt:"cocyrus" ());
-    append name_wrap (span ~cls:"brand-badge" ~txt:"local" ());
-    append_all brand [ logo; name_wrap ];
-    append rail brand;
-
     let nav = div ~cls:"rail-nav" () in
     let today_pid = State.current_today_page_id st in
     let today_stats =
@@ -341,59 +330,64 @@ let render_right_pane (st : State.t) dispatch =
 
     let inner = div ~cls:"right-pane-inner" () in
 
-    (* Minimal tab strip: Long-Term Todos + any Shift+Clicked pages *)
-    let tabbar = div ~cls:"right-tabbar" () in
+    (* Only show the right tab bar if extra reference tabs are open; Long-Term
+       Todos on its own renders flush at the top with zero extra tab chrome. *)
     let todos_id = st.doc.settings.backlog_page_id in
-    List.iter
-      (fun pid ->
-        match Doc.get_page st.doc pid with
-        | None -> ()
-        | Some page ->
-            let is_active = st.right_active_tab = pid in
-            let is_todos = pid = todos_id in
-            let tab =
-              div
-                ~cls:
-                  (Printf.sprintf "right-tab%s"
-                     (if is_active then " is-active" else ""))
-                ()
-            in
-            tab##.onclick :=
-              Dom_html.handler (fun _ ->
-                  dispatch (State.Select_right_tab pid);
-                  Js._false);
-            if is_todos then
-              append tab (svg_icon ~cls:"icon-xs tab-ico" Icons.list_checks);
-            append tab (span ~cls:"right-tab-label" ~txt:page.title ());
-            if is_todos then (
-              let stats = Doc.page_stats ~now_ms:(now_ms ()) st.doc todos_id in
-              append tab
-                (span ~cls:"tab-count" ~txt:(string_of_int stats.todos_open) ()))
-            else (
-              let close_b =
-                btn ~cls:"tab-close" ~title:"Close sidebar tab"
-                  ~on_click:(fun ev ->
-                    Dom_html.stopPropagation ev;
-                    dispatch (State.Close_right_tab pid))
+    let show_tabbar =
+      List.length st.right_tabs > 1 || st.right_active_tab <> todos_id
+    in
+    if show_tabbar then (
+      let tabbar = div ~cls:"right-tabbar" () in
+      List.iter
+        (fun pid ->
+          match Doc.get_page st.doc pid with
+          | None -> ()
+          | Some page ->
+              let is_active = st.right_active_tab = pid in
+              let is_todos = pid = todos_id in
+              let tab =
+                div
+                  ~cls:
+                    (Printf.sprintf "right-tab%s"
+                       (if is_active then " is-active" else ""))
                   ()
               in
-              append close_b (svg_icon ~cls:"icon-xxs" Icons.x_mark);
-              append tab close_b);
-            append tabbar tab)
-      st.right_tabs;
+              tab##.onclick :=
+                Dom_html.handler (fun _ ->
+                    dispatch (State.Select_right_tab pid);
+                    Js._false);
+              if is_todos then
+                append tab (svg_icon ~cls:"icon-xs tab-ico" Icons.list_checks);
+              append tab (span ~cls:"right-tab-label" ~txt:page.title ());
+              if is_todos then (
+                let stats = Doc.page_stats ~now_ms:(now_ms ()) st.doc todos_id in
+                append tab
+                  (span ~cls:"tab-count" ~txt:(string_of_int stats.todos_open) ()))
+              else (
+                let close_b =
+                  btn ~cls:"tab-close" ~title:"Close sidebar tab"
+                    ~on_click:(fun ev ->
+                      Dom_html.stopPropagation ev;
+                      dispatch (State.Close_right_tab pid))
+                    ()
+                in
+                append close_b (svg_icon ~cls:"icon-xxs" Icons.x_mark);
+                append tab close_b);
+              append tabbar tab)
+        st.right_tabs;
 
-    let open_main_btn =
-      btn ~cls:"icon-btn right-tab-action" ~title:"Open this page in main pane"
-        ~on_click:(fun _ ->
-          dispatch
-            (State.Open_page { page_id = st.right_active_tab; zoom = None }))
-        ()
-    in
-    append open_main_btn (svg_icon ~cls:"icon-xs" Icons.external_link);
-    append tabbar open_main_btn;
-    append inner tabbar;
+      let open_main_btn =
+        btn ~cls:"icon-btn right-tab-action" ~title:"Open this page in main pane"
+          ~on_click:(fun _ ->
+            dispatch
+              (State.Open_page { page_id = st.right_active_tab; zoom = None }))
+          ()
+      in
+      append open_main_btn (svg_icon ~cls:"icon-xs" Icons.external_link);
+      append tabbar open_main_btn;
+      append inner tabbar);
 
-    (* Clean outliner body directly below tabbar — zero extra chrome *)
+    (* Clean outliner body directly at top of right pane *)
     let active_pid = st.right_active_tab in
     let body = div ~cls:"right-pane-body" () in
     body##.id := Js.string "right-pane-scroll";

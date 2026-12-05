@@ -81,7 +81,7 @@ let render (st : State.t) dispatch =
       ()
   in
 
-  (* Left section: sidebar toggle + subtle breadcrumb / quick search *)
+  (* Left section: sidebar toggle + cocyrus brand + subtle sync dot *)
   let left = div ~cls:"topbar-left" () in
   let left_toggle =
     btn ~cls:"icon-btn"
@@ -92,20 +92,18 @@ let render (st : State.t) dispatch =
   append left_toggle (svg_icon ~cls:"icon-sm" Icons.sidebar_left);
   append left left_toggle;
 
-  let undo_btn =
-    btn
-      ~cls:(Printf.sprintf "icon-btn%s" (if st.undo_stack = [] then " is-disabled" else ""))
-      ~title:"Undo (⌘Z)"
-      ~on_click:(fun _ -> dispatch State.Undo)
+  let brand_btn =
+    btn ~cls:"topbar-brand" ~title:"Go to Today"
+      ~on_click:(fun _ -> dispatch (State.Open_daily (today_date ())))
       ()
   in
-  undo_btn##.id := Js.string "topbar-undo-btn";
-  undo_btn##.onmousedown :=
-    Dom_html.handler (fun ev ->
-        Dom.preventDefault ev;
-        Js._false);
-  append undo_btn (svg_icon ~cls:"icon-sm" Icons.undo);
-  append left undo_btn;
+  let logo = span ~cls:"brand-mark" () in
+  logo##.innerHTML :=
+    Js.string
+      {|<svg viewBox="0 0 24 24" fill="none"><circle cx="9" cy="12" r="5.5" stroke="currentColor" stroke-width="2.2"/><circle cx="15.5" cy="12" r="5.5" stroke="var(--accent)" stroke-width="2.2"/></svg>|};
+  append brand_btn logo;
+  append brand_btn (span ~cls:"topbar-brand-name" ~txt:"cocyrus" ());
+  append left brand_btn;
 
   (* Subtle sync / environment indicator (Prod Automerge sync dot vs Dev sandbox badge) *)
   (match st.sync_status with

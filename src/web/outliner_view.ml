@@ -2984,30 +2984,77 @@ and render_toc_widget (st : State.t) dispatch (opts : pane_opts)
          ());
     append card toggle_b)
   else (
-    let flow = div ~cls:"toc-flow" () in
-    append flow toggle_b;
-    if headings = [] then
-      append flow
+    (* Group headings into (optional H1, subheadings under it) so each H1 sits
+       on its own line with its H2s (and H3s if enabled) horizontally scrollable
+       directly underneath. *)
+    let groups =
+      let rec collect cur_h1 cur_subs acc = function
+        | [] -> (
+            match (cur_h1, cur_subs) with
+            | None, [] -> List.rev acc
+            | _ -> List.rev ((cur_h1, List.rev cur_subs) :: acc))
+        | (hid, 1, lbl) :: rest ->
+            let acc =
+              match (cur_h1, cur_subs) with
+              | None, [] -> acc
+              | _ -> (cur_h1, List.rev cur_subs) :: acc
+            in
+            collect (Some (hid, lbl)) [] acc rest
+        | (hid, lvl, lbl) :: rest ->
+            collect cur_h1 ((hid, lvl, lbl) :: cur_subs) acc rest
+      in
+      collect None [] [] headings
+    in
+    let body = div ~cls:"toc-groups" () in
+    if groups = [] then
+      append body
         (span ~cls:"toc-empty"
            ~txt:"No # or ## headings yet · Right-click to edit {{toc}}"
            ())
     else
       List.iter
-        (fun (hid, lvl, lbl) ->
-          let chip =
-            btn
-              ~cls:(Printf.sprintf "toc-chip is-h%d" lvl)
-              ~txt:lbl
-              ~title:("Jump to " ^ lbl)
-              ~on_click:(fun ev ->
-                Dom_html.stopPropagation ev;
-                pending_blur := None;
-                dispatch (State.Jump_to_heading { pane = opts.pane; block_id = hid }))
-              ()
-          in
-          append flow chip)
-        headings;
-    append card flow);
+        (fun (h1_opt, subs) ->
+          let grp = div ~cls:"toc-group" () in
+          (match h1_opt with
+          | Some (hid, lbl) ->
+              let h1_row = div ~cls:"toc-h1-row" () in
+              let h1_btn =
+                btn ~cls:"toc-h1-btn" ~txt:lbl ~title:("Jump to " ^ lbl)
+                  ~on_click:(fun ev ->
+                    Dom_html.stopPropagation ev;
+                    pending_blur := None;
+                    dispatch
+                      (State.Jump_to_heading { pane = opts.pane; block_id = hid }))
+                  ()
+              in
+              append h1_row h1_btn;
+              append grp h1_row
+          | None -> ());
+          if subs <> [] then (
+            let h2_row = div ~cls:"toc-h2-row" () in
+            List.iter
+              (fun (hid, lvl, lbl) ->
+                let chip =
+                  btn
+                    ~cls:(Printf.sprintf "toc-chip is-h%d" lvl)
+                    ~txt:lbl
+                    ~title:("Jump to " ^ lbl)
+                    ~on_click:(fun ev ->
+                      Dom_html.stopPropagation ev;
+                      pending_blur := None;
+                      dispatch
+                        (State.Jump_to_heading
+                           { pane = opts.pane; block_id = hid }))
+                    ()
+                in
+                append h2_row chip)
+              subs;
+            append grp h2_row);
+          append body grp)
+        groups;
+    append card body);
+  let ctrls = div ~cls:"toc-controls" () in
+  if not blk.collapsed then append ctrls toggle_b;
   let edit_b =
     btn ~cls:"toc-edit-btn" ~title:"Edit or remove {{toc}}" ~txt:"✎"
       ~on_click:(fun ev ->
@@ -3024,7 +3071,8 @@ and render_toc_widget (st : State.t) dispatch (opts : pane_opts)
              }))
       ()
   in
-  append card edit_b;
+  append ctrls edit_b;
+  append card ctrls;
   card
 
 let render_block_node (st : State.t) dispatch (opts : pane_opts) ~depth
