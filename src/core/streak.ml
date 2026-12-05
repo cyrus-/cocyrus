@@ -210,6 +210,40 @@ let note_block_change ~(prev_doc : Doc.t) ~(next_doc : Doc.t)
       | _ -> ())
   | _ -> ()
 
+(* O(1) cache carry-forward for block splits / inserts (Enter) when neither the
+   split block nor the new empty/TODO sibling alters streak completions or tags. *)
+let note_block_insert ~(prev_doc : Doc.t) ~(next_doc : Doc.t)
+    ~(orig_id : Doc.block_id) ~(new_id : Doc.block_id) : unit =
+  match !index_cache with
+  | Some (d, idx) when d == prev_doc -> (
+      match
+        ( Doc.get_block prev_doc orig_id,
+          Doc.get_block next_doc orig_id,
+          Doc.get_block next_doc new_id )
+      with
+      | Some pb, Some nb, Some fresh ->
+          let fresh_ok =
+            (not (is_done_content fresh.content))
+            && not (Syntax.has_tag ~tag:"streak" fresh.content)
+          in
+          let p_done = is_done_content pb.content in
+          let n_done = is_done_content nb.content in
+          let p_tag = Syntax.has_tag ~tag:"streak" pb.content in
+          let n_tag = Syntax.has_tag ~tag:"streak" nb.content in
+          let orig_ok =
+            p_done = n_done && p_tag = n_tag
+            && ((not p_done && not p_tag)
+               || canonical_key pb.content = canonical_key nb.content)
+          in
+          if fresh_ok && orig_ok then (
+            index_cache := Some (next_doc, idx);
+            match !stats_cache with
+            | Some (sd, iso, t) when sd == prev_doc ->
+                stats_cache := Some (next_doc, iso, t)
+            | _ -> ())
+      | _ -> ())
+  | _ -> ()
+
 let is_block_tracked (doc : Doc.t) (blk : Doc.block) : bool =
   let meta = Syntax.parse_block_meta blk.content in
   if meta.heading > 0 || Option.is_none meta.todo then false

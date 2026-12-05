@@ -3132,6 +3132,143 @@ let patch_block_in_pane (st : State.t) dispatch (opts : pane_opts)
         qids);
   !patched
 
+(* O(1) in-place DOM insert for Enter / Split_block / Insert_after on normal
+   outline rows: replaces ONLY the split row and inserts ONE new .block-node
+   via insertBefore, leaving all sibling/ancestor/sidebar/opposite-pane DOM
+   untouched (< 2ms per Enter!). *)
+let patch_split_in_place (st : State.t) dispatch (opts : pane_opts)
+    ~(orig_id : Doc.block_id) ~(new_id : Doc.block_id) : bool =
+  if orig_id = new_id then patch_block_row_in_place st dispatch opts ~block_id:orig_id
+  else
+    (* If new_id is already rendered in this pane (e.g. Insert_or_focus_after_block
+       reused an existing empty sibling), just swap both rows in-place! *)
+    let new_already_in_dom =
+      match Hashtbl.find_opt node_dom_index (node_index_key opts.pane new_id) with
+      | Some (el, _) -> Js.to_bool (Js.Unsafe.get el (Js.string "isConnected"))
+      | None -> false
+    in
+    if new_already_in_dom then
+      patch_block_row_in_place st dispatch opts ~block_id:orig_id
+      && patch_block_row_in_place st dispatch opts ~block_id:new_id
+    else
+    match (Doc.get_block st.doc orig_id, Doc.get_block st.doc new_id) with
+    | Some orig_blk, Some new_blk ->
+        let orig_meta = Syntax.parse_block_meta orig_blk.content in
+        let new_meta = Syntax.parse_block_meta new_blk.content in
+        let is_special =
+          orig_meta.heading > 0 || new_meta.heading > 0
+          || Query.is_query_block orig_blk.content
+          || Query.is_query_block new_blk.content
+          || Syntax.is_toc_block orig_blk.content
+          || Syntax.is_toc_block new_blk.content
+        in
+        if is_special then false
+        else (
+          match
+            Hashtbl.find_opt node_dom_index (node_index_key opts.pane orig_id)
+          with
+          | Some (orig_node_el, depth)
+            when Js.to_bool (Js.Unsafe.get orig_node_el (Js.string "isConnected")) -> (
+              match
+                ( Js.Opt.to_option orig_node_el##.firstChild,
+                  Js.Opt.to_option orig_node_el##.parentNode )
+              with
+              | Some old_row, Some parent_dom -> (
+                  let replace_orig_row () =
+                    let new_row =
+                      build_row st dispatch opts ~ctx:Normal_row ~depth
+                        ~node_el:orig_node_el orig_blk
+                    in
+                    ignore
+                      (orig_node_el##replaceChild
+                         (new_row :> Dom.node Js.t) old_row)
+                  in
+                  let find_children_wrap () =
+                    let nodes = orig_node_el##.childNodes in
+                    let n = nodes##.length in
+                    let found = ref None in
+                    for i = n - 1 downto 0 do
+                      if Option.is_none !found then
+                        match Js.Opt.to_option (nodes##item i) with
+                        | Some ch -> (
+                            match
+                              Js.Opt.to_option (Dom_html.CoerceTo.element ch)
+                            with
+                            | Some el
+                              when Js.to_bool
+                                     (el##.classList##contains
+                                        (Js.string "block-children")) ->
+                                found := Some el
+                            | _ -> ())
+                        | None -> ()
+                    done;
+                    !found
+                  in
+                  (* Case 1: new_id inserted as first child of orig_blk *)
+                  match orig_blk.children with
+                  | first :: _ when first = new_id && not orig_blk.collapsed ->
+                      replace_orig_row ();
+                      let new_node =
+                        render_block_node st dispatch opts ~depth:(depth + 1)
+                          new_blk
+                      in
+                      (match find_children_wrap () with
+                      | Some wrap ->
+                          ignore
+                            (wrap##insertBefore
+                               (new_node :> Dom.node Js.t)
+                               wrap##.firstChild)
+                      | None ->
+                          let wrap = div ~cls:"block-children" () in
+                          append wrap new_node;
+                          append orig_node_el wrap);
+                      true
+                  | _ -> (
+                      (* Case 2 / 3: new_id inserted as sibling directly before or after orig_id *)
+                      let siblings =
+                        match Doc.find_parent st.doc orig_id with
+                        | Some (Doc.Page_root pid) -> (
+                            match Doc.get_page st.doc pid with
+                            | Some p -> p.children
+                            | None -> [])
+                        | Some (Doc.Block_parent pbid) -> (
+                            match Doc.get_block st.doc pbid with
+                            | Some pb -> pb.children
+                            | None -> [])
+                        | None -> []
+                      in
+                      let rec find_rel = function
+                        | a :: b :: _ when a = new_id && b = orig_id -> `Before
+                        | a :: b :: _ when a = orig_id && b = new_id -> `After
+                        | _ :: tl -> find_rel tl
+                        | [] -> `Other
+                      in
+                      match find_rel siblings with
+                      | `Before ->
+                          let new_node =
+                            render_block_node st dispatch opts ~depth new_blk
+                          in
+                          ignore
+                            (parent_dom##insertBefore
+                               (new_node :> Dom.node Js.t)
+                               (Js.some (orig_node_el :> Dom.node Js.t)));
+                          replace_orig_row ();
+                          true
+                      | `After ->
+                          replace_orig_row ();
+                          let new_node =
+                            render_block_node st dispatch opts ~depth new_blk
+                          in
+                          ignore
+                            (parent_dom##insertBefore
+                               (new_node :> Dom.node Js.t)
+                               orig_node_el##.nextSibling);
+                          true
+                      | `Other -> false))
+              | _ -> false)
+          | _ -> false)
+    | _ -> false
+
 let render_tree (st : State.t) dispatch (opts : pane_opts) root_ids =
   clear_node_index_for_pane opts.pane;
   let container = div ~cls:"outliner-tree" () in

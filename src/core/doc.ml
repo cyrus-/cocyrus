@@ -255,6 +255,19 @@ let parent_index_of doc =
 let find_parent doc target_id =
   Hashtbl.find_opt (parent_index_of doc) target_id
 
+(* O(1) incremental carry-forward for the memoized parent index. Safe because
+   any mutation to [tbl] immediately re-binds the cache key to [next_doc], so
+   revisiting [prev_doc] (e.g. via Undo) cleanly misses and rebuilds. *)
+let carry_parent_index ~(prev_doc : t) ~(next_doc : t)
+    ?(add_links : (block_id * parent_ref) list = [])
+    ?(remove_ids : block_id list = []) () =
+  match !parent_index_cache with
+  | Some (d, tbl) when d == prev_doc ->
+      List.iter (fun bid -> Hashtbl.remove tbl bid) remove_ids;
+      List.iter (fun (bid, p) -> Hashtbl.replace tbl bid p) add_links;
+      parent_index_cache := Some (next_doc, tbl)
+  | _ -> ()
+
 (* Returns (page_id, ancestor_block_ids_top_down) for a block *)
 let find_lineage doc block_id =
   let rec walk curr acc visited =

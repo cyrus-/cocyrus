@@ -41,6 +41,10 @@ let fast_cache_pending : Doc.t option ref = ref None
 let is_local_commit : bool ref = ref false
 let pending_text_edit : (Doc.block_id * Doc.t) option ref = ref None
 let pending_save_timer : Dom_html.timeout_id option ref = ref None
+let pending_targeted_save :
+    (Doc.page_id list * Doc.block_id list * Doc.t) option ref =
+  ref None
+let pending_targeted_timer : Dom_html.timeout_id option ref = ref None
 
 (* Lightweight IndexedDB fast-boot snapshot store ("cocyrus-fast-cache") so
    mobile/desktop reopen directly into your task list in <200ms while
@@ -317,10 +321,15 @@ let default_prefs () =
 let get_storage () = Js.Optdef.to_option Dom_html.window##.localStorage
 
 let cancel_pending_timer () =
-  match !pending_save_timer with
+  (match !pending_save_timer with
   | Some tid ->
       Dom_html.window##clearTimeout tid;
       pending_save_timer := None
+  | None -> ());
+  match !pending_targeted_timer with
+  | Some tid ->
+      Dom_html.window##clearTimeout tid;
+      pending_targeted_timer := None
   | None -> ()
 
 let save_local_storage_doc (doc : Doc.t) =
@@ -334,9 +343,35 @@ let save_local_storage_doc (doc : Doc.t) =
 
 let flush_pending_save () =
   cancel_pending_timer ();
-  match !pending_text_edit with
-  | None -> ()
-  | Some (block_id, doc) -> (
+  match (!pending_targeted_save, !pending_text_edit) with
+  | None, None -> ()
+  | Some (page_ids, block_ids, doc), text_opt -> (
+      pending_targeted_save := None;
+      pending_text_edit := None;
+      let block_ids =
+        match text_opt with
+        | Some (tbid, _) -> tbid :: block_ids
+        | None -> block_ids
+      in
+      let doc = match text_opt with Some (_, tdoc) -> tdoc | None -> doc in
+      match (!current_mode, !active_handle) with
+      | (Prod_synced | Prod_offline _ | Prod_connecting), Some h ->
+          let prev = Option.value !last_synced_doc ~default:Doc.empty in
+          if doc != prev then (
+            is_local_commit := true;
+            Fun.protect
+              ~finally:(fun () -> is_local_commit := false)
+              (fun () ->
+                Automerge_ffi.commit_targeted_diff ~prev ~next:doc ~page_ids
+                  ~block_ids h;
+                last_synced_doc := Some doc;
+                schedule_fast_cache_write doc))
+      | (Prod_synced | Prod_offline _ | Prod_connecting), None ->
+          fast_boot_dirty_doc := Some doc;
+          schedule_fast_cache_write doc
+      | Dev_local, _ -> save_local_storage_doc doc
+      | Prod_auth_required, _ -> ())
+  | None, Some (block_id, doc) -> (
       pending_text_edit := None;
       match (!current_mode, !active_handle) with
       | (Prod_synced | Prod_offline _ | Prod_connecting), Some h -> (
@@ -369,27 +404,61 @@ let flush_all_for_lifecycle () =
   flush_fast_cache ()
 
 let flush_pending_save_async () =
-  if Option.is_some !pending_text_edit then
+  if Option.is_some !pending_text_edit || Option.is_some !pending_targeted_save
+  then
     ignore
       (Dom_html.window##setTimeout
          (Js.wrap_callback (fun () -> flush_pending_save ()))
          (Js.number_of_float 0.0))
 
-let save_block_edit_debounced ~(block_id : Doc.block_id) (doc : Doc.t) =
-  (* If switching edited block while a previous block's edit is still queued,
-     flush the previous block immediately before queuing the new one. *)
-  (match !pending_text_edit with
-  | Some (prev_bid, _) when prev_bid <> block_id -> flush_pending_save ()
-  | _ -> ());
-  pending_text_edit := Some (block_id, doc);
-  (* Also push back any pending fast-cache write while actively typing *)
+(* O(1) targeted structural save scheduled right after the browser paints the
+   new DOM (e.g. Enter / Split_block), coalescing any preceding pending text
+   edit into ONE single atomic Automerge transaction! *)
+let save_doc_targeted_async ~(page_ids : Doc.page_id list)
+    ~(block_ids : Doc.block_id list) (doc : Doc.t) =
+  let extra_bids =
+    match !pending_text_edit with
+    | Some (prev_bid, _) -> [ prev_bid ]
+    | None -> []
+  in
+  pending_text_edit := None;
+  let merged_pids, merged_bids =
+    match !pending_targeted_save with
+    | Some (prev_pids, prev_bids, _) ->
+        (page_ids @ prev_pids, block_ids @ extra_bids @ prev_bids)
+    | None -> (page_ids, block_ids @ extra_bids)
+  in
+  pending_targeted_save := Some (merged_pids, merged_bids, doc);
   if Option.is_some !fast_cache_pending then schedule_fast_cache_write doc;
   cancel_pending_timer ();
-  pending_save_timer :=
+  pending_targeted_timer :=
     Some
       (Dom_html.window##setTimeout
          (Js.wrap_callback (fun () -> flush_pending_save ()))
-         (Js.number_of_float 450.0))
+         (Js.number_of_float 0.0))
+
+let save_block_edit_debounced ~(block_id : Doc.block_id) (doc : Doc.t) =
+  match !pending_targeted_save with
+  | Some (pids, bids, _) ->
+      (* Fold keystrokes arriving right after Enter into the pending setTimeout(0)
+         targeted commit instead of forcing a synchronous commit! *)
+      pending_targeted_save := Some (pids, block_id :: bids, doc);
+      if Option.is_some !fast_cache_pending then schedule_fast_cache_write doc
+  | None ->
+      (* If switching edited block while a previous block's edit is still queued,
+         flush the previous block immediately before queuing the new one. *)
+      (match !pending_text_edit with
+      | Some (prev_bid, _) when prev_bid <> block_id -> flush_pending_save ()
+      | _ -> ());
+      pending_text_edit := Some (block_id, doc);
+      (* Also push back any pending fast-cache write while actively typing *)
+      if Option.is_some !fast_cache_pending then schedule_fast_cache_write doc;
+      cancel_pending_timer ();
+      pending_save_timer :=
+        Some
+          (Dom_html.window##setTimeout
+             (Js.wrap_callback (fun () -> flush_pending_save ()))
+             (Js.number_of_float 450.0))
 
 let save_pomo_only (doc : Doc.t) =
   flush_pending_save ();
@@ -411,7 +480,12 @@ let save_pomo_only (doc : Doc.t) =
   | Dev_local, _ -> save_local_storage_doc doc
 
 let save_doc (doc : Doc.t) =
-  flush_pending_save ();
+  (* Discard queued debounced/targeted saves without firing an extra Automerge
+     transaction: commit_doc_diff from last_synced_doc -> doc includes everything
+     atomically in ONE transaction! *)
+  cancel_pending_timer ();
+  pending_text_edit := None;
+  pending_targeted_save := None;
   match (!current_mode, !active_handle) with
   | (Prod_synced | Prod_offline _ | Prod_connecting), Some h ->
       let prev = Option.value !last_synced_doc ~default:Doc.empty in

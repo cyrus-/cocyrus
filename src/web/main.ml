@@ -691,6 +691,103 @@ let boot () =
     Storage.save_doc st.doc;
     render_all ()
 
+  and finish_split_fast ~prev_doc ~pane ~embed_host ~orig_id ~new_id_opt
+      ~prev_content ~was_query () =
+    match new_id_opt with
+    | None -> save_and_render ()
+    | Some new_id ->
+        Streak.note_block_insert ~prev_doc ~next_doc:st.doc ~orig_id ~new_id;
+        let page_ids, parent_block_ids =
+          match Doc.find_parent st.doc new_id with
+          | Some (Doc.Page_root pid) -> ([ pid ], [])
+          | Some (Doc.Block_parent pbid) -> ([], [ pbid ])
+          | None -> ([], [])
+        in
+        let block_ids = orig_id :: new_id :: parent_block_ids in
+        let patched_dom =
+          if Option.is_some embed_host || was_query then false
+          else
+            match pane_opts_for pane with
+            | None -> false
+            | Some opts ->
+                st.is_rendering <- true;
+                Fun.protect
+                  ~finally:(fun () -> st.is_rendering <- false)
+                  (fun () ->
+                    Outliner_view.patch_split_in_place st dispatch opts
+                      ~orig_id ~new_id)
+        in
+        if patched_dom then (
+          let opp_pane =
+            match pane with
+            | State.Main_pane -> State.Right_pane
+            | State.Right_pane -> State.Main_pane
+          in
+          let opp_visible =
+            match opp_pane with
+            | State.Right_pane -> st.right_open
+            | State.Main_pane -> true
+          in
+          if opp_visible then (
+            let orig_now =
+              match Doc.get_block st.doc orig_id with
+              | Some b -> b.content
+              | None -> ""
+            in
+            let new_now =
+              match Doc.get_block st.doc new_id with
+              | Some b -> b.content
+              | None -> ""
+            in
+            let opp_has_orig = Outliner_view.pane_has_block opp_pane orig_id in
+            let opp_has_queries = Outliner_view.pane_has_queries opp_pane in
+            let new_matches_query =
+              opp_has_queries
+              && (Syntax.has_tag ~tag:"today" new_now
+                 || Syntax.extract_page_links new_now <> []
+                 || Syntax.has_tag ~tag:"today" prev_content
+                    <> Syntax.has_tag ~tag:"today" orig_now
+                 || Syntax.extract_page_links prev_content
+                    <> Syntax.extract_page_links orig_now)
+            in
+            if new_matches_query then (
+              st.is_rendering <- true;
+              Fun.protect
+                ~finally:(fun () -> st.is_rendering <- false)
+                (fun () ->
+                  match opp_pane with
+                  | State.Right_pane ->
+                      if st.right_open then render_right_slot ()
+                  | State.Main_pane -> render_main_slot ()))
+            else if opp_has_orig then (
+              st.is_rendering <- true;
+              Fun.protect
+                ~finally:(fun () -> st.is_rendering <- false)
+                (fun () ->
+                  match pane_opts_for opp_pane with
+                  | Some o ->
+                      ignore
+                        (Outliner_view.patch_block_in_pane st dispatch o
+                           ~block_id:orig_id)
+                  | None -> ())));
+          if Outliner_view.is_touch_or_narrow () then render_floating ()
+          else if floating_slot##.childNodes##.length > 0 then
+            clear_children floating_slot;
+          Outliner_view.restore_focus st;
+          (match
+             Js.Opt.to_option (doc##getElementById (Js.string "topbar-undo-btn"))
+           with
+          | Some el -> el##.classList##remove (Js.string "is-disabled")
+          | None -> ());
+          if page_ids <> [] || parent_block_ids <> [] then
+            Storage.save_doc_targeted_async ~page_ids ~block_ids st.doc
+          else Storage.save_doc st.doc)
+        else (
+          render_all ();
+          if page_ids <> [] || parent_block_ids <> [] then
+            Storage.save_doc_targeted_async ~page_ids ~block_ids st.doc
+          else Storage.save_doc st.doc)
+
   and refresh_running_remaining ~now () =
     if st.pomo.running then
       st.pomo.remaining_secs <-
@@ -992,73 +1089,96 @@ let boot () =
         save_and_render ()
     | State.Split_block { pane; embed_host; block_id; caret_pos } ->
         State.push_undo st;
+        let prev_doc = st.doc in
         let cur_mode =
           match st.focused with Some f -> f.mode | None -> State.Raw
         in
-        let was_query =
-          match Doc.get_block st.doc block_id with
-          | Some b -> Query.is_query_block b.content
-          | None -> false
+        let prev_content =
+          match Doc.get_block prev_doc block_id with
+          | Some b -> b.content
+          | None -> ""
         in
+        let was_query = Query.is_query_block prev_content in
         let ensure_query = ensure_query_fn st ~embed_host ~block_id in
         let doc, focus =
-          Ops.split_block_in_query ~now ~ensure_query st.doc ~block_id ~caret_pos
+          Ops.split_block_in_query ~now ~ensure_query prev_doc ~block_id ~caret_pos
         in
         st.doc <- doc;
         st.slash_menu <- None;
         st.link_menu <- None;
-        (match focus with
-        | Some f ->
-            let next_mode =
-              if was_query && f.block_id <> block_id then State.Wysiwyg
-              else cur_mode
-            in
-            let next_caret =
-              if next_mode = State.Wysiwyg then `Start
-              else (f.caret :> State.caret_pos)
-            in
-            st.focused <-
-              Some
-                {
-                  pane;
-                  embed_host;
-                  block_id = f.block_id;
-                  mode = next_mode;
-                  caret = next_caret;
-                }
-        | None -> ());
+        let new_id_opt =
+          match focus with
+          | Some f ->
+              let next_mode =
+                if was_query && f.block_id <> block_id then State.Wysiwyg
+                else cur_mode
+              in
+              let next_caret =
+                if next_mode = State.Wysiwyg then `Start
+                else (f.caret :> State.caret_pos)
+              in
+              st.focused <-
+                Some
+                  {
+                    pane;
+                    embed_host;
+                    block_id = f.block_id;
+                    mode = next_mode;
+                    caret = next_caret;
+                  };
+              Some f.block_id
+          | None -> None
+        in
         st.needs_undo_checkpoint <- true;
-        save_and_render ()
+        finish_split_fast ~prev_doc ~pane ~embed_host ~orig_id:block_id
+          ~new_id_opt ~prev_content ~was_query ()
     | State.Split_block_explicit
         { pane; embed_host; block_id; at_start; before_content; after_content } ->
         State.push_undo st;
+        let prev_doc = st.doc in
+        let prev_content =
+          match Doc.get_block prev_doc block_id with
+          | Some b -> b.content
+          | None -> ""
+        in
+        let was_query = Query.is_query_block prev_content in
         let ensure_query = ensure_query_fn st ~embed_host ~block_id in
         let doc, focus =
-          Ops.split_block_explicit ~now ~ensure_query ~at_start st.doc ~block_id
+          Ops.split_block_explicit ~now ~ensure_query ~at_start prev_doc ~block_id
             ~before_content ~after_content
         in
         st.doc <- doc;
         st.slash_menu <- None;
         st.link_menu <- None;
-        (match focus with
-        | Some f ->
-            (* In WYSIWYG mode, TODO/#today are rendered as checkbox/hidden meta so body starts at 0 *)
-            st.focused <-
-              Some
-                {
-                  pane;
-                  embed_host;
-                  block_id = f.block_id;
-                  mode = State.Wysiwyg;
-                  caret = `Start;
-                }
-        | None -> ());
+        let new_id_opt =
+          match focus with
+          | Some f ->
+              (* In WYSIWYG mode, TODO/#today are rendered as checkbox/hidden meta so body starts at 0 *)
+              st.focused <-
+                Some
+                  {
+                    pane;
+                    embed_host;
+                    block_id = f.block_id;
+                    mode = State.Wysiwyg;
+                    caret = `Start;
+                  };
+              Some f.block_id
+          | None -> None
+        in
         st.needs_undo_checkpoint <- true;
-        save_and_render ()
+        finish_split_fast ~prev_doc ~pane ~embed_host ~orig_id:block_id
+          ~new_id_opt ~prev_content ~was_query ()
     | State.Insert_or_focus_after_block { pane; block_id } ->
         State.push_undo st;
+        let prev_doc = st.doc in
+        let prev_content =
+          match Doc.get_block prev_doc block_id with
+          | Some b -> b.content
+          | None -> ""
+        in
         let doc, target_opt =
-          Ops.insert_or_focus_after_block ~now st.doc block_id
+          Ops.insert_or_focus_after_block ~now prev_doc block_id
         in
         st.doc <- doc;
         st.selection <- None;
@@ -1077,7 +1197,8 @@ let boot () =
                 }
         | None -> ());
         st.needs_undo_checkpoint <- true;
-        save_and_render ()
+        finish_split_fast ~prev_doc ~pane ~embed_host:None ~orig_id:block_id
+          ~new_id_opt:target_opt ~prev_content ~was_query:false ()
     | State.Backspace_start { pane; embed_host; page_id; zoom; block_id } ->
         State.push_undo st;
         let cur_mode =

@@ -87,7 +87,12 @@ let make_block ~now ?(id = Id.fresh ()) ?(collapsed = false) ?(archived = false)
   }
 
 let put_block doc (blk : block) =
-  { doc with blocks = StringMap.add blk.id blk doc.blocks }
+  let next_doc = { doc with blocks = StringMap.add blk.id blk doc.blocks } in
+  (match get_block doc blk.id with
+  | Some prev_b when prev_b.children == blk.children ->
+      Doc.carry_parent_index ~prev_doc:doc ~next_doc ()
+  | _ -> ());
+  next_doc
 
 let put_page doc (page : page) =
   { doc with pages = StringMap.add page.id page doc.pages }
@@ -508,9 +513,11 @@ let split_block ~now ?(ensure_query = fun s -> s) doc ~block_id ~caret_pos =
         let updated_blk =
           { blk with children = fresh.id :: blk.children; updated_at = now }
         in
-        let doc = put_block (put_block doc fresh) updated_blk in
+        let next_doc = put_block (put_block doc fresh) updated_blk in
+        Doc.carry_parent_index ~prev_doc:doc ~next_doc
+          ~add_links:[ (fresh.id, Block_parent block_id) ] ();
         let caret = if child_content = "" then `Start else `End in
-        (doc, Some { block_id = fresh.id; caret })
+        (next_doc, Some { block_id = fresh.id; caret })
       else if pos = 0 && len > 0 then
         (* Insert new sibling ABOVE, keeping current block and ALL subitems intact,
            and move focus straight into the new entry so the user can type right away *)
@@ -522,9 +529,11 @@ let split_block ~now ?(ensure_query = fun s -> s) doc ~block_id ~caret_pos =
         let caret = if is_todo then `Pos 5 else `Start in
         let fresh = make_block ~now above_content in
         let new_siblings = list_insert_at idx fresh.id siblings in
-        let doc = put_block doc fresh in
-        let doc = list_replace_children doc parent new_siblings in
-        (doc, Some { block_id = fresh.id; caret })
+        let next_doc = put_block doc fresh in
+        let next_doc = list_replace_children next_doc parent new_siblings in
+        Doc.carry_parent_index ~prev_doc:doc ~next_doc
+          ~add_links:[ (fresh.id, parent) ] ();
+        (next_doc, Some { block_id = fresh.id; caret })
       else
         let siblings = get_children doc parent in
         let idx = Option.value (list_index_of block_id siblings) ~default:0 in
@@ -539,9 +548,11 @@ let split_block ~now ?(ensure_query = fun s -> s) doc ~block_id ~caret_pos =
         let fresh = make_block ~now new_content in
         let updated_blk = { blk with content = before; updated_at = now } in
         let new_siblings = list_insert_at (idx + 1) fresh.id siblings in
-        let doc = put_block (put_block doc updated_blk) fresh in
-        let doc = list_replace_children doc parent new_siblings in
-        (doc, Some { block_id = fresh.id; caret })
+        let next_doc = put_block (put_block doc updated_blk) fresh in
+        let next_doc = list_replace_children next_doc parent new_siblings in
+        Doc.carry_parent_index ~prev_doc:doc ~next_doc
+          ~add_links:[ (fresh.id, parent) ] ();
+        (next_doc, Some { block_id = fresh.id; caret })
   | _ -> (doc, None)
 
 (* WYSIWYG split using explicit (before_content, after_content) strings so
@@ -564,9 +575,11 @@ let split_block_explicit ~now ?(ensure_query = fun s -> s) ?(at_start = false)
         in
         let fresh = make_block ~now above_content in
         let new_siblings = list_insert_at idx fresh.id siblings in
-        let doc = put_block doc fresh in
-        let doc = list_replace_children doc parent new_siblings in
-        (doc, Some { block_id = fresh.id; caret = `Start })
+        let next_doc = put_block doc fresh in
+        let next_doc = list_replace_children next_doc parent new_siblings in
+        Doc.carry_parent_index ~prev_doc:doc ~next_doc
+          ~add_links:[ (fresh.id, parent) ] ();
+        (next_doc, Some { block_id = fresh.id; caret = `Start })
       else if String.trim after_content = "" && blk.children <> [] && not blk.collapsed
       then
         let child_content = if first_child_is_todo doc blk then "TODO " else "" in
@@ -579,8 +592,10 @@ let split_block_explicit ~now ?(ensure_query = fun s -> s) ?(at_start = false)
             updated_at = now;
           }
         in
-        let doc = put_block (put_block doc fresh) updated_blk in
-        (doc, Some { block_id = fresh.id; caret = `Start })
+        let next_doc = put_block (put_block doc fresh) updated_blk in
+        Doc.carry_parent_index ~prev_doc:doc ~next_doc
+          ~add_links:[ (fresh.id, Block_parent block_id) ] ();
+        (next_doc, Some { block_id = fresh.id; caret = `Start })
       else
         let siblings = get_children doc parent in
         let idx = Option.value (list_index_of block_id siblings) ~default:0 in
@@ -590,9 +605,11 @@ let split_block_explicit ~now ?(ensure_query = fun s -> s) ?(at_start = false)
         let fresh = make_block ~now new_content in
         let updated_blk = { blk with content = before_content; updated_at = now } in
         let new_siblings = list_insert_at (idx + 1) fresh.id siblings in
-        let doc = put_block (put_block doc updated_blk) fresh in
-        let doc = list_replace_children doc parent new_siblings in
-        (doc, Some { block_id = fresh.id; caret = `Start })
+        let next_doc = put_block (put_block doc updated_blk) fresh in
+        let next_doc = list_replace_children next_doc parent new_siblings in
+        Doc.carry_parent_index ~prev_doc:doc ~next_doc
+          ~add_links:[ (fresh.id, parent) ] ();
+        (next_doc, Some { block_id = fresh.id; caret = `Start })
   | _ -> (doc, None)
 
 (* Insert or focus an empty sibling block directly after [block_id] (used to
@@ -618,9 +635,11 @@ let insert_or_focus_after_block ~now doc block_id =
           | None ->
               let fresh = make_block ~now "" in
               let new_siblings = list_insert_at (idx + 1) fresh.id siblings in
-              let doc = put_block doc fresh in
-              let doc = list_replace_children doc parent new_siblings in
-              (doc, Some fresh.id)))
+              let next_doc = put_block doc fresh in
+              let next_doc = list_replace_children next_doc parent new_siblings in
+              Doc.carry_parent_index ~prev_doc:doc ~next_doc
+                ~add_links:[ (fresh.id, parent) ] ();
+              (next_doc, Some fresh.id)))
 
 (* Add a new block at the end of a page or zoom root *)
 let append_block_to_page ~now ?(content = "") doc ~page_id ~zoom_block_id =
