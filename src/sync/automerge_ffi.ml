@@ -66,7 +66,8 @@ let hydrate_handle (h : doc_handle) (doc : Doc.t) =
 (* O(1) fast path for live text editing: updates ONLY the single edited block
    in Automerge without iterating the 20k-block map! *)
 let commit_block_content_update ~(block_id : string) ~(content : string)
-    ~(updated_at : float) (h : doc_handle) =
+    ?(completed_at : float option option) ~(updated_at : float) (h : doc_handle)
+    =
   let am = automerge_api () in
   let cb =
     Js.wrap_callback (fun d ->
@@ -75,6 +76,14 @@ let commit_block_content_update ~(block_id : string) ~(content : string)
           let blk_js = Js.Unsafe.get blocks_js (Js.string block_id) in
           if Js.Optdef.test blk_js then (
             update_text_path am d [| "blocks"; block_id; "content" |] content;
+            (match completed_at with
+            | Some (Some ts) ->
+                Js.Unsafe.set blk_js (Js.string "completed_at")
+                  (Js.Unsafe.inject ts)
+            | Some None ->
+                Js.Unsafe.set blk_js (Js.string "completed_at")
+                  (Js.Unsafe.inject Js.null)
+            | None -> ());
             Js.Unsafe.set blk_js (Js.string "updated_at")
               (Js.Unsafe.inject updated_at)))
   in
@@ -177,6 +186,16 @@ let commit_doc_diff ~(prev : Doc.t) ~(next : Doc.t) (h : doc_handle) =
                         if pb.archived <> nb.archived then
                           Js.Unsafe.set existing_js (Js.string "archived")
                             (Js.Unsafe.inject (Js.bool nb.archived));
+                        if pb.archived_at <> nb.archived_at then
+                          Js.Unsafe.set existing_js (Js.string "archived_at")
+                            (match nb.archived_at with
+                            | Some ts -> Js.Unsafe.inject ts
+                            | None -> Js.Unsafe.inject Js.null);
+                        if pb.completed_at <> nb.completed_at then
+                          Js.Unsafe.set existing_js (Js.string "completed_at")
+                            (match nb.completed_at with
+                            | Some ts -> Js.Unsafe.inject ts
+                            | None -> Js.Unsafe.inject Js.null);
                         if pb.snoozed_until <> nb.snoozed_until then
                           Js.Unsafe.set existing_js (Js.string "snoozed_until")
                             (match nb.snoozed_until with
@@ -185,6 +204,9 @@ let commit_doc_diff ~(prev : Doc.t) ~(next : Doc.t) (h : doc_handle) =
                         if pb.pomo_done <> nb.pomo_done then
                           Js.Unsafe.set existing_js (Js.string "pomo_done")
                             (Js.Unsafe.inject nb.pomo_done);
+                        if pb.created_at <> nb.created_at then
+                          Js.Unsafe.set existing_js (Js.string "created_at")
+                            (Js.Unsafe.inject nb.created_at);
                         if pb.updated_at <> nb.updated_at then
                           Js.Unsafe.set existing_js (Js.string "updated_at")
                             (Js.Unsafe.inject nb.updated_at))

@@ -1643,7 +1643,8 @@ button {
 }
 
 .block-row:hover > .block-actions button,
-.block-actions.has-pinned-pill .block-action-pill {
+.block-actions.has-pinned-pill .block-action-pill,
+.block-actions.has-pinned-pill .archived-date-badge {
   pointer-events: auto;
 }
 
@@ -2770,6 +2771,11 @@ button {
   .query-result-actions {
     opacity: 0.85;
   }
+
+  .block-actions.has-pinned-pill .block-action-icon {
+    opacity: 1;
+    pointer-events: auto;
+  }
 }
 
 /* Phone / Z Fold cover screen (<= 680px): full-height Today | Todos switcher */
@@ -3169,6 +3175,30 @@ button {
 
 .block-action-icon.is-restore {
   color: var(--accent);
+}
+
+.archived-date-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-muted);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+  line-height: 1;
+  user-select: none;
+  cursor: default;
+}
+
+.archived-date-badge.is-completed {
+  color: var(--success, #2f855a);
+  background: var(--success-soft, rgba(47, 133, 90, 0.1));
+  border-color: var(--success-border, rgba(47, 133, 90, 0.25));
 }
 
 .page-archived-footer {

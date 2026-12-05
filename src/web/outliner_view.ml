@@ -2135,9 +2135,38 @@ let make_drawer_count_pill ?(suffix = "") ~kind (st : State.t) dispatch
        ());
   b
 
+(* Determine the date badge to show on archived rows (instead of the Today
+   button): completion timestamp if DONE, else archive timestamp, with graceful
+   fallback to updated_at for items archived before timestamp tracking. *)
+let archived_date_info (blk : Doc.block) : (bool * string * float) option =
+  if not blk.archived then None
+  else
+    let is_done =
+      match (Syntax.parse_block_meta blk.content).todo with
+      | Some (Syntax.Done, _) -> true
+      | _ -> false
+    in
+    if is_done then
+      match blk.completed_at with
+      | Some t when t > 0.0 -> Some (true, "Completed", t)
+      | _ -> (
+          match blk.archived_at with
+          | Some t when t > 0.0 -> Some (true, "Archived", t)
+          | _ ->
+              if blk.updated_at > 0.0 then
+                Some (true, "Last updated", blk.updated_at)
+              else None)
+    else
+      match blk.archived_at with
+      | Some t when t > 0.0 -> Some (false, "Archived", t)
+      | _ ->
+          if blk.updated_at > 0.0 then
+            Some (false, "Last updated", blk.updated_at)
+          else None
+
 (* Single unified hover-actions builder used identically for BOTH normal rows
    and transcluded rows (at every depth!), guaranteeing consistent button order:
-   [✓/+ Today]  [Snooze]  [Archive/Restore]  [↗ on depth-0 embed] *)
+   [✓/+ Today | Archived date]  [Snooze]  [Archive/Restore]  [↗ on depth-0 embed] *)
 let populate_row_actions (st : State.t) dispatch (opts : pane_opts)
     ~(ctx : row_context) ~depth (blk : Doc.block)
     (tray : Dom_html.divElement Js.t) =
@@ -2153,6 +2182,7 @@ let populate_row_actions (st : State.t) dispatch (opts : pane_opts)
   let has_today = Syntax.has_tag ~tag:"today" blk.content in
   let show_today =
     non_empty
+    && (not blk.archived)
     &&
     match ctx with
     | Normal_row -> (not opts.is_daily_note) && not opts.is_template
@@ -2173,9 +2203,26 @@ let populate_row_actions (st : State.t) dispatch (opts : pane_opts)
           dispatch (State.Toggle_tag { block_id = blk.id; tag = "today" }))
         ()
     in
-    append tray today_btn);
+    append tray today_btn)
+  else if blk.archived && (not is_query) && String.trim blk.content <> "" then (
+    match archived_date_info blk with
+    | None -> ()
+    | Some (is_done, verb, ts) ->
+        let label =
+          if is_done then "✓ " ^ format_short_date ts else format_short_date ts
+        in
+        let badge =
+          span
+            ~cls:
+              (if is_done then "archived-date-badge is-completed"
+               else "archived-date-badge")
+            ~txt:label ()
+        in
+        badge##.title :=
+          Js.string (Printf.sprintf "%s %s" verb (format_full_date_time ts));
+        append tray badge);
 
-  if non_empty then (
+  if non_empty || (blk.archived && (not is_query) && String.trim blk.content <> "") then (
     let is_snz = Doc.is_block_snoozed ~now_ms:now blk in
     if not blk.archived then (
       let snz_btn =
@@ -2262,18 +2309,26 @@ let render_row_actions (st : State.t) dispatch (opts : pane_opts)
     (blk : Doc.block) =
   let has_today = Syntax.has_tag ~tag:"today" blk.content in
   let pinned_today =
+    (not blk.archived)
+    &&
     match ctx with
     | Normal_row -> has_today && (not opts.is_daily_note) && not opts.is_template
     | Embed_row _ -> false
   in
+  let pinned_archived_date =
+    blk.archived
+    && String.trim blk.content <> ""
+    && Option.is_some (archived_date_info blk)
+  in
+  let has_pinned = pinned_today || pinned_archived_date in
   let tray =
     div
       ~cls:
         (Printf.sprintf "block-actions%s"
-           (if pinned_today then " has-pinned-pill" else ""))
+           (if has_pinned then " has-pinned-pill" else ""))
       ()
   in
-  if pinned_today then
+  if has_pinned then
     populate_row_actions st dispatch opts ~ctx ~depth blk tray
   else (
     let populated = ref false in

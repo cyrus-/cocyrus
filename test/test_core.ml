@@ -644,10 +644,12 @@ let test_snooze () =
     `Assoc
       [
         ("id", `String "b_intlit");
-        ("content", `String "TODO Check intlit #today");
+        ("content", `String "DONE Check intlit #today");
         ("children", `List []);
         ("collapsed", `Bool false);
-        ("archived", `Bool false);
+        ("archived", `Bool true);
+        ("archived_at", `Intlit "1796561000000");
+        ("completed_at", `Intlit "1796560000000");
         ("snoozed_until", `Intlit "1796562000000");
         ("pomo_done", `Int 0);
         ("created_at", `Intlit "1796500000000");
@@ -685,6 +687,10 @@ let test_snooze () =
   let ib = Option.get (Doc.get_block intlit_doc "b_intlit") in
   Alcotest.(check (option (float 0.1))) "Intlit snoozed_until decoded"
     (Some 1796562000000.0) ib.snoozed_until;
+  Alcotest.(check (option (float 0.1))) "Intlit archived_at decoded"
+    (Some 1796561000000.0) ib.archived_at;
+  Alcotest.(check (option (float 0.1))) "Intlit completed_at decoded"
+    (Some 1796560000000.0) ib.completed_at;
   Alcotest.(check (float 0.1)) "Intlit created_at decoded"
     1796500000000.0 ib.created_at;
   Alcotest.(check (float 0.1)) "Intlit updated_at decoded"
@@ -705,14 +711,64 @@ let test_snooze () =
   Alcotest.(check (option (float 0.1))) "wake clears snoozed_until" None
     woke_blk.snoozed_until;
 
-  (* 5. Archiving a snoozed block clears snoozed_until & strips #today *)
+  (* 5. Archiving a snoozed block clears snoozed_until, strips #today, and records archived_at *)
   let doc_arch = Ops.toggle_archive ~now doc target.block.id in
   let arch_blk = Option.get (Doc.get_block doc_arch target.block.id) in
   Alcotest.(check bool) "archived is true" true arch_blk.archived;
+  Alcotest.(check (option (float 0.1))) "archive records archived_at" (Some now)
+    arch_blk.archived_at;
   Alcotest.(check (option (float 0.1))) "archive clears snoozed_until" None
     arch_blk.snoozed_until;
   Alcotest.(check bool) "archive strips #today" false
-    (Syntax.has_tag ~tag:"today" arch_blk.content)
+    (Syntax.has_tag ~tag:"today" arch_blk.content);
+  (* Restoring clears archived_at *)
+  let doc_unarch = Ops.toggle_archive ~now:(now +. 5000.0) doc_arch target.block.id in
+  let unarch_blk = Option.get (Doc.get_block doc_unarch target.block.id) in
+  Alcotest.(check bool) "archived cleared on restore" false unarch_blk.archived;
+  Alcotest.(check (option (float 0.1))) "archived_at cleared on restore" None
+    unarch_blk.archived_at;
+
+  (* 6. Block lifecycle timestamps: created_at, completed_at, archived_at *)
+  let t_create = 1796500001000.0 in
+  let t_done = 1796500002000.0 in
+  let t_edit = 1796500003000.0 in
+  let t_arch = 1796500004000.0 in
+  let t_undo = 1796500005000.0 in
+  let today_id = Id.daily_page_id "2026-12-01" in
+  let doc_ts, ts_bid =
+    Ops.append_block_to_page ~now:t_create ~content:"TODO Lifecycle test" doc
+      ~page_id:today_id ~zoom_block_id:None
+  in
+  let b0 = Option.get (Doc.get_block doc_ts ts_bid) in
+  Alcotest.(check (float 0.1)) "created_at set on creation" t_create b0.created_at;
+  Alcotest.(check (option (float 0.1))) "completed_at None initially" None b0.completed_at;
+  Alcotest.(check (option (float 0.1))) "archived_at None initially" None b0.archived_at;
+  let doc_ts = Ops.toggle_todo ~now:t_done doc_ts ts_bid in
+  let b1 = Option.get (Doc.get_block doc_ts ts_bid) in
+  Alcotest.(check (option (float 0.1))) "completed_at set on DONE" (Some t_done) b1.completed_at;
+  let doc_ts = Ops.update_block_content ~now:t_edit doc_ts ts_bid "DONE Lifecycle test edited" in
+  let b2 = Option.get (Doc.get_block doc_ts ts_bid) in
+  Alcotest.(check (option (float 0.1))) "completed_at preserved when editing DONE text"
+    (Some t_done) b2.completed_at;
+  let doc_ts = Ops.toggle_archive ~now:t_arch doc_ts ts_bid in
+  let b3 = Option.get (Doc.get_block doc_ts ts_bid) in
+  Alcotest.(check (option (float 0.1))) "archived_at set on archive" (Some t_arch) b3.archived_at;
+  Alcotest.(check (option (float 0.1))) "completed_at preserved on archive"
+    (Some t_done) b3.completed_at;
+  (* Codec JSON string roundtrip preserves all three timestamps *)
+  let doc_ts_rt =
+    match Codec.of_string (Codec.to_string doc_ts) with
+    | Ok d -> d
+    | Error e -> Alcotest.fail ("Codec roundtrip failed: " ^ e)
+  in
+  let b3_rt = Option.get (Doc.get_block doc_ts_rt ts_bid) in
+  Alcotest.(check (float 0.1)) "created_at roundtrips" t_create b3_rt.created_at;
+  Alcotest.(check (option (float 0.1))) "completed_at roundtrips" (Some t_done) b3_rt.completed_at;
+  Alcotest.(check (option (float 0.1))) "archived_at roundtrips" (Some t_arch) b3_rt.archived_at;
+  (* Unchecking DONE -> TODO clears completed_at *)
+  let doc_ts = Ops.toggle_todo ~now:t_undo doc_ts ts_bid in
+  let b4 = Option.get (Doc.get_block doc_ts ts_bid) in
+  Alcotest.(check (option (float 0.1))) "completed_at cleared on uncheck" None b4.completed_at
 
 let test_recurrence () =
   let sat = Date.make ~year:2026 ~month:12 ~day:5 in

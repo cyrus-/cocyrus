@@ -23,6 +23,8 @@ type block = {
   children : block_id list;
   collapsed : bool;
   archived : bool;
+  archived_at : float option;
+  completed_at : float option;
   snoozed_until : float option;
   pomo_done : int;
   created_at : float;

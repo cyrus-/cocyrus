@@ -448,15 +448,27 @@ let reconcile_page_md ~now (doc : Doc.t) ~(rel_path : string) ~(md : string) :
             in
             let new_children = reconcile_level old_child_pool node.children in
             let blk =
+              let is_done s =
+                match (Syntax.parse_block_meta s).todo with
+                | Some (Syntax.Done, _) -> true
+                | _ -> false
+              in
               match old_blk_opt with
               | Some ob ->
                   let changed =
                     ob.content <> node.text || ob.children <> new_children
                   in
+                  let completed_at =
+                    match (is_done ob.content, is_done node.text) with
+                    | false, true -> Some now
+                    | true, false -> None
+                    | _ -> ob.completed_at
+                  in
                   {
                     ob with
                     content = node.text;
                     children = new_children;
+                    completed_at;
                     updated_at = (if changed then now else ob.updated_at);
                   }
               | None ->
@@ -468,6 +480,8 @@ let reconcile_page_md ~now (doc : Doc.t) ~(rel_path : string) ~(md : string) :
                     children = new_children;
                     collapsed = false;
                     archived = false;
+                    archived_at = None;
+                    completed_at = (if is_done node.text then Some now else None);
                     snoozed_until = None;
                     pomo_done = 0;
                     created_at = now;

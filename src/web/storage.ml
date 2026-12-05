@@ -284,7 +284,8 @@ let flush_pending_save () =
                   ~finally:(fun () -> is_local_commit := false)
                   (fun () ->
                     Automerge_ffi.commit_block_content_update ~block_id
-                      ~content:blk.content ~updated_at:blk.updated_at h;
+                      ~content:blk.content ~completed_at:blk.completed_at
+                      ~updated_at:blk.updated_at h;
                     last_synced_doc := Some doc;
                     schedule_fast_cache_write doc))
           | None -> ())

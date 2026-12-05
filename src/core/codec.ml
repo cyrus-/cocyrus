@@ -21,6 +21,10 @@ let json_of_block (b : block) : Yojson.Safe.t =
       ("children", `List (List.map (fun s -> `String s) b.children));
       ("collapsed", `Bool b.collapsed);
       ("archived", `Bool b.archived);
+      ( "archived_at",
+        match b.archived_at with Some ts -> `Float ts | None -> `Null );
+      ( "completed_at",
+        match b.completed_at with Some ts -> `Float ts | None -> `Null );
       ( "snoozed_until",
         match b.snoozed_until with Some ts -> `Float ts | None -> `Null );
       ("pomo_done", `Int b.pomo_done);
@@ -58,6 +62,14 @@ let string_list_field obj key =
       List.filter_map (function `String s -> Some s | _ -> None) xs
   | _ -> []
 
+let float_opt_field obj key =
+  match List.assoc_opt key obj with
+  | Some v -> (
+      match float_of_json_opt v with
+      | Some f when f > 0.0 -> Some f
+      | _ -> None)
+  | None -> None
+
 let block_of_json = function
   | `Assoc fields ->
       let id = string_field fields "id" "" in
@@ -70,13 +82,9 @@ let block_of_json = function
             children = string_list_field fields "children";
             collapsed = bool_field fields "collapsed" false;
             archived = bool_field fields "archived" false;
-            snoozed_until =
-              (match List.assoc_opt "snoozed_until" fields with
-              | Some v -> (
-                  match float_of_json_opt v with
-                  | Some f when f > 0.0 -> Some f
-                  | _ -> None)
-              | None -> None);
+            archived_at = float_opt_field fields "archived_at";
+            completed_at = float_opt_field fields "completed_at";
+            snoozed_until = float_opt_field fields "snoozed_until";
             pomo_done = int_field fields "pomo_done" 0;
             created_at = float_field fields "created_at" 0.0;
             updated_at = float_field fields "updated_at" 0.0;

@@ -412,6 +412,8 @@ let import_yojson ?(config = default_config) ?(now = 1795950000000.0)
             children = child_ids;
             collapsed;
             archived = false;
+            archived_at = None;
+            completed_at = None;
             snoozed_until = None;
             pomo_done;
             created_at = rb.create_time;

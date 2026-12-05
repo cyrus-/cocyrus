@@ -47,14 +47,39 @@ let get_children doc = function
   | Block_parent bid -> (
       match get_block doc bid with Some b -> b.children | None -> [])
 
+let is_done_content s =
+  match (Syntax.parse_block_meta s).todo with
+  | Some (Syntax.Done, _) -> true
+  | _ -> false
+
+let next_completed_at ~now ~old_content ~new_content prev =
+  match (is_done_content old_content, is_done_content new_content) with
+  | false, true -> Some now
+  | true, false -> None
+  | true, true -> (match prev with Some _ -> prev | None -> Some now)
+  | false, false -> prev
+
 let make_block ~now ?(id = Id.fresh ()) ?(collapsed = false) ?(archived = false)
-    ?(snoozed_until = None) ?(pomo_done = 0) ?(children = []) content =
+    ?(archived_at = None) ?completed_at ?(snoozed_until = None) ?(pomo_done = 0)
+    ?(children = []) content =
+  let completed_at =
+    match completed_at with
+    | Some c -> c
+    | None -> if is_done_content content then Some now else None
+  in
+  let archived_at =
+    match archived_at with
+    | Some _ as a -> a
+    | None -> if archived then Some now else None
+  in
   {
     id;
     content;
     children;
     collapsed;
     archived;
+    archived_at;
+    completed_at;
     snoozed_until;
     pomo_done;
     created_at = now;
@@ -185,7 +210,12 @@ let update_block_content ~now doc block_id content =
   | None -> doc
   | Some b ->
       if b.content = content then doc
-      else put_block doc { b with content; updated_at = now }
+      else
+        let completed_at =
+          next_completed_at ~now ~old_content:b.content ~new_content:content
+            b.completed_at
+        in
+        put_block doc { b with content; completed_at; updated_at = now }
 
 let toggle_collapse doc block_id =
   match get_block doc block_id with
@@ -211,6 +241,7 @@ let toggle_archive ~now doc block_id =
           target with
           content = next_content;
           archived = next_archived;
+          archived_at = (if next_archived then Some now else None);
           snoozed_until = (if next_archived then None else target.snoozed_until);
           updated_at = now;
         }
@@ -235,6 +266,7 @@ let set_archived ~now ~archived doc block_ids =
                 target with
                 content = next_content;
                 archived;
+                archived_at = (if archived then Some now else None);
                 snoozed_until = (if archived then None else target.snoozed_until);
                 updated_at = now;
               })
@@ -278,7 +310,12 @@ let toggle_todo ~now doc block_id =
         match resolved_ref_block doc b with Some t -> t | None -> b
       in
       let next_content = Syntax.toggle_todo target.content in
-      put_block doc { target with content = next_content; updated_at = now }
+      let completed_at =
+        next_completed_at ~now ~old_content:target.content
+          ~new_content:next_content target.completed_at
+      in
+      put_block doc
+        { target with content = next_content; completed_at; updated_at = now }
 
 let set_todo_done ~now doc block_id =
   match get_block doc block_id with
@@ -288,7 +325,12 @@ let set_todo_done ~now doc block_id =
         match resolved_ref_block doc b with Some t -> t | None -> b
       in
       let next_content = Syntax.set_todo_state target.content Syntax.Done in
-      put_block doc { target with content = next_content; updated_at = now }
+      let completed_at =
+        next_completed_at ~now ~old_content:target.content
+          ~new_content:next_content target.completed_at
+      in
+      put_block doc
+        { target with content = next_content; completed_at; updated_at = now }
 
 let add_pomo_to_block ~now ~minutes doc block_id =
   match get_block doc block_id with
@@ -832,7 +874,12 @@ let toggle_todo_blocks ~now doc ids =
       | None -> d
       | Some cur ->
           let next_content = Syntax.set_todo_state cur.content next_state in
-          put_block d { cur with content = next_content; updated_at = now })
+          let completed_at =
+            next_completed_at ~now ~old_content:cur.content
+              ~new_content:next_content cur.completed_at
+          in
+          put_block d
+            { cur with content = next_content; completed_at; updated_at = now })
     doc targets
 
 let toggle_tag_blocks ~now ~tag doc ids =

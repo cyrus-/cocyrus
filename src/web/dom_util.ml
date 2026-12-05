@@ -60,6 +60,23 @@ let format_snooze_until (ts_ms : float) : string =
         (Date.month_short target.Date.month)
         target.Date.day time_s
 
+let format_short_date (ts_ms : float) : string =
+  let d = new%js Js.date_fromTimeValue (Js.number_of_float ts_ms) in
+  let y = d##getFullYear in
+  let m = d##getMonth + 1 in
+  let day = d##getDate in
+  let today = today_date () in
+  if y = today.Date.year then Printf.sprintf "%s %d" (Date.month_short m) day
+  else Printf.sprintf "%s %d, %d" (Date.month_short m) day y
+
+let format_full_date_time (ts_ms : float) : string =
+  let d = new%js Js.date_fromTimeValue (Js.number_of_float ts_ms) in
+  let y = d##getFullYear in
+  let m = d##getMonth + 1 in
+  let day = d##getDate in
+  let time_s = format_time_12h ~hour:d##getHours ~minute:d##getMinutes in
+  Printf.sprintf "%s %d, %d, %s" (Date.month_short m) day y time_s
+
 let iso_date_and_hhmm_of_ms (ts_ms : float) : string * string =
   let d = new%js Js.date_fromTimeValue (Js.number_of_float ts_ms) in
   let date_s =
