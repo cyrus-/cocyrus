@@ -32,9 +32,204 @@ type ui_prefs = {
 let current_mode : sync_mode ref = ref Dev_local
 let active_handle : Automerge_ffi.doc_handle option ref = ref None
 let last_synced_doc : Doc.t option ref = ref None
+let fast_boot_base_doc : Doc.t option ref = ref None
+let fast_boot_dirty_doc : Doc.t option ref = ref None
+let fast_cache_timer : Dom_html.timeout_id option ref = ref None
+let fast_cache_pending : Doc.t option ref = ref None
 let is_local_commit : bool ref = ref false
 let pending_text_edit : (Doc.block_id * Doc.t) option ref = ref None
 let pending_save_timer : Dom_html.timeout_id option ref = ref None
+
+(* Lightweight IndexedDB fast-boot snapshot store ("cocyrus-fast-cache") so
+   mobile/desktop reopen directly into your task list in <200ms while
+   automerge.wasm + cocyrus-automerge IndexedDB + WebSocket sync warm up in
+   the background. *)
+let with_fast_cache_db (cb : Js.Unsafe.any option -> unit) =
+  try
+    let idb = Js.Unsafe.get Dom_html.window (Js.string "indexedDB") in
+    if not (Js.Optdef.test idb) then cb None
+    else
+      let req =
+        Js.Unsafe.meth_call idb "open"
+          [| Js.Unsafe.inject (Js.string "cocyrus-fast-cache"); Js.Unsafe.inject 1 |]
+      in
+      Js.Unsafe.set req (Js.string "onupgradeneeded")
+        (Js.wrap_callback (fun _ ->
+             try
+               let db = Js.Unsafe.get req (Js.string "result") in
+               let names = Js.Unsafe.get db (Js.string "objectStoreNames") in
+               let has =
+                 Js.to_bool
+                   (Js.Unsafe.meth_call names "contains"
+                      [| Js.Unsafe.inject (Js.string "kv") |])
+               in
+               if not has then
+                 ignore
+                   (Js.Unsafe.meth_call db "createObjectStore"
+                      [| Js.Unsafe.inject (Js.string "kv") |])
+             with _ -> ()));
+      Js.Unsafe.set req (Js.string "onsuccess")
+        (Js.wrap_callback (fun _ ->
+             try cb (Some (Js.Unsafe.get req (Js.string "result")))
+             with _ -> cb None));
+      Js.Unsafe.set req (Js.string "onerror")
+        (Js.wrap_callback (fun _ -> cb None))
+  with _ -> cb None
+
+let idb_read_fast_doc (cb : Doc.t option -> unit) =
+  with_fast_cache_db (function
+    | None -> cb None
+    | Some db -> (
+        try
+          let tx =
+            Js.Unsafe.meth_call db "transaction"
+              [|
+                Js.Unsafe.inject (Js.string "kv");
+                Js.Unsafe.inject (Js.string "readonly");
+              |]
+          in
+          let store =
+            Js.Unsafe.meth_call tx "objectStore"
+              [| Js.Unsafe.inject (Js.string "kv") |]
+          in
+          let get_req =
+            Js.Unsafe.meth_call store "get"
+              [| Js.Unsafe.inject (Js.string "doc:v1") |]
+          in
+          Js.Unsafe.set get_req (Js.string "onsuccess")
+            (Js.wrap_callback (fun _ ->
+                 try
+                   let res = Js.Unsafe.get get_req (Js.string "result") in
+                   if Js.Optdef.test res && Js.Opt.test res then
+                     match Codec.of_string (Js.to_string res) with
+                     | Ok d when not (Doc.StringMap.is_empty d.pages) -> cb (Some d)
+                     | _ -> cb None
+                   else cb None
+                 with _ -> cb None));
+          Js.Unsafe.set get_req (Js.string "onerror")
+            (Js.wrap_callback (fun _ -> cb None))
+        with _ -> cb None))
+
+let idb_write_fast_doc_now (doc : Doc.t) =
+  if not (Doc.StringMap.is_empty doc.pages) then
+    with_fast_cache_db (function
+      | None -> ()
+      | Some db -> (
+          try
+            let payload = Codec.to_string doc in
+            let tx =
+              Js.Unsafe.meth_call db "transaction"
+                [|
+                  Js.Unsafe.inject (Js.string "kv");
+                  Js.Unsafe.inject (Js.string "readwrite");
+                |]
+            in
+            let store =
+              Js.Unsafe.meth_call tx "objectStore"
+                [| Js.Unsafe.inject (Js.string "kv") |]
+            in
+            ignore
+              (Js.Unsafe.meth_call store "put"
+                 [|
+                   Js.Unsafe.inject (Js.string payload);
+                   Js.Unsafe.inject (Js.string "doc:v1");
+                 |])
+          with _ -> ()))
+
+let idb_clear_fast_doc () =
+  (match !fast_cache_timer with
+  | Some tid ->
+      Dom_html.window##clearTimeout tid;
+      fast_cache_timer := None
+  | None -> ());
+  fast_cache_pending := None;
+  with_fast_cache_db (function
+    | None -> ()
+    | Some db -> (
+        try
+          let tx =
+            Js.Unsafe.meth_call db "transaction"
+              [|
+                Js.Unsafe.inject (Js.string "kv");
+                Js.Unsafe.inject (Js.string "readwrite");
+              |]
+          in
+          let store =
+            Js.Unsafe.meth_call tx "objectStore"
+              [| Js.Unsafe.inject (Js.string "kv") |]
+          in
+          ignore
+            (Js.Unsafe.meth_call store "delete"
+               [| Js.Unsafe.inject (Js.string "doc:v1") |])
+        with _ -> ()))
+
+let schedule_fast_cache_write ?(immediate = false) (doc : Doc.t) =
+  fast_cache_pending := Some doc;
+  (match !fast_cache_timer with
+  | Some tid ->
+      Dom_html.window##clearTimeout tid;
+      fast_cache_timer := None
+  | None -> ());
+  if immediate then (
+    fast_cache_pending := None;
+    idb_write_fast_doc_now doc)
+  else
+    fast_cache_timer :=
+      Some
+        (Dom_html.window##setTimeout
+           (Js.wrap_callback (fun () ->
+                fast_cache_timer := None;
+                match !fast_cache_pending with
+                | Some d ->
+                    fast_cache_pending := None;
+                    idb_write_fast_doc_now d
+                | None -> ()))
+           (Js.number_of_float 1200.0))
+
+let flush_fast_cache () =
+  match !fast_cache_pending with
+  | Some d -> schedule_fast_cache_write ~immediate:true d
+  | None -> ()
+
+let clear_shell_caches_then (cb : unit -> unit) =
+  try
+    let caches = Js.Unsafe.get Dom_html.window (Js.string "caches") in
+    if not (Js.Optdef.test caches) then cb ()
+    else
+      let kp = Js.Unsafe.meth_call caches "keys" [||] in
+      let p2 =
+        Js.Unsafe.meth_call kp "then"
+          [|
+            Js.Unsafe.inject
+              (Js.wrap_callback (fun keys_arr ->
+                   let n : int = Js.Unsafe.get keys_arr (Js.string "length") in
+                   let del_ps = new%js Js.array_empty in
+                   for i = 0 to n - 1 do
+                     let k = Js.to_string (Js.Unsafe.get keys_arr i) in
+                     if String.length k >= 14 && String.sub k 0 14 = "cocyrus-shell-"
+                     then
+                       let dp =
+                         Js.Unsafe.meth_call caches "delete"
+                           [| Js.Unsafe.inject (Js.string k) |]
+                       in
+                       ignore (del_ps##push dp)
+                   done;
+                   let promise_ctor =
+                     Js.Unsafe.get Js.Unsafe.global (Js.string "Promise")
+                   in
+                   let all_p =
+                     Js.Unsafe.meth_call promise_ctor "all"
+                       [| Js.Unsafe.inject del_ps |]
+                   in
+                   ignore
+                     (Js.Unsafe.meth_call all_p "then"
+                        [| Js.Unsafe.inject (Js.wrap_callback (fun _ -> cb ())) |])));
+          |]
+      in
+      ignore
+        (Js.Unsafe.meth_call p2 "catch"
+           [| Js.Unsafe.inject (Js.wrap_callback (fun _ -> cb ())) |])
+  with _ -> cb ()
 
 let default_prefs () =
   let vw = Dom_html.window##.innerWidth in
@@ -70,12 +265,12 @@ let save_local_storage_doc (doc : Doc.t) =
 
 let flush_pending_save () =
   cancel_pending_timer ();
-  match !pending_text_edit with
+  (match !pending_text_edit with
   | None -> ()
   | Some (block_id, doc) -> (
       pending_text_edit := None;
       match (!current_mode, !active_handle) with
-      | (Prod_synced | Prod_offline _), Some h -> (
+      | (Prod_synced | Prod_offline _ | Prod_connecting), Some h -> (
           match Doc.get_block doc block_id with
           | Some blk ->
               let prev_same =
@@ -90,10 +285,15 @@ let flush_pending_save () =
                   (fun () ->
                     Automerge_ffi.commit_block_content_update ~block_id
                       ~content:blk.content ~updated_at:blk.updated_at h;
-                    last_synced_doc := Some doc))
+                    last_synced_doc := Some doc;
+                    schedule_fast_cache_write doc))
           | None -> ())
+      | (Prod_synced | Prod_offline _ | Prod_connecting), None ->
+          fast_boot_dirty_doc := Some doc;
+          schedule_fast_cache_write ~immediate:true doc
       | Dev_local, _ -> save_local_storage_doc doc
-      | _ -> ())
+      | Prod_auth_required, _ -> ()));
+  flush_fast_cache ()
 
 let flush_pending_save_async () =
   if Option.is_some !pending_text_edit then
@@ -119,7 +319,7 @@ let save_block_edit_debounced ~(block_id : Doc.block_id) (doc : Doc.t) =
 let save_pomo_only (doc : Doc.t) =
   flush_pending_save ();
   match (!current_mode, !active_handle) with
-  | (Prod_synced | Prod_offline _), Some h ->
+  | (Prod_synced | Prod_offline _ | Prod_connecting), Some h ->
       let prev = Option.value !last_synced_doc ~default:Doc.empty in
       if doc.pomo <> prev.pomo then (
         is_local_commit := true;
@@ -127,14 +327,18 @@ let save_pomo_only (doc : Doc.t) =
           ~finally:(fun () -> is_local_commit := false)
           (fun () ->
             Automerge_ffi.commit_pomo_update ~pomo:doc.pomo h;
-            last_synced_doc := Some doc))
-  | (Prod_connecting | Prod_auth_required), _ -> ()
-  | Dev_local, _ | _, None -> save_local_storage_doc doc
+            last_synced_doc := Some doc;
+            schedule_fast_cache_write doc))
+  | (Prod_synced | Prod_offline _ | Prod_connecting), None ->
+      fast_boot_dirty_doc := Some doc;
+      schedule_fast_cache_write doc
+  | Prod_auth_required, _ -> ()
+  | Dev_local, _ -> save_local_storage_doc doc
 
 let save_doc (doc : Doc.t) =
   flush_pending_save ();
   match (!current_mode, !active_handle) with
-  | (Prod_synced | Prod_offline _), Some h ->
+  | (Prod_synced | Prod_offline _ | Prod_connecting), Some h ->
       let prev = Option.value !last_synced_doc ~default:Doc.empty in
       if doc != prev then (
         is_local_commit := true;
@@ -142,11 +346,15 @@ let save_doc (doc : Doc.t) =
           ~finally:(fun () -> is_local_commit := false)
           (fun () ->
             Automerge_ffi.commit_doc_diff ~prev ~next:doc h;
-            last_synced_doc := Some doc))
-  | (Prod_connecting | Prod_auth_required), _ ->
-      (* Wait for canonical Automerge doc before committing any writes *)
+            last_synced_doc := Some doc;
+            schedule_fast_cache_write doc))
+  | (Prod_synced | Prod_offline _ | Prod_connecting), None ->
+      fast_boot_dirty_doc := Some doc;
+      schedule_fast_cache_write ~immediate:true doc
+  | Prod_auth_required, _ ->
+      (* Wait for authentication before committing any writes *)
       ()
-  | Dev_local, _ | _, None -> save_local_storage_doc doc
+  | Dev_local, _ -> save_local_storage_doc doc
 
 let load_doc () : Doc.t option =
   match get_storage () with
@@ -253,6 +461,7 @@ let init_sync ~(on_doc : Doc.t -> unit) ~(on_status : sync_mode -> unit)
       fetch_text "api/status" (function
         | Ok (401, _) ->
             clear_cached_sync_config ();
+            idb_clear_fast_doc ();
             set_mode Prod_auth_required
         | Ok (200, body) ->
             if !current_mode <> Prod_synced then set_mode Prod_synced;
@@ -286,12 +495,32 @@ let init_sync ~(on_doc : Doc.t -> unit) ~(on_status : sync_mode -> unit)
           ~on_err:(fun err -> set_mode (Prod_offline err))
           ~on_ready:(fun () ->
             active_handle := Some handle;
+            (* If the user already made edits during fast-boot before Automerge
+               finished warming up, replay that exact CRDT diff now! *)
+            (match (!fast_boot_base_doc, !fast_boot_dirty_doc) with
+            | Some base, Some edited ->
+                fast_boot_base_doc := None;
+                fast_boot_dirty_doc := None;
+                is_local_commit := true;
+                Fun.protect
+                  ~finally:(fun () -> is_local_commit := false)
+                  (fun () ->
+                    Automerge_ffi.commit_doc_diff ~prev:base ~next:edited handle)
+            | _ ->
+                fast_boot_base_doc := None;
+                fast_boot_dirty_doc := None);
             (match Automerge_ffi.doc_of_handle handle with
             | Some d ->
+                let changed =
+                  match !last_synced_doc with
+                  | Some prev -> prev <> d
+                  | None -> true
+                in
                 last_synced_doc := Some d;
-                on_doc d
+                schedule_fast_cache_write d;
+                if changed then on_doc d
             | None -> ());
-            if not started_offline then set_mode Prod_synced;
+            if !current_mode = Prod_connecting then check_daemon_status ();
             Automerge_ffi.on_handle_change handle (fun () ->
                 if not !is_local_commit then
                   match Automerge_ffi.doc_of_handle handle with
@@ -303,6 +532,7 @@ let init_sync ~(on_doc : Doc.t -> unit) ~(on_status : sync_mode -> unit)
                       in
                       if changed then (
                         last_synced_doc := Some d;
+                        schedule_fast_cache_write d;
                         on_doc d)
                   | None -> ());
             (* Lightweight periodic health + live-reload version check *)
@@ -332,40 +562,86 @@ let init_sync ~(on_doc : Doc.t -> unit) ~(on_status : sync_mode -> unit)
             if started_offline then check_daemon_status ()))
       ()
   in
-  fetch_text "api/config" (function
-    | Error _ -> (
-        (* Network unavailable (e.g. Android offline or Mac asleep):
-           if we previously connected to a Prod daemon, boot from IndexedDB! *)
-        match load_cached_sync_config () with
-        | Some (doc_url, ws_path, cached_bv) ->
-            start_prod ~doc_url ~ws_path ~initial_bv:cached_bv
-              ~started_offline:true
-        | None -> set_mode Dev_local)
-    | Ok (401, _) ->
-        clear_cached_sync_config ();
-        set_mode Prod_auth_required
-    | Ok (status, body) ->
-        if status <> 200 then set_mode Dev_local
-        else (
-          try
-            match Yojson.Safe.from_string body with
-            | `Assoc fields ->
-                let str k d =
-                  match List.assoc_opt k fields with
-                  | Some (`String s) -> s
-                  | _ -> d
-                in
-                let mode_s = str "mode" "" in
-                let doc_url = str "docUrl" "" in
-                let ws_path = str "wsPath" "/sync" in
-                let bv = str "buildVersion" "" in
-                if mode_s <> "prod" || doc_url = "" then set_mode Dev_local
-                else (
-                  save_cached_sync_config ~doc_url ~ws_path ~build_version:bv;
-                  start_prod ~doc_url ~ws_path ~initial_bv:bv
-                    ~started_offline:false)
-            | _ -> set_mode Dev_local
-          with _ -> set_mode Dev_local))
+  match load_cached_sync_config () with
+  | Some (cached_doc_url, cached_ws_path, cached_bv) ->
+      (* Fast-boot path: NEVER block on network api/config!
+         1. Immediately paint from local IndexedDB fast-cache (<200ms).
+         2. Warm up Automerge IndexedDB + WebSocket sync in parallel.
+         3. Revalidate api/config (auth / buildVersion / docUrl) in background. *)
+      idb_read_fast_doc (function
+        | Some cached_doc
+          when Option.is_none !active_handle
+               && !current_mode <> Prod_auth_required ->
+            fast_boot_base_doc := Some cached_doc;
+            last_synced_doc := Some cached_doc;
+            on_doc cached_doc
+        | _ -> ());
+      start_prod ~doc_url:cached_doc_url ~ws_path:cached_ws_path
+        ~initial_bv:cached_bv ~started_offline:false;
+      fetch_text "api/config" (function
+        | Error _ ->
+            if !current_mode = Prod_connecting || !current_mode = Prod_synced then
+              set_mode (Prod_offline "Offline (saved locally in IndexedDB)")
+        | Ok (401, _) ->
+            clear_cached_sync_config ();
+            idb_clear_fast_doc ();
+            set_mode Prod_auth_required
+        | Ok (200, body) -> (
+            try
+              match Yojson.Safe.from_string body with
+              | `Assoc fields ->
+                  let str k d =
+                    match List.assoc_opt k fields with
+                    | Some (`String s) -> s
+                    | _ -> d
+                  in
+                  let doc_url = str "docUrl" "" in
+                  let ws_path = str "wsPath" cached_ws_path in
+                  let bv = str "buildVersion" "" in
+                  if doc_url <> "" && doc_url <> cached_doc_url then (
+                    save_cached_sync_config ~doc_url ~ws_path ~build_version:bv;
+                    idb_clear_fast_doc ();
+                    Dom_html.window##.location##reload)
+                  else if bv <> "" then (
+                    save_cached_sync_config ~doc_url:cached_doc_url ~ws_path
+                      ~build_version:bv;
+                    if cached_bv <> "" && bv <> cached_bv then
+                      on_update_available ()
+                    else if Option.is_some !active_handle && !current_mode = Prod_connecting
+                    then set_mode Prod_synced)
+              | _ -> ()
+            with _ -> ())
+        | _ -> ())
+  | None ->
+      fetch_text "api/config" (function
+        | Error _ -> set_mode Dev_local
+        | Ok (401, _) ->
+            clear_cached_sync_config ();
+            idb_clear_fast_doc ();
+            set_mode Prod_auth_required
+        | Ok (status, body) ->
+            if status <> 200 then set_mode Dev_local
+            else (
+              try
+                match Yojson.Safe.from_string body with
+                | `Assoc fields ->
+                    let str k d =
+                      match List.assoc_opt k fields with
+                      | Some (`String s) -> s
+                      | _ -> d
+                    in
+                    let mode_s = str "mode" "" in
+                    let doc_url = str "docUrl" "" in
+                    let ws_path = str "wsPath" "/sync" in
+                    let bv = str "buildVersion" "" in
+                    if mode_s <> "prod" || doc_url = "" then set_mode Dev_local
+                    else (
+                      save_cached_sync_config ~doc_url ~ws_path
+                        ~build_version:bv;
+                      start_prod ~doc_url ~ws_path ~initial_bv:bv
+                        ~started_offline:false)
+                | _ -> set_mode Dev_local
+              with _ -> set_mode Dev_local))
 
 let trigger_backup_now (cb : (string, string) result -> unit) =
   match !current_mode with

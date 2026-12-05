@@ -2694,10 +2694,14 @@ let boot () =
   (* Connect to local Automerge sync daemon if served from daily-driver port,
      or stay safely isolated in localStorage Dev sandbox otherwise.
      When a new app bundle is deployed, auto-reload cleanly across all clients! *)
+  let reload_scheduled = ref false in
   let schedule_safe_reload () =
-    Cycommon_web.Live_reload.reload_when_idle
-      ~last_activity_ms:(fun () -> st.last_edit_ts)
-      ()
+    if not !reload_scheduled then (
+      reload_scheduled := true;
+      Storage.clear_shell_caches_then (fun () ->
+          Cycommon_web.Live_reload.reload_when_idle
+            ~last_activity_ms:(fun () -> st.last_edit_ts)
+            ()))
   in
   Storage.init_sync
     ~on_doc:(fun d -> dispatch (State.Sync_remote_doc d))

@@ -11,7 +11,7 @@
 // v2: v1 caches belonged to the root-scoped worker that predates prefix support
 // (they are dropped on activate, and by deploy/sw-root-killswitch.js).
 const CACHE_PREFIX = "cocyrus-";
-const SHELL_CACHE = "cocyrus-shell-v2";
+const SHELL_CACHE = "cocyrus-shell-v3";
 const VENDOR_CACHE = "cocyrus-vendor-v2";
 
 const SCOPE = self.registration.scope; // e.g. "https://host/cocyrus/"
@@ -82,21 +82,24 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // App shell (HTML/CSS/JS/icons): network-first so deployments reload immediately,
-  // falling back cleanly to cache when offline or host is asleep.
+  // App shell (HTML/CSS/JS/icons): stale-while-revalidate for instant 0ms mobile
+  // cold launch, refreshing cache in the background (buildVersion polling in the
+  // app purges SHELL_CACHE before auto-reloading when a new release deploys).
   event.respondWith(
-    fetch(req, { cache: "no-store" })
-      .then((resp) => {
-        if (resp && resp.ok) {
-          const copy = resp.clone();
-          caches.open(SHELL_CACHE).then((cache) => cache.put(req, copy));
+    caches.open(SHELL_CACHE).then((cache) =>
+      cache.match(req).then((hit) => {
+        const net = fetch(req, { cache: "no-store" })
+          .then((resp) => {
+            if (resp && resp.ok) cache.put(req, resp.clone());
+            return resp;
+          })
+          .catch(() => hit || cache.match(abs("index.html")));
+        if (hit) {
+          event.waitUntil(net);
+          return hit;
         }
-        return resp;
+        return net;
       })
-      .catch(() =>
-        caches.open(SHELL_CACHE).then((cache) =>
-          cache.match(req).then((hit) => hit || cache.match(abs("index.html")))
-        )
-      )
+    )
   );
 });
