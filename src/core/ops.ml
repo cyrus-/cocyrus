@@ -930,3 +930,16 @@ let add_to_backlog ~now doc ?section_block_id text =
     let children = get_children doc parent in
     let doc = list_replace_children doc parent (children @ [ fresh.id ]) in
     (doc, Some fresh.id)
+
+let expand_ancestors (doc : Doc.t) (block_id : Doc.block_id) : Doc.t * bool =
+  match Doc.find_lineage doc block_id with
+  | None -> (doc, false)
+  | Some (_, ancs) ->
+      List.fold_left
+        (fun (d, changed) aid ->
+          match Doc.get_block d aid with
+          | Some b when b.collapsed ->
+              ( { d with blocks = Doc.StringMap.add aid { b with collapsed = false } d.blocks },
+                true )
+          | _ -> (d, changed))
+        (doc, false) ancs

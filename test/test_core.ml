@@ -67,7 +67,17 @@ let test_syntax () =
   Alcotest.(check string) "plain_label for image-only block" "[image]"
     (Syntax.plain_label "![image](api/media/abc123.png)");
   Alcotest.(check string) "plain_label for text + image block" "Whiteboard notes"
-    (Syntax.plain_label "Whiteboard notes ![image](api/media/abc123.png)")
+    (Syntax.plain_label "Whiteboard notes ![image](api/media/abc123.png)");
+  Alcotest.(check (option int)) "{{toc}} defaults to H1-H2" (Some 2)
+    (Syntax.parse_toc_block "{{toc}}");
+  Alcotest.(check (option int)) "{{outline}} defaults to H1-H2" (Some 2)
+    (Syntax.parse_toc_block "  {{ OUTLINE }}  ");
+  Alcotest.(check (option int)) "{{toc:3}} allows H1-H3" (Some 3)
+    (Syntax.parse_toc_block "{{toc:3}}");
+  Alcotest.(check (option int)) "{{toc:9}} rejected" None
+    (Syntax.parse_toc_block "{{toc:9}}");
+  Alcotest.(check (option int)) "normal text not toc" None
+    (Syntax.parse_toc_block "TODO read {{toc}} later")
 
 let test_outliner_ops () =
   Id.set_deterministic_seed 42;

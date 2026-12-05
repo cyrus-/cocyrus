@@ -221,7 +221,9 @@ let selectable_visible_ids (st : State.t) ~embed_host ~page_id ~zoom =
         ~expanded_snoozed:st.expanded_snoozed st.doc ~page_id ~zoom_block_id:zoom
       |> List.filter (fun bid ->
              match Doc.get_block st.doc bid with
-             | Some b -> not (Query.is_query_block b.content)
+             | Some b ->
+                 (not (Query.is_query_block b.content))
+                 && not (Syntax.is_toc_block b.content)
              | None -> false)
 
 (* Memoized unified top-to-bottom navigation slots for ↑/↓: O(1) cache hit while
@@ -261,6 +263,7 @@ let navigable_slots_arr (st : State.t) ~page_id ~zoom :
             | Some b when Query.is_query_block b.content ->
                 visible_embed_block_ids st ~host_block_id:bid
                 |> List.map (fun ebid -> (Some bid, ebid))
+            | Some b when Syntax.is_toc_block b.content -> []
             | Some _ -> [ (None, bid) ]
             | None -> [])
           raw_ids
@@ -1993,6 +1996,11 @@ let boot () =
               st.doc <- Ops.update_block_content ~now st.doc block_id cleaned;
               Storage.save_doc st.doc;
               dispatch (State.Open_snooze_picker [ block_id ]))
+            else if cmd_id = "toc" then (
+              State.push_undo st;
+              st.doc <- Ops.update_block_content ~now st.doc block_id "{{toc}}";
+              st.focused <- None;
+              save_and_render ())
             else (
               State.push_undo st;
               let cleaned = Outliner_view.strip_trailing_slash_token blk.content in
@@ -2411,6 +2419,12 @@ let boot () =
     | State.Close_streak_modal ->
         st.streak_modal <- None;
         render_modals ()
+    | State.Jump_to_heading { pane; block_id } ->
+        let doc2, expanded = Ops.expand_ancestors st.doc block_id in
+        if expanded then (
+          st.doc <- doc2;
+          save_and_render ());
+        Outliner_view.scroll_to_heading_in_pane ~pane ~block_id
     | State.Append_image_to_block { block_id; alt; url } -> (
         match Doc.get_block st.doc block_id with
         | None -> ()

@@ -635,7 +635,8 @@ let install_drag_select_listeners (st : State.t) dispatch =
                                           (not is_editing) && (not is_query_node)
                                           && meta.heading = 0
                                           && String.trim b.content <> ""
-                                          && not (Query.is_query_block b.content)
+                                          && (not (Query.is_query_block b.content))
+                                          && not (Syntax.is_toc_block b.content)
                                         in
                                         let rec_o =
                                           if b.archived then None
@@ -2143,7 +2144,10 @@ let populate_row_actions (st : State.t) dispatch (opts : pane_opts)
   let now = now_ms () in
   let meta = Syntax.parse_block_meta blk.content in
   let is_query =
-    match ctx with Normal_row -> Query.is_query_block blk.content | Embed_row _ -> false
+    match ctx with
+    | Normal_row ->
+        Query.is_query_block blk.content || Syntax.is_toc_block blk.content
+    | Embed_row _ -> false
   in
   let non_empty = (not is_query) && meta.heading = 0 && String.trim blk.content <> "" in
   let has_today = Syntax.has_tag ~tag:"today" blk.content in
@@ -2315,20 +2319,25 @@ let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context
   let is_query =
     ctx = Normal_row && (not is_editing) && Query.is_query_block blk.content
   in
+  let is_toc =
+    ctx = Normal_row && (not is_editing) && Syntax.is_toc_block blk.content
+  in
+  let is_widget = is_query || is_toc in
   let is_sel =
-    (not is_query)
+    (not is_widget)
     && is_block_selected st ~pane:opts.pane ~embed_host blk.id
   in
   let meta = Syntax.parse_block_meta blk.content in
   (match ctx with
   | Normal_row ->
       set_classes node_el
-        (Printf.sprintf "block-node%s%s%s%s%s%s%s%s"
+        (Printf.sprintf "block-node%s%s%s%s%s%s%s%s%s"
            (if is_editing then " is-editing" else "")
            (if is_raw_editing then " is-raw-editing" else "")
            (if is_pomo_active then " is-pomo-active" else "")
            (if meta.heading > 0 && depth = 0 then " is-section-root" else "")
            (if is_query then " is-query-node" else "")
+           (if is_toc then " is-toc-node" else "")
            (if is_sel then " is-selected" else "")
            (if blk.archived then " is-archived" else "")
            (if is_snz then " is-snoozed" else ""));
@@ -2351,7 +2360,7 @@ let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context
       ~cls:(match ctx with Normal_row -> "block-row" | Embed_row _ -> "block-row query-result-row")
       ()
   in
-  if not is_query then
+  if not is_widget then
     attach_selection_mousedown st dispatch row ~pane:opts.pane ~embed_host
       ~page_id:nav_page_id ~zoom:sel_zoom blk;
   if not is_raw_editing then
@@ -2377,7 +2386,7 @@ let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context
 
   (* Keep checkbox as bullet & drag handle in both resting AND WYSIWYG modes! *)
   let eff_todo =
-    if is_raw_editing || is_query then None
+    if is_raw_editing || is_widget then None
     else Render_inline.effective_todo_of_block st blk
   in
   let is_hr = edit_mode = None && Syntax.is_horizontal_rule blk.content in
@@ -2431,8 +2440,8 @@ let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context
   attach_drag_and_drop st dispatch node_el row drag_handle blk;
 
   let body_wrap = div ~cls:"block-body" () in
-  let show_snz_pill = snoozed_count > 0 && not is_query in
-  let show_arch_pill = archived_count > 0 && not is_query in
+  let show_snz_pill = snoozed_count > 0 && not is_widget in
+  let show_arch_pill = archived_count > 0 && not is_widget in
   let make_snooze_until_badge () =
     match blk.snoozed_until with
     | Some ts when is_snz ->
@@ -2452,7 +2461,7 @@ let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context
     | _ -> None
   in
   let make_streak_badge () =
-    if is_query || not (opts.is_daily_note || opts.is_template) then None
+    if is_widget || not (opts.is_daily_note || opts.is_template) then None
     else
       let as_of =
         if opts.is_daily_note then context_date_for_page st opts.page_id
@@ -2515,8 +2524,8 @@ let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context
                 if in_wrap then Js._true else on_margin_md ev))
            Js._false)
   | None -> (
-      match (ctx, Query.parse_block blk.content) with
-      | Normal_row, Some q ->
+      match (ctx, Query.parse_block blk.content, Syntax.parse_toc_block blk.content) with
+      | Normal_row, Some q, _ ->
           append body_wrap (render_query_embed st dispatch opts blk q);
           let below = div ~cls:"query-below-catcher" () in
           below##.title :=
@@ -2533,6 +2542,8 @@ let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context
                      { pane = opts.pane; block_id = blk.id });
                 Js._false);
           append body_wrap below
+      | Normal_row, None, Some max_level ->
+          append body_wrap (render_toc_widget st dispatch opts blk max_level)
       | _ ->
           let display =
             Render_inline.render_block_display ~show_checkbox:false st dispatch
@@ -2759,9 +2770,173 @@ and render_query_embed (st : State.t) dispatch (opts : pane_opts)
     append box list_el);
   box
 
+(* Render a sticky pinned outline ({{toc}} / {{outline}}) of page H1..H2 headings *)
+and render_toc_widget (st : State.t) dispatch (opts : pane_opts)
+    (blk : Doc.block) (max_level : int) =
+  let now = now_ms () in
+  let root_ids =
+    match opts.zoom_block_id with
+    | Some zid -> (
+        match Doc.get_block st.doc zid with
+        | Some zb -> zb.children
+        | None -> [])
+    | None -> (
+        match Doc.get_page st.doc opts.page_id with
+        | Some p -> p.children
+        | None -> [])
+  in
+  let headings = ref [] in
+  let visited = ref Doc.StringSet.empty in
+  let rec walk ids =
+    List.iter
+      (fun bid ->
+        if bid <> blk.id && not (Doc.StringSet.mem bid !visited) then (
+          visited := Doc.StringSet.add bid !visited;
+          match Doc.get_block st.doc bid with
+          | None -> ()
+          | Some b when Doc.is_block_hidden ~now_ms:now b -> ()
+          | Some b ->
+              let m = Syntax.parse_block_meta b.content in
+              if m.heading >= 1 && m.heading <= max_level then (
+                let lbl = Syntax.plain_label b.content in
+                if lbl <> "" && lbl <> "Untitled task" then
+                  headings := (b.id, m.heading, lbl) :: !headings);
+              walk b.children))
+      ids
+  in
+  walk root_ids;
+  let headings = List.rev !headings in
+  let count = List.length headings in
+  let card =
+    div
+      ~cls:(Printf.sprintf "toc-card%s" (if blk.collapsed then " is-collapsed" else ""))
+      ()
+  in
+  attach_raw_contextmenu dispatch card ~pane:opts.pane ~embed_host:None blk.id;
+  let toggle_b =
+    btn ~cls:"toc-toggle-btn"
+      ~title:
+        (if blk.collapsed then "Expand pinned outline"
+         else "Collapse pinned outline · Right-click to edit {{toc}}")
+      ~on_click:(fun ev ->
+        Dom_html.stopPropagation ev;
+        dispatch (State.Toggle_collapse blk.id))
+      ()
+  in
+  append toggle_b
+    (svg_icon ~cls:"icon-xxs"
+       (if blk.collapsed then Icons.chevron_right else Icons.chevron_down));
+  if blk.collapsed then (
+    append toggle_b
+      (span ~cls:"toc-collapsed-lbl"
+         ~txt:(Printf.sprintf "Outline · %d" count)
+         ());
+    append card toggle_b)
+  else (
+    let flow = div ~cls:"toc-flow" () in
+    append flow toggle_b;
+    if headings = [] then
+      append flow
+        (span ~cls:"toc-empty"
+           ~txt:"No # or ## headings yet · Right-click to edit {{toc}}"
+           ())
+    else
+      List.iter
+        (fun (hid, lvl, lbl) ->
+          let chip =
+            btn
+              ~cls:(Printf.sprintf "toc-chip is-h%d" lvl)
+              ~txt:lbl
+              ~title:("Jump to " ^ lbl)
+              ~on_click:(fun ev ->
+                Dom_html.stopPropagation ev;
+                pending_blur := None;
+                dispatch (State.Jump_to_heading { pane = opts.pane; block_id = hid }))
+              ()
+          in
+          append flow chip)
+        headings;
+    append card flow);
+  let edit_b =
+    btn ~cls:"toc-edit-btn" ~title:"Edit or remove {{toc}}" ~txt:"✎"
+      ~on_click:(fun ev ->
+        Dom_html.stopPropagation ev;
+        pending_blur := None;
+        dispatch
+          (State.Focus_block
+             {
+               pane = opts.pane;
+               embed_host = None;
+               block_id = blk.id;
+               mode = State.Raw;
+               caret = `End;
+             }))
+      ()
+  in
+  append card edit_b;
+  card
+
 let render_block_node (st : State.t) dispatch (opts : pane_opts) ~depth
     (blk : Doc.block) =
   render_node st dispatch opts ~ctx:Normal_row ~depth blk
+
+let scroll_to_heading_in_pane ~(pane : State.pane_id) ~(block_id : Doc.block_id) =
+  try
+    let scroll_id =
+      match pane with
+      | State.Main_pane -> "main-pane-scroll"
+      | State.Right_pane -> "right-pane-scroll"
+    in
+    let sel =
+      Printf.sprintf {|.block-node[data-node-pane="%s"][data-block-id="%s"]|}
+        (pane_attr pane) block_id
+    in
+    match
+      ( Js.Opt.to_option (doc##getElementById (Js.string scroll_id)),
+        Js.Opt.to_option (doc##querySelector (Js.string sel)) )
+    with
+    | Some scroller, Some target ->
+        let sc_rect = scroller##getBoundingClientRect in
+        let tg_rect = target##getBoundingClientRect in
+        let toc_h =
+          match
+            Js.Opt.to_option
+              (scroller##querySelector (Js.string ".block-node.is-toc-node"))
+          with
+          | Some toc_el ->
+              let r = toc_el##getBoundingClientRect in
+              Js.to_float r##.bottom -. Js.to_float r##.top +. 8.0
+          | None -> 8.0
+        in
+        let cur_top = Js.float_of_number scroller##.scrollTop in
+        let next_top =
+          max 0.0
+            (cur_top +. Js.to_float tg_rect##.top -. Js.to_float sc_rect##.top
+           -. toc_h)
+        in
+        ignore
+          (Js.Unsafe.meth_call scroller "scrollTo"
+             [|
+               Js.Unsafe.inject
+                 (Js.Unsafe.obj
+                    [|
+                      ("top", Js.Unsafe.inject next_top);
+                      ("behavior", Js.Unsafe.inject (Js.string "smooth"));
+                    |]);
+             |]);
+        (match Js.Opt.to_option (target##querySelector (Js.string ".block-row")) with
+        | Some row ->
+            row##.classList##remove (Js.string "is-jump-flash");
+            ignore row##.offsetWidth;
+            row##.classList##add (Js.string "is-jump-flash");
+            ignore
+              (win##setTimeout
+                 (Js.wrap_callback (fun () ->
+                      row##.classList##remove (Js.string "is-jump-flash")))
+                 (Js.number_of_float 1100.0))
+        | None -> ())
+    | _ -> ()
+  with _ -> ()
 
 (* O(1) in-place row swap for focus/caret movement on normal rows *)
 let patch_block_row_in_place (st : State.t) dispatch (opts : pane_opts)
@@ -2769,7 +2944,8 @@ let patch_block_row_in_place (st : State.t) dispatch (opts : pane_opts)
   match Doc.get_block st.doc block_id with
   | None -> false
   | Some blk ->
-      if Query.is_query_block blk.content then false
+      if Query.is_query_block blk.content || Syntax.is_toc_block blk.content then
+        false
       else
         match Hashtbl.find_opt node_dom_index (node_index_key opts.pane block_id) with
         | Some (node_el, depth)

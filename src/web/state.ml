@@ -308,6 +308,7 @@ type action =
   | Close_lightbox
   | Open_streak_modal of { key : string; label : string; as_of : Date.t }
   | Close_streak_modal
+  | Jump_to_heading of { pane : pane_id; block_id : Doc.block_id }
   | Append_image_to_block of { block_id : Doc.block_id; alt : string; url : string }
   | Show_toast of string
 
@@ -543,6 +544,7 @@ let all_slash_items =
     { cmd_id = "pomo25"; label = "Pomodoro 25m"; hint = "Insert {{pomo:25}} timer"; category = "Focus" };
     { cmd_id = "pomo15"; label = "Short Sprint 15m"; hint = "Insert {{pomo:15}} timer"; category = "Focus" };
     { cmd_id = "pomo50"; label = "Deep Work 50m"; hint = "Insert {{pomo:50}} timer"; category = "Focus" };
+    { cmd_id = "toc"; label = "Pinned Outline (TOC)"; hint = "{{toc}} sticky H1–H2 nav"; category = "Structure" };
     { cmd_id = "h2"; label = "Section Heading"; hint = "Format as ## Heading"; category = "Structure" };
     { cmd_id = "h3"; label = "Subheading"; hint = "Format as ### Subheading"; category = "Structure" };
     { cmd_id = "now"; label = "Current Time"; hint = "Insert HH:MM timestamp"; category = "Insert" };

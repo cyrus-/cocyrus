@@ -756,3 +756,26 @@ let next_recurrence_date ~(today : Date.t) ~(include_today : bool)
     else loop (Date.next_day d) (remaining - 1)
   in
   loop start 400
+
+(* Pinned page outline block: {{toc}}, {{outline}}, {{toc:2}}, {{toc:3}}, etc.
+   Returns [Some max_heading_level] (default 2 = H1 & H2). *)
+let parse_toc_block (raw : string) : int option =
+  let s = String.trim raw in
+  let len = String.length s in
+  if len < 7 || String.sub s 0 2 <> "{{" || String.sub s (len - 2) 2 <> "}}"
+  then None
+  else
+    let inner = String.lowercase_ascii (String.trim (String.sub s 2 (len - 4))) in
+    if inner = "toc" || inner = "outline" then Some 2
+    else
+      match String.split_on_char ':' inner with
+      | [ cmd; arg ] ->
+          let c = String.trim cmd in
+          if c = "toc" || c = "outline" then
+            match int_of_string_opt (String.trim arg) with
+            | Some n when n >= 1 && n <= 3 -> Some n
+            | _ -> None
+          else None
+      | _ -> None
+
+let is_toc_block (raw : string) : bool = Option.is_some (parse_toc_block raw)
