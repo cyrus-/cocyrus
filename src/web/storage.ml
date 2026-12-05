@@ -34,7 +34,9 @@ let active_handle : Automerge_ffi.doc_handle option ref = ref None
 let last_synced_doc : Doc.t option ref = ref None
 let fast_boot_base_doc : Doc.t option ref = ref None
 let fast_boot_dirty_doc : Doc.t option ref = ref None
+let fast_cache_db : Js.Unsafe.any option ref = ref None
 let fast_cache_timer : Dom_html.timeout_id option ref = ref None
+let fast_cache_idle_id : int option ref = ref None
 let fast_cache_pending : Doc.t option ref = ref None
 let is_local_commit : bool ref = ref false
 let pending_text_edit : (Doc.block_id * Doc.t) option ref = ref None
@@ -43,38 +45,71 @@ let pending_save_timer : Dom_html.timeout_id option ref = ref None
 (* Lightweight IndexedDB fast-boot snapshot store ("cocyrus-fast-cache") so
    mobile/desktop reopen directly into your task list in <200ms while
    automerge.wasm + cocyrus-automerge IndexedDB + WebSocket sync warm up in
-   the background. *)
+   the background. Reuses one open IDBDatabase handle to avoid open overhead. *)
 let with_fast_cache_db (cb : Js.Unsafe.any option -> unit) =
-  try
-    let idb = Js.Unsafe.get Dom_html.window (Js.string "indexedDB") in
-    if not (Js.Optdef.test idb) then cb None
-    else
-      let req =
-        Js.Unsafe.meth_call idb "open"
-          [| Js.Unsafe.inject (Js.string "cocyrus-fast-cache"); Js.Unsafe.inject 1 |]
-      in
-      Js.Unsafe.set req (Js.string "onupgradeneeded")
-        (Js.wrap_callback (fun _ ->
-             try
-               let db = Js.Unsafe.get req (Js.string "result") in
-               let names = Js.Unsafe.get db (Js.string "objectStoreNames") in
-               let has =
-                 Js.to_bool
-                   (Js.Unsafe.meth_call names "contains"
-                      [| Js.Unsafe.inject (Js.string "kv") |])
-               in
-               if not has then
-                 ignore
-                   (Js.Unsafe.meth_call db "createObjectStore"
-                      [| Js.Unsafe.inject (Js.string "kv") |])
-             with _ -> ()));
-      Js.Unsafe.set req (Js.string "onsuccess")
-        (Js.wrap_callback (fun _ ->
-             try cb (Some (Js.Unsafe.get req (Js.string "result")))
-             with _ -> cb None));
-      Js.Unsafe.set req (Js.string "onerror")
-        (Js.wrap_callback (fun _ -> cb None))
-  with _ -> cb None
+  match !fast_cache_db with
+  | Some db -> cb (Some db)
+  | None -> (
+      try
+        let idb = Js.Unsafe.get Dom_html.window (Js.string "indexedDB") in
+        if not (Js.Optdef.test idb) then cb None
+        else
+          let req =
+            Js.Unsafe.meth_call idb "open"
+              [| Js.Unsafe.inject (Js.string "cocyrus-fast-cache"); Js.Unsafe.inject 1 |]
+          in
+          Js.Unsafe.set req (Js.string "onupgradeneeded")
+            (Js.wrap_callback (fun _ ->
+                 try
+                   let db = Js.Unsafe.get req (Js.string "result") in
+                   let names = Js.Unsafe.get db (Js.string "objectStoreNames") in
+                   let has =
+                     Js.to_bool
+                       (Js.Unsafe.meth_call names "contains"
+                          [| Js.Unsafe.inject (Js.string "kv") |])
+                   in
+                   if not has then
+                     ignore
+                       (Js.Unsafe.meth_call db "createObjectStore"
+                          [| Js.Unsafe.inject (Js.string "kv") |])
+                 with _ -> ()));
+          Js.Unsafe.set req (Js.string "onsuccess")
+            (Js.wrap_callback (fun _ ->
+                 try
+                   let db = Js.Unsafe.get req (Js.string "result") in
+                   Js.Unsafe.set db (Js.string "onclose")
+                     (Js.wrap_callback (fun _ -> fast_cache_db := None));
+                   Js.Unsafe.set db (Js.string "onversionchange")
+                     (Js.wrap_callback (fun _ ->
+                          fast_cache_db := None;
+                          try ignore (Js.Unsafe.meth_call db "close" [||])
+                          with _ -> ()));
+                   fast_cache_db := Some db;
+                   cb (Some db)
+                 with _ -> cb None));
+          Js.Unsafe.set req (Js.string "onerror")
+            (Js.wrap_callback (fun _ -> cb None))
+      with _ -> cb None)
+
+let cancel_fast_cache_timers () =
+  (match !fast_cache_timer with
+  | Some tid ->
+      Dom_html.window##clearTimeout tid;
+      fast_cache_timer := None
+  | None -> ());
+  match !fast_cache_idle_id with
+  | Some iid ->
+      fast_cache_idle_id := None;
+      (try
+         let cancel_fn =
+           Js.Unsafe.get Dom_html.window (Js.string "cancelIdleCallback")
+         in
+         if Js.Optdef.test cancel_fn then
+           ignore
+             (Js.Unsafe.meth_call Dom_html.window "cancelIdleCallback"
+                [| Js.Unsafe.inject iid |])
+       with _ -> ())
+  | None -> ()
 
 let idb_read_fast_doc (cb : Doc.t option -> unit) =
   with_fast_cache_db (function
@@ -110,13 +145,37 @@ let idb_read_fast_doc (cb : Doc.t option -> unit) =
             (Js.wrap_callback (fun _ -> cb None))
         with _ -> cb None))
 
+(* Fast JSON payload for the IndexedDB fast-boot snapshot: when Automerge is
+   ready and caught up, stringify handle.docSync() directly in native JS/V8
+   (zero OCaml Yojson AST allocation, ~20x faster than Codec.to_string). *)
+let fast_cache_js_payload (doc : Doc.t) : Js.Unsafe.any =
+  let native_opt =
+    match (!active_handle, !pending_text_edit) with
+    | Some h, None -> (
+        match Automerge_ffi.raw_doc_sync h with
+        | Some raw -> (
+            try
+              let json_obj =
+                Js.Unsafe.get Js.Unsafe.global (Js.string "JSON")
+              in
+              Some
+                (Js.Unsafe.meth_call json_obj "stringify"
+                   [| Js.Unsafe.inject raw |])
+            with _ -> None)
+        | None -> None)
+    | _ -> None
+  in
+  match native_opt with
+  | Some js_str -> js_str
+  | None -> Js.Unsafe.inject (Js.string (Codec.to_string doc))
+
 let idb_write_fast_doc_now (doc : Doc.t) =
   if not (Doc.StringMap.is_empty doc.pages) then
     with_fast_cache_db (function
       | None -> ()
       | Some db -> (
           try
-            let payload = Codec.to_string doc in
+            let payload_js = fast_cache_js_payload doc in
             let tx =
               Js.Unsafe.meth_call db "transaction"
                 [|
@@ -130,18 +189,11 @@ let idb_write_fast_doc_now (doc : Doc.t) =
             in
             ignore
               (Js.Unsafe.meth_call store "put"
-                 [|
-                   Js.Unsafe.inject (Js.string payload);
-                   Js.Unsafe.inject (Js.string "doc:v1");
-                 |])
-          with _ -> ()))
+                 [| payload_js; Js.Unsafe.inject (Js.string "doc:v1") |])
+          with _ -> fast_cache_db := None))
 
 let idb_clear_fast_doc () =
-  (match !fast_cache_timer with
-  | Some tid ->
-      Dom_html.window##clearTimeout tid;
-      fast_cache_timer := None
-  | None -> ());
+  cancel_fast_cache_timers ();
   fast_cache_pending := None;
   with_fast_cache_db (function
     | None -> ()
@@ -163,28 +215,45 @@ let idb_clear_fast_doc () =
                [| Js.Unsafe.inject (Js.string "doc:v1") |])
         with _ -> ()))
 
+let run_pending_fast_cache_write () =
+  match !fast_cache_pending with
+  | Some d ->
+      fast_cache_pending := None;
+      idb_write_fast_doc_now d
+  | None -> ()
+
 let schedule_fast_cache_write ?(immediate = false) (doc : Doc.t) =
   fast_cache_pending := Some doc;
-  (match !fast_cache_timer with
-  | Some tid ->
-      Dom_html.window##clearTimeout tid;
-      fast_cache_timer := None
-  | None -> ());
-  if immediate then (
-    fast_cache_pending := None;
-    idb_write_fast_doc_now doc)
+  cancel_fast_cache_timers ();
+  if immediate then run_pending_fast_cache_write ()
   else
     fast_cache_timer :=
       Some
         (Dom_html.window##setTimeout
            (Js.wrap_callback (fun () ->
                 fast_cache_timer := None;
-                match !fast_cache_pending with
-                | Some d ->
-                    fast_cache_pending := None;
-                    idb_write_fast_doc_now d
-                | None -> ()))
-           (Js.number_of_float 1200.0))
+                let ric =
+                  Js.Unsafe.get Dom_html.window
+                    (Js.string "requestIdleCallback")
+                in
+                if Js.Optdef.test ric then (
+                  let opts =
+                    Js.Unsafe.obj
+                      [| ("timeout", Js.Unsafe.inject 3000) |]
+                  in
+                  let iid : int =
+                    Js.Unsafe.meth_call Dom_html.window "requestIdleCallback"
+                      [|
+                        Js.Unsafe.inject
+                          (Js.wrap_callback (fun _ ->
+                               fast_cache_idle_id := None;
+                               run_pending_fast_cache_write ()));
+                        Js.Unsafe.inject opts;
+                      |]
+                  in
+                  fast_cache_idle_id := Some iid)
+                else run_pending_fast_cache_write ()))
+           (Js.number_of_float 4000.0))
 
 let flush_fast_cache () =
   match !fast_cache_pending with
@@ -265,7 +334,7 @@ let save_local_storage_doc (doc : Doc.t) =
 
 let flush_pending_save () =
   cancel_pending_timer ();
-  (match !pending_text_edit with
+  match !pending_text_edit with
   | None -> ()
   | Some (block_id, doc) -> (
       pending_text_edit := None;
@@ -291,9 +360,12 @@ let flush_pending_save () =
           | None -> ())
       | (Prod_synced | Prod_offline _ | Prod_connecting), None ->
           fast_boot_dirty_doc := Some doc;
-          schedule_fast_cache_write ~immediate:true doc
+          schedule_fast_cache_write doc
       | Dev_local, _ -> save_local_storage_doc doc
-      | Prod_auth_required, _ -> ()));
+      | Prod_auth_required, _ -> ())
+
+let flush_all_for_lifecycle () =
+  flush_pending_save ();
   flush_fast_cache ()
 
 let flush_pending_save_async () =
@@ -310,12 +382,14 @@ let save_block_edit_debounced ~(block_id : Doc.block_id) (doc : Doc.t) =
   | Some (prev_bid, _) when prev_bid <> block_id -> flush_pending_save ()
   | _ -> ());
   pending_text_edit := Some (block_id, doc);
+  (* Also push back any pending fast-cache write while actively typing *)
+  if Option.is_some !fast_cache_pending then schedule_fast_cache_write doc;
   cancel_pending_timer ();
   pending_save_timer :=
     Some
       (Dom_html.window##setTimeout
          (Js.wrap_callback (fun () -> flush_pending_save ()))
-         (Js.number_of_float 250.0))
+         (Js.number_of_float 450.0))
 
 let save_pomo_only (doc : Doc.t) =
   flush_pending_save ();
@@ -351,7 +425,7 @@ let save_doc (doc : Doc.t) =
             schedule_fast_cache_write doc))
   | (Prod_synced | Prod_offline _ | Prod_connecting), None ->
       fast_boot_dirty_doc := Some doc;
-      schedule_fast_cache_write ~immediate:true doc
+      schedule_fast_cache_write doc
   | Prod_auth_required, _ ->
       (* Wait for authentication before committing any writes *)
       ()

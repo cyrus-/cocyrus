@@ -6,7 +6,7 @@
 type index = {
   template_keys : Doc.StringSet.t;
   tracked_keys : Doc.StringSet.t;
-  done_by_key : (string, Doc.StringSet.t) Hashtbl.t;
+  done_by_key : Doc.StringSet.t Doc.StringMap.t;
   daily_dates : Doc.StringSet.t;
 }
 
@@ -38,13 +38,18 @@ let canonical_key (raw : string) : string =
 let index_cache : (Doc.t * index) option ref = ref None
 let stats_cache : (Doc.t * string * (string, stats) Hashtbl.t) option ref = ref None
 
-let add_done tbl key iso =
+let add_done (m : Doc.StringSet.t Doc.StringMap.t) key iso =
   let prev =
-    match Hashtbl.find_opt tbl key with
+    match Doc.StringMap.find_opt key m with
     | Some s -> s
     | None -> Doc.StringSet.empty
   in
-  Hashtbl.replace tbl key (Doc.StringSet.add iso prev)
+  Doc.StringMap.add key (Doc.StringSet.add iso prev) m
+
+let remove_done (m : Doc.StringSet.t Doc.StringMap.t) key iso =
+  match Doc.StringMap.find_opt key m with
+  | None -> m
+  | Some s -> Doc.StringMap.add key (Doc.StringSet.remove iso s) m
 
 let build_index (doc : Doc.t) : index =
   (* 1. Collect canonical keys tagged #streak in any Template page *)
@@ -64,7 +69,7 @@ let build_index (doc : Doc.t) : index =
             acc ids)
       doc.pages Doc.StringSet.empty
   in
-  let done_by_key : (string, Doc.StringSet.t) Hashtbl.t = Hashtbl.create 16 in
+  let done_by_key = ref Doc.StringMap.empty in
   let daily_dates = ref Doc.StringSet.empty in
   let extra_keys = ref Doc.StringSet.empty in
   let daily_pages = ref [] in
@@ -98,7 +103,7 @@ let build_index (doc : Doc.t) : index =
                   if has_tag && not (Doc.StringSet.mem k template_keys) then
                     extra_keys := Doc.StringSet.add k !extra_keys;
                   if is_done && Doc.StringSet.mem k template_keys then
-                    add_done done_by_key k iso)))
+                    done_by_key := add_done !done_by_key k iso)))
         ids)
     !daily_pages;
   (* 3. If any ad-hoc daily #streak keys were found outside templates, backfill
@@ -115,7 +120,7 @@ let build_index (doc : Doc.t) : index =
                 | Some (Syntax.Done, _) ->
                     let k = canonical_key b.content in
                     if k <> "" && Doc.StringSet.mem k !extra_keys then
-                      add_done done_by_key k iso
+                      done_by_key := add_done !done_by_key k iso
                 | _ -> ())
             | None -> ())
           ids)
@@ -124,7 +129,7 @@ let build_index (doc : Doc.t) : index =
   {
     template_keys;
     tracked_keys;
-    done_by_key;
+    done_by_key = !done_by_key;
     daily_dates = !daily_dates;
   }
 
@@ -135,6 +140,75 @@ let index_of_doc (doc : Doc.t) : index =
       let idx = build_index doc in
       index_cache := Some (doc, idx);
       idx
+
+let is_done_content s =
+  match (Syntax.parse_block_meta s).todo with
+  | Some (Syntax.Done, _) -> true
+  | _ -> false
+
+(* O(1) incremental cache carry-forward for single-block edits/toggles so typing
+   or checking off items never triggers a full scan of historical daily notes. *)
+let note_block_change ~(prev_doc : Doc.t) ~(next_doc : Doc.t)
+    ~(block_id : Doc.block_id) : unit =
+  match !index_cache with
+  | Some (d, idx) when d == prev_doc && prev_doc.pages == next_doc.pages -> (
+      match (Doc.get_block prev_doc block_id, Doc.get_block next_doc block_id) with
+      | Some pb, Some nb ->
+          let p_done = is_done_content pb.content in
+          let n_done = is_done_content nb.content in
+          let p_tag = Syntax.has_tag ~tag:"streak" pb.content in
+          let n_tag = Syntax.has_tag ~tag:"streak" nb.content in
+          let carry_unchanged () =
+            index_cache := Some (next_doc, idx);
+            match !stats_cache with
+            | Some (sd, iso, t) when sd == prev_doc ->
+                stats_cache := Some (next_doc, iso, t)
+            | _ -> ()
+          in
+          if (not p_done) && (not n_done) && (not p_tag) && (not n_tag) then
+            carry_unchanged ()
+          else if p_tag = n_tag then (
+            let p_key = if p_done || p_tag then canonical_key pb.content else "" in
+            let n_key = if n_done || n_tag then canonical_key nb.content else "" in
+            if p_done = n_done && p_key = n_key then carry_unchanged ()
+            else if
+              (not p_tag)
+              && (p_key = "" || not (Doc.StringSet.mem p_key idx.tracked_keys))
+              && (n_key = "" || not (Doc.StringSet.mem n_key idx.tracked_keys))
+            then carry_unchanged ()
+            else if p_key = n_key && n_key <> "" && Doc.StringSet.mem n_key idx.tracked_keys
+            then (
+              match
+                Option.bind
+                  (Doc.find_page_of_block next_doc block_id)
+                  (Doc.get_page next_doc)
+              with
+              | Some { Doc.kind = Doc.Daily iso; children; _ } ->
+                  let still_done =
+                    n_done
+                    || List.exists
+                         (fun bid ->
+                           match Doc.get_block next_doc bid with
+                           | Some b ->
+                               is_done_content b.content
+                               && canonical_key b.content = n_key
+                           | None -> false)
+                         (Doc.subtree_ids next_doc children)
+                  in
+                  let done_by_key =
+                    if still_done then add_done idx.done_by_key n_key iso
+                    else remove_done idx.done_by_key n_key iso
+                  in
+                  index_cache := Some (next_doc, { idx with done_by_key });
+                  (match !stats_cache with
+                  | Some (sd, s_iso, t) when sd == prev_doc ->
+                      Hashtbl.remove t n_key;
+                      stats_cache := Some (next_doc, s_iso, t)
+                  | _ -> ())
+              | Some _ -> carry_unchanged ()
+              | None -> ()))
+      | _ -> ())
+  | _ -> ()
 
 let is_block_tracked (doc : Doc.t) (blk : Doc.block) : bool =
   let meta = Syntax.parse_block_meta blk.content in
@@ -151,7 +225,7 @@ let is_block_tracked (doc : Doc.t) (blk : Doc.block) : bool =
 let compute_stats ~(as_of : Date.t) ~(label : string) (idx : index) (key : string) :
     stats =
   let done_dates =
-    match Hashtbl.find_opt idx.done_by_key key with
+    match Doc.StringMap.find_opt key idx.done_by_key with
     | Some s -> s
     | None -> Doc.StringSet.empty
   in

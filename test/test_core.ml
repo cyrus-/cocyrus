@@ -875,14 +875,34 @@ let test_streaks () =
   Alcotest.(check int) "best streak captures earlier 5-day run" 5 s_pending.best;
   Alcotest.(check int) "total_done counts all 8 historical days" 8 s_pending.total_done;
 
-  (* Checking off today extends current streak 3 -> 4 *)
-  let doc = Ops.toggle_todo ~now doc today_bid in
+  (* Checking off today extends current streak 3 -> 4 (and incremental cache stays exact) *)
+  let prev_doc = doc in
+  let doc = Ops.toggle_todo ~now prev_doc today_bid in
+  Streak.note_block_change ~prev_doc ~next_doc:doc ~block_id:today_bid;
   let done_blk = Option.get (Doc.get_block doc today_bid) in
   let s_done = Option.get (Streak.stats_for_block doc ~as_of:nov20 done_blk) in
   Alcotest.(check int) "checking off extends streak to 4" 4 s_done.current;
   Alcotest.(check bool) "done_today is true after DONE" true s_done.done_today;
   Alcotest.(check int) "best remains 5" 5 s_done.best;
-  Alcotest.(check int) "total_done is now 9" 9 s_done.total_done
+  Alcotest.(check int) "total_done is now 9" 9 s_done.total_done;
+
+  (* Editing an unrelated block carries streak cache forward without breaking stats *)
+  let prev_doc2 = doc in
+  let doc =
+    Ops.update_block_content ~now prev_doc2 untracked_bid "TODO random errand edited"
+  in
+  Streak.note_block_change ~prev_doc:prev_doc2 ~next_doc:doc ~block_id:untracked_bid;
+  let s_still = Option.get (Streak.stats_for_block doc ~as_of:nov20 done_blk) in
+  Alcotest.(check int) "unrelated edit preserves streak 4" 4 s_still.current;
+
+  (* Unchecking today via incremental cache drops streak back 4 -> 3 *)
+  let prev_doc3 = doc in
+  let doc = Ops.toggle_todo ~now prev_doc3 today_bid in
+  Streak.note_block_change ~prev_doc:prev_doc3 ~next_doc:doc ~block_id:today_bid;
+  let undone_blk = Option.get (Doc.get_block doc today_bid) in
+  let s_undone = Option.get (Streak.stats_for_block doc ~as_of:nov20 undone_blk) in
+  Alcotest.(check int) "unchecking reverts streak to 3" 3 s_undone.current;
+  Alcotest.(check bool) "done_today is false after uncheck" false s_undone.done_today
 
 let () =
   Alcotest.run "cocyrus_core"

@@ -399,25 +399,36 @@ let rec render_wysiwyg_tokens ?(depth = 0) (st : State.t) tokens container =
     tokens
 
 let replace_nbsp s =
-  (* Replace UTF-8 NBSP (\xC2\xA0) with regular ASCII space *)
-  let len = String.length s in
-  let buf = Buffer.create len in
-  let rec loop i =
-    if i >= len then ()
-    else if i + 1 < len && Char.code s.[i] = 0xC2 && Char.code s.[i + 1] = 0xA0
-    then (
-      Buffer.add_char buf ' ';
-      loop (i + 2))
-    else (
-      Buffer.add_char buf s.[i];
-      loop (i + 1))
-  in
-  loop 0;
-  Buffer.contents buf
+  (* Replace UTF-8 NBSP (\xC2\xA0) with regular ASCII space — fast-path when
+     no 0xC2 byte is present so plain ASCII typing allocates zero Buffers. *)
+  if not (String.contains s '\xc2') then s
+  else
+    let len = String.length s in
+    let buf = Buffer.create len in
+    let rec loop i =
+      if i >= len then ()
+      else if i + 1 < len && Char.code s.[i] = 0xC2 && Char.code s.[i + 1] = 0xA0
+      then (
+        Buffer.add_char buf ' ';
+        loop (i + 2))
+      else (
+        Buffer.add_char buf s.[i];
+        loop (i + 1))
+    in
+    loop 0;
+    Buffer.contents buf
 
 (* Losslessly serialize a WYSIWYG contenteditable DOM subtree (or Range fragment)
    back into canonical Markdown/Roam syntax. *)
 let serialize_editable_node (root : #Dom.node Js.t) : string =
+  let child_els_any = Js.Unsafe.get root (Js.string "childElementCount") in
+  if Js.Optdef.test child_els_any && (Obj.magic child_els_any : int) = 0 then
+    let tc : Js.js_string Js.t Js.Opt.t =
+      Js.Unsafe.get root (Js.string "textContent")
+    in
+    let s = Js.Opt.case tc (fun () -> "") Js.to_string in
+    replace_nbsp s
+  else
   let buf = Buffer.create 64 in
   let rec emit_children (parent : Dom.node Js.t) =
     let nodes = parent##.childNodes in

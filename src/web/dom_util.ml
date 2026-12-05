@@ -1007,6 +1007,9 @@ let toggle_selection_highlight (el : #Dom_html.element Js.t) : bool =
    <span style="..."> / <font> elements left behind after deleting styled text). *)
 let normalize_wysiwyg_inline_spans (ed : #Dom_html.element Js.t) =
   try
+    let child_els : int = Js.Unsafe.get ed (Js.string "childElementCount") in
+    if child_els = 0 then ()
+    else
     let ed_node = (ed :> Dom.node Js.t) in
     let unwrap_el (el : Dom_html.element Js.t) =
       match Js.Opt.to_option el##.parentNode with

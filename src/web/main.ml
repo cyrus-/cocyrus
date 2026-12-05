@@ -673,20 +673,6 @@ let boot () =
           clear_children floating_slot;
         Outliner_view.restore_focus st)
 
-  and page_needs_live_mirror (page_id : Doc.page_id) (edited_bid : Doc.block_id) =
-    match Doc.get_page st.doc page_id with
-    | None -> false
-    | Some p ->
-        let ids = Doc.subtree_ids st.doc p.children in
-        List.exists
-          (fun bid ->
-            bid = edited_bid
-            ||
-            match Doc.get_block st.doc bid with
-            | Some b -> Query.is_query_block b.content
-            | None -> false)
-          ids
-
   and show_toast msg =
     st.toast <- Some msg;
     render_modals ();
@@ -931,39 +917,65 @@ let boot () =
             | None -> ());
           st.last_edit_block_id <- Some block_id;
           st.last_edit_ts <- now;
-          st.doc <- Ops.update_block_content ~now st.doc block_id content;
+          let prev_doc = st.doc in
+          let next_doc = Ops.update_block_content ~now prev_doc block_id content in
+          Streak.note_block_change ~prev_doc ~next_doc ~block_id;
+          st.doc <- next_doc;
           sync_pomo_duration_if_changed st ~block_id ~old_content:prev_content
             ~new_content:content;
           Storage.save_block_edit_debounced ~block_id st.doc;
-          let need_opp_render =
+          let opp_pane =
             match pane with
-            | State.Main_pane ->
-                st.right_open
-                && page_needs_live_mirror st.right_active_tab block_id
-            | State.Right_pane -> (
-                match st.main_view with
-                | State.Page_view { page_id; _ } ->
-                    page_needs_live_mirror page_id block_id
-                | _ -> false)
+            | State.Main_pane -> State.Right_pane
+            | State.Right_pane -> State.Main_pane
           in
-          if need_opp_render then (
-            (match !opposite_pane_timer with
-            | Some tid -> win##clearTimeout tid
-            | None -> ());
-            opposite_pane_timer :=
-              Some
-                (win##setTimeout
-                   (Js.wrap_callback (fun () ->
-                        opposite_pane_timer := None;
-                        st.is_rendering <- true;
-                        Fun.protect
-                          ~finally:(fun () -> st.is_rendering <- false)
-                          (fun () ->
-                            match pane with
-                            | State.Main_pane ->
-                                if st.right_open then render_right_slot ()
-                            | State.Right_pane -> render_main_slot ())))
-                   (Js.number_of_float 180.0))))
+          let opp_visible =
+            match opp_pane with
+            | State.Right_pane -> st.right_open
+            | State.Main_pane -> true
+          in
+          if opp_visible then (
+            let opp_has_blk = Outliner_view.pane_has_block opp_pane block_id in
+            let opp_has_queries = Outliner_view.pane_has_queries opp_pane in
+            let query_membership_changed =
+              opp_has_queries
+              && (Query.is_query_block prev_content <> Query.is_query_block content
+                 || Syntax.has_tag ~tag:"today" prev_content
+                    <> Syntax.has_tag ~tag:"today" content
+                 || Syntax.extract_page_links prev_content
+                    <> Syntax.extract_page_links content
+                 || (Syntax.parse_block_meta prev_content).todo
+                    <> (Syntax.parse_block_meta content).todo)
+            in
+            if opp_has_blk || query_membership_changed then (
+              (match !opposite_pane_timer with
+              | Some tid -> win##clearTimeout tid
+              | None -> ());
+              let delay_ms = if query_membership_changed then 320.0 else 150.0 in
+              opposite_pane_timer :=
+                Some
+                  (win##setTimeout
+                     (Js.wrap_callback (fun () ->
+                          opposite_pane_timer := None;
+                          st.is_rendering <- true;
+                          Fun.protect
+                            ~finally:(fun () -> st.is_rendering <- false)
+                            (fun () ->
+                              let patched_in_place =
+                                (not query_membership_changed)
+                                &&
+                                match pane_opts_for opp_pane with
+                                | Some opts ->
+                                    Outliner_view.patch_block_in_pane st dispatch
+                                      opts ~block_id
+                                | None -> false
+                              in
+                              if not patched_in_place then
+                                match opp_pane with
+                                | State.Right_pane ->
+                                    if st.right_open then render_right_slot ()
+                                | State.Main_pane -> render_main_slot ())))
+                     (Js.number_of_float delay_ms)))))
     | State.Promote_wysiwyg_block { pane; embed_host; block_id; content; caret } ->
         State.push_undo st;
         let prev_content =
@@ -1669,7 +1681,10 @@ let boot () =
           match Doc.get_block st.doc block_id with Some b -> b.content | None -> ""
         in
         State.push_undo st;
-        st.doc <- Ops.toggle_todo ~now st.doc block_id;
+        let prev_doc = st.doc in
+        let next_doc = Ops.toggle_todo ~now prev_doc block_id in
+        Streak.note_block_change ~prev_doc ~next_doc ~block_id;
+        st.doc <- next_doc;
         let new_content =
           match Doc.get_block st.doc block_id with Some b -> b.content | None -> ""
         in
@@ -2696,11 +2711,17 @@ let boot () =
             |]))
    with _ -> ());
 
-  (* Flush any debounced text edit before tab closes or hides *)
+  (* Flush any debounced text edit & fast-boot snapshot before tab closes or hides *)
   ignore
     (Dom_html.addEventListener win (Dom.Event.make "beforeunload")
        (Dom_html.handler (fun _ ->
-            Storage.flush_pending_save ();
+            Storage.flush_all_for_lifecycle ();
+            Js._true))
+       Js._false);
+  ignore
+    (Dom_html.addEventListener win (Dom.Event.make "pagehide")
+       (Dom_html.handler (fun _ ->
+            Storage.flush_all_for_lifecycle ();
             Js._true))
        Js._false);
   ignore
@@ -2709,7 +2730,7 @@ let boot () =
             let hidden : bool =
               Js.to_bool (Js.Unsafe.get doc (Js.string "hidden"))
             in
-            if hidden then Storage.flush_pending_save ()
+            if hidden then Storage.flush_all_for_lifecycle ()
             else (
               tick_pomo ();
               check_expired_snoozes ());

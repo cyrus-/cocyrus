@@ -878,40 +878,46 @@ let render_editor (st : State.t) dispatch (opts : pane_opts)
         auto_resize_textarea ta;
         dispatch
           (State.Edit_block_live { pane = opts.pane; block_id = blk.id; content });
-        let caret, _ = get_caret ta in
-        let x, top_y, bottom_y = get_rect ta in
-        (match detect_slash_trigger content caret with
-        | Some q ->
-            dispatch
-              (State.Open_slash_menu
-                 {
-                   pane = opts.pane;
-                   embed_host;
-                   block_id = blk.id;
-                   query = q;
-                   selected = 0;
-                   x;
-                   top_y;
-                   bottom_y;
-                 })
-        | None -> (
-            if Option.is_some st.slash_menu then dispatch State.Close_slash_menu;
-            match detect_link_trigger content caret with
-            | Some q ->
-                dispatch
-                  (State.Open_link_menu
-                     {
-                       pane = opts.pane;
-                       embed_host;
-                       block_id = blk.id;
-                       query = q;
-                       selected = 0;
-                       x;
-                       top_y;
-                       bottom_y;
-                     })
-            | None ->
-                if Option.is_some st.link_menu then dispatch State.Close_link_menu));
+        let need_trigger_check =
+          Option.is_some st.slash_menu || Option.is_some st.link_menu
+          || String.contains content '/' || String.contains content '['
+        in
+        if need_trigger_check then (
+          let caret, _ = get_caret ta in
+          match detect_slash_trigger content caret with
+          | Some q ->
+              let x, top_y, bottom_y = get_rect ta in
+              dispatch
+                (State.Open_slash_menu
+                   {
+                     pane = opts.pane;
+                     embed_host;
+                     block_id = blk.id;
+                     query = q;
+                     selected = 0;
+                     x;
+                     top_y;
+                     bottom_y;
+                   })
+          | None -> (
+              if Option.is_some st.slash_menu then dispatch State.Close_slash_menu;
+              match detect_link_trigger content caret with
+              | Some q ->
+                  let x, top_y, bottom_y = get_rect ta in
+                  dispatch
+                    (State.Open_link_menu
+                       {
+                         pane = opts.pane;
+                         embed_host;
+                         block_id = blk.id;
+                         query = q;
+                         selected = 0;
+                         x;
+                         top_y;
+                         bottom_y;
+                       })
+              | None ->
+                  if Option.is_some st.link_menu then dispatch State.Close_link_menu));
         Js._true);
 
   (* Smart paste in Raw mode: clipboard images -> ![alt](api/media/...),
@@ -1361,40 +1367,48 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
     else (
       dispatch
         (State.Edit_block_live { pane = opts.pane; block_id = blk.id; content = full });
-      let before_txt = text_before_editable_caret ed in
-      let x, top_y, bottom_y = get_rect ed in
-      match detect_slash_trigger before_txt (String.length before_txt) with
-      | Some q ->
-          dispatch
-            (State.Open_slash_menu
-               {
-                 pane = opts.pane;
-                 embed_host;
-                 block_id = blk.id;
-                 query = q;
-                 selected = 0;
-                 x;
-                 top_y;
-                 bottom_y;
-               })
-      | None -> (
-          if Option.is_some st.slash_menu then dispatch State.Close_slash_menu;
-          match detect_link_trigger before_txt (String.length before_txt) with
-          | Some q ->
-              dispatch
-                (State.Open_link_menu
-                   {
-                     pane = opts.pane;
-                     embed_host;
-                     block_id = blk.id;
-                     query = q;
-                     selected = 0;
-                     x;
-                     top_y;
-                     bottom_y;
-                   })
-          | None ->
-              if Option.is_some st.link_menu then dispatch State.Close_link_menu))
+      (* Avoid DOM Range cloning + getBoundingClientRect() layout reflow on
+         normal typing when no slash/link menu is open and body has no '/' or '['! *)
+      let need_trigger_check =
+        Option.is_some st.slash_menu || Option.is_some st.link_menu
+        || String.contains body '/' || String.contains body '['
+      in
+      if need_trigger_check then (
+        let before_txt = text_before_editable_caret ed in
+        match detect_slash_trigger before_txt (String.length before_txt) with
+        | Some q ->
+            let x, top_y, bottom_y = get_rect ed in
+            dispatch
+              (State.Open_slash_menu
+                 {
+                   pane = opts.pane;
+                   embed_host;
+                   block_id = blk.id;
+                   query = q;
+                   selected = 0;
+                   x;
+                   top_y;
+                   bottom_y;
+                 })
+        | None -> (
+            if Option.is_some st.slash_menu then dispatch State.Close_slash_menu;
+            match detect_link_trigger before_txt (String.length before_txt) with
+            | Some q ->
+                let x, top_y, bottom_y = get_rect ed in
+                dispatch
+                  (State.Open_link_menu
+                     {
+                       pane = opts.pane;
+                       embed_host;
+                       block_id = blk.id;
+                       query = q;
+                       selected = 0;
+                       x;
+                       top_y;
+                       bottom_y;
+                     })
+            | None ->
+                if Option.is_some st.link_menu then dispatch State.Close_link_menu)))
   in
 
   ignore
@@ -2075,12 +2089,29 @@ let node_dom_index : (string, Dom_html.divElement Js.t * int) Hashtbl.t =
 
 let embed_dom_index : (string, embed_node_entry) Hashtbl.t = Hashtbl.create 128
 
+let embed_hosts_by_block : (string, Doc.block_id list) Hashtbl.t =
+  Hashtbl.create 128
+
+let main_pane_has_queries = ref false
+let right_pane_has_queries = ref false
+
+let mark_pane_has_queries = function
+  | State.Main_pane -> main_pane_has_queries := true
+  | State.Right_pane -> right_pane_has_queries := true
+
+let pane_has_queries = function
+  | State.Main_pane -> !main_pane_has_queries
+  | State.Right_pane -> !right_pane_has_queries
+
 let node_index_key pane bid = pane_attr pane ^ ":" ^ bid
 
 let embed_index_key pane query_blk_id bid =
   pane_attr pane ^ ":" ^ query_blk_id ^ ":" ^ bid
 
 let clear_node_index_for_pane pane =
+  (match pane with
+  | State.Main_pane -> main_pane_has_queries := false
+  | State.Right_pane -> right_pane_has_queries := false);
   let pref = pane_attr pane ^ ":" in
   let plen = String.length pref in
   let clear_tbl tbl =
@@ -2093,7 +2124,30 @@ let clear_node_index_for_pane pane =
     List.iter (Hashtbl.remove tbl) !to_rm
   in
   clear_tbl node_dom_index;
-  clear_tbl embed_dom_index
+  clear_tbl embed_dom_index;
+  clear_tbl embed_hosts_by_block
+
+let pane_has_block (pane : State.pane_id) (block_id : Doc.block_id) : bool =
+  let key = node_index_key pane block_id in
+  let in_nodes =
+    match Hashtbl.find_opt node_dom_index key with
+    | Some (el, _) -> Js.to_bool (Js.Unsafe.get el (Js.string "isConnected"))
+    | None -> false
+  in
+  if in_nodes then true
+  else
+    match Hashtbl.find_opt embed_hosts_by_block key with
+    | None -> false
+    | Some qids ->
+        List.exists
+          (fun qid ->
+            match
+              Hashtbl.find_opt embed_dom_index (embed_index_key pane qid block_id)
+            with
+            | Some entry ->
+                Js.to_bool (Js.Unsafe.get entry.node_el (Js.string "isConnected"))
+            | None -> false)
+          qids
 
 let make_drawer_count_pill ?(suffix = "") ~kind (st : State.t) dispatch
     ~drawer_key ~count =
@@ -2374,6 +2428,7 @@ let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context
   let is_query =
     ctx = Normal_row && (not is_editing) && Query.is_query_block blk.content
   in
+  if is_query then mark_pane_has_queries opts.pane;
   let is_toc =
     ctx = Normal_row && (not is_editing) && Syntax.is_toc_block blk.content
   in
@@ -2691,7 +2746,13 @@ and render_node (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context)
   | Embed_row { query_blk_id; source_page; ancestor_labels } ->
       Hashtbl.replace embed_dom_index
         (embed_index_key opts.pane query_blk_id blk.id)
-        { node_el; source_page_id = source_page.id; ancestor_labels; depth });
+        { node_el; source_page_id = source_page.id; ancestor_labels; depth };
+      let bkey = node_index_key opts.pane blk.id in
+      let prev_qids =
+        Option.value (Hashtbl.find_opt embed_hosts_by_block bkey) ~default:[]
+      in
+      if not (List.mem query_blk_id prev_qids) then
+        Hashtbl.replace embed_hosts_by_block bkey (query_blk_id :: prev_qids));
   let row = build_row st dispatch opts ~ctx ~depth ~node_el blk in
   append node_el row;
 
@@ -3050,6 +3111,26 @@ let patch_embedded_row_in_place (st : State.t) dispatch (opts : pane_opts)
               true
           | _ -> false)
       | _ -> false)
+
+(* O(1) in-place mirror update for live typing: updates ONLY the rendered row(s)
+   of [block_id] in [opts.pane] (both normal and embedded occurrences) without
+   re-rendering the rest of the pane or re-evaluating queries/streaks! *)
+let patch_block_in_pane (st : State.t) dispatch (opts : pane_opts)
+    ~(block_id : Doc.block_id) : bool =
+  let patched = ref false in
+  if patch_block_row_in_place st dispatch opts ~block_id then patched := true;
+  let bkey = node_index_key opts.pane block_id in
+  (match Hashtbl.find_opt embed_hosts_by_block bkey with
+  | None -> ()
+  | Some qids ->
+      List.iter
+        (fun qid ->
+          if
+            patch_embedded_row_in_place st dispatch opts ~query_blk_id:qid
+              ~block_id
+          then patched := true)
+        qids);
+  !patched
 
 let render_tree (st : State.t) dispatch (opts : pane_opts) root_ids =
   clear_node_index_for_pane opts.pane;
