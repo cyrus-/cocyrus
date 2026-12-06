@@ -11,39 +11,55 @@ open Dom_util
 let render_pomo_widget (st : State.t) dispatch (blk : Doc.block) mins =
   let is_running = State.is_block_pomo_running st blk.id in
   let is_active = State.is_block_pomo_active st blk.id in
+  let is_done = blk.pomo_done > 0 in
   let rem = State.block_pomo_display_secs st blk mins in
   let wrap =
     span
       ~cls:
-        (Printf.sprintf "inline-pomo%s%s"
+        (Printf.sprintf "inline-pomo%s%s%s"
            (if is_active then " is-active" else "")
-           (if is_running then " is-running" else ""))
+           (if is_running then " is-running" else "")
+           (if is_done && (not is_running) && not is_active then " is-done"
+            else ""))
       ()
   in
+  if is_done then
+    wrap##.title :=
+      Js.string
+        (Printf.sprintf "%d pomodoro%s completed · Click to start another"
+           blk.pomo_done
+           (if blk.pomo_done = 1 then "" else "s"));
   set_attr wrap "data-pomo-pill" blk.id;
   wrap##.onclick :=
     Dom_html.handler (fun ev ->
         Dom_html.stopPropagation ev;
         dispatch (State.Pomo_toggle_block { block_id = blk.id; minutes = mins });
         Js._false);
-  let ico =
-    svg_icon ~cls:"pomo-btn-icon"
-      (if is_running then Icons.pause else Icons.play)
+  let ico_svg =
+    if is_running then Icons.pause
+    else if is_done && not is_active then Icons.check
+    else Icons.play
   in
+  let ico = svg_icon ~cls:"pomo-btn-icon" ico_svg in
   set_attr ico "data-pomo-icon" blk.id;
   let time_el = span ~cls:"pomo-time" ~txt:(format_mm_ss rem) () in
   set_attr time_el "data-pomo-time" blk.id;
   append wrap ico;
   append wrap time_el;
-  if blk.pomo_done > 0 then (
-    let badge =
-      span ~cls:"pomo-done-pill"
-        ~txt:(Printf.sprintf "×%d" blk.pomo_done)
-        ()
+  if is_done then (
+    let badge_txt =
+      if is_running || is_active then
+        if blk.pomo_done = 1 then "✓"
+        else Printf.sprintf "✓%d" blk.pomo_done
+      else if blk.pomo_done > 1 then Printf.sprintf "×%d" blk.pomo_done
+      else ""
     in
-    badge##.title :=
-      Js.string (Printf.sprintf "%d pomodoro(s) completed on this block" blk.pomo_done);
-    append wrap badge);
+    if badge_txt <> "" then (
+      let badge = span ~cls:"pomo-done-pill" ~txt:badge_txt () in
+      badge##.title :=
+        Js.string
+          (Printf.sprintf "%d pomodoro(s) completed on this block" blk.pomo_done);
+      append wrap badge));
   wrap
 
 (* Strip hidden metadata tags (like #today) from rendered tokens while keeping

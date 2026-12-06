@@ -799,6 +799,7 @@ let boot () =
             if check_todo then st.doc <- Ops.set_todo_done ~now st.doc bid;
             Hashtbl.remove p.block_remaining bid
         | None -> ());
+        p.active_block_id <- None;
         p.remaining_secs <- p.total_secs;
         st.doc <- { st.doc with pomo = State.snapshot_pomo_to_doc ~now st };
         Storage.save_doc st.doc;

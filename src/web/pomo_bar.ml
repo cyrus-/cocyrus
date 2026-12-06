@@ -62,10 +62,6 @@ let render_progress_ring (p : State.pomo_runtime) =
   svg_icon ~cls:"pomo-ring-wrap" svg_markup
 
 let render (st : State.t) dispatch =
-  let today_stats =
-    Query.page_stats ~now_ms:(now_ms ()) st.doc ~today:st.today
-      (State.current_daily_page_id st)
-  in
   let p = st.pomo in
   let is_engaged =
     p.running || Option.is_some p.active_block_id
@@ -251,30 +247,7 @@ let render (st : State.t) dispatch =
     append close_btn (svg_icon ~cls:"icon-xs" Icons.x_mark);
     append dock close_btn;
 
-    append center dock)
-  else (
-    (* Compact idle Pomodoro launcher *)
-    let idle = div ~cls:"pomo-idle" () in
-    idle##.title :=
-      Js.string
-        (Printf.sprintf "%d Pomodoro(s) completed today" today_stats.pomos_done);
-    append idle (svg_icon ~cls:"icon-xs pomo-idle-icon" Icons.timer);
-    append idle
-      (span ~cls:"pomo-idle-text"
-         ~txt:(Printf.sprintf "%d today" today_stats.pomos_done)
-         ());
-    List.iter
-      (fun mins ->
-        let b =
-          btn ~cls:"pomo-quick-btn"
-            ~title:(Printf.sprintf "Start a %d-minute focus timer" mins)
-            ~txt:(Printf.sprintf "%dm" mins)
-            ~on_click:(fun _ -> dispatch (State.Pomo_start_free mins))
-            ()
-        in
-        append idle b)
-      [ 15; 25; 50 ];
-    append center idle);
+    append center dock);
   append bar center;
 
   (* Right section: Theme Toggle + Quick Switcher + Long-Term Todos Split Pane toggle *)
