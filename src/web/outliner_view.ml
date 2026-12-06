@@ -630,10 +630,8 @@ let install_drag_select_listeners (st : State.t) dispatch =
                                   let eligible, is_arch, is_snz, recur_opt =
                                     match Doc.get_block st.doc bid with
                                     | Some b ->
-                                        let meta = Syntax.parse_block_meta b.content in
                                         let ok =
                                           (not is_editing) && (not is_query_node)
-                                          && meta.heading = 0
                                           && String.trim b.content <> ""
                                           && (not (Query.is_query_block b.content))
                                           && not (Syntax.is_toc_block b.content)
@@ -2366,14 +2364,13 @@ let populate_row_actions (st : State.t) dispatch (opts : pane_opts)
     ~(ctx : row_context) ~depth (blk : Doc.block)
     (tray : Dom_html.divElement Js.t) =
   let now = now_ms () in
-  let meta = Syntax.parse_block_meta blk.content in
   let is_query =
     match ctx with
     | Normal_row ->
         Query.is_query_block blk.content || Syntax.is_toc_block blk.content
     | Embed_row _ -> false
   in
-  let non_empty = (not is_query) && meta.heading = 0 && String.trim blk.content <> "" in
+  let non_empty = (not is_query) && String.trim blk.content <> "" in
   let has_today = Syntax.has_tag ~tag:"today" blk.content in
   let show_today =
     non_empty
