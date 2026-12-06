@@ -642,10 +642,174 @@ let render_streak_modal (st : State.t) dispatch ~key ~label ~as_of =
   append backdrop modal;
   backdrop
 
+let format_relative_time (ts_ms : float) : string * string =
+  let diff_s = max 0.0 ((now_ms () -. ts_ms) /. 1000.0) in
+  let js_d = new%js Js.date_fromTimeValue (Js.number_of_float ts_ms) in
+  let full = Js.to_string js_d##toLocaleString in
+  let rel =
+    if diff_s < 45.0 then "just now"
+    else if diff_s < 3600.0 then
+      Printf.sprintf "%dm ago" (max 1 (int_of_float (diff_s /. 60.0)))
+    else if diff_s < 86400.0 then
+      Printf.sprintf "%dh ago" (int_of_float (diff_s /. 3600.0))
+    else
+      Printf.sprintf "%s %d"
+        (Date.month_short (js_d##getMonth + 1))
+        js_d##getDate
+  in
+  (rel, full)
+
+let text_div ~cls s =
+  let d = div ~cls () in
+  d##.textContent := Js.some (Js.string s);
+  d
+
+let render_agent_edits_modal (st : State.t) dispatch =
+  let backdrop = div ~cls:"modal-backdrop" () in
+  backdrop##.onclick :=
+    Dom_html.handler (fun ev ->
+        if
+          Js.Opt.test ev##.target
+          && Js.Opt.get ev##.target (fun () -> assert false)
+             == (backdrop :> Dom_html.element Js.t)
+        then dispatch State.Close_agent_edits;
+        Js._true);
+  let modal = div ~cls:"modal-card ai-edits-modal" () in
+  let hdr = div ~cls:"modal-header" () in
+  let title_wrap = div ~cls:"ai-edits-title-wrap" () in
+  append title_wrap (svg_icon ~cls:"icon-sm ai-edits-hdr-icon" Icons.sparkles);
+  append title_wrap (span ~cls:"modal-title" ~txt:"Recent AI Edits" ());
+  append hdr title_wrap;
+  let hdr_actions = div ~cls:"ai-edits-hdr-actions" () in
+  let refresh_btn =
+    btn ~cls:"icon-btn" ~title:"Refresh"
+      ~on_click:(fun _ -> dispatch State.Refresh_agent_edits)
+      ()
+  in
+  append refresh_btn (svg_icon ~cls:"icon-xs" Icons.reset);
+  append hdr_actions refresh_btn;
+  let close_btn =
+    btn ~cls:"icon-btn" ~title:"Close (Esc)"
+      ~on_click:(fun _ -> dispatch State.Close_agent_edits)
+      ()
+  in
+  append close_btn (svg_icon ~cls:"icon-xs" Icons.x_mark);
+  append hdr_actions close_btn;
+  append hdr hdr_actions;
+  append modal hdr;
+
+  let body = div ~cls:"ai-edits-body" () in
+  if st.agent_edits = [] then (
+    let empty = div ~cls:"ai-edits-empty" () in
+    append empty
+      (text_div ~cls:"ai-edits-empty-title" "No AI edits yet");
+    append empty
+      (text_div ~cls:"ai-edits-empty-sub"
+         "When an MCP agent adds, updates, moves, or archives items in cocyrus, each change appears here with its diff and one-click jump or revert.");
+    append body empty)
+  else (
+    let list_el = div ~cls:"ai-edits-list" () in
+    List.iter
+      (fun (e : Storage.agent_edit) ->
+        let card =
+          div
+            ~cls:
+              (Printf.sprintf "ai-edit-item%s%s"
+                 (if not e.seen then " is-unseen" else "")
+                 (if e.reverted then " is-reverted" else ""))
+            ()
+        in
+        let top = div ~cls:"ai-edit-top" () in
+        let meta_left = div ~cls:"ai-edit-meta-left" () in
+        append meta_left
+          (span
+             ~cls:
+               (Printf.sprintf "ai-edit-action-pill%s"
+                  (if e.reverted then " is-reverted"
+                   else if e.tool = "create_blocks" then " is-add"
+                   else if e.tool = "archive_block" then " is-archive"
+                   else " is-update"))
+             ~txt:(if e.reverted then e.action ^ " · Reverted" else e.action)
+             ());
+        let loc_txt =
+          if e.breadcrumb <> "" then
+            e.page_title ^ " › " ^ e.breadcrumb
+          else e.page_title
+        in
+        if loc_txt <> "" then
+          append meta_left (span ~cls:"ai-edit-loc" ~txt:loc_txt ());
+        append top meta_left;
+        let rel_t, full_t = format_relative_time e.timestamp in
+        let time_el = span ~cls:"ai-edit-time" ~txt:rel_t () in
+        time_el##.title := Js.string full_t;
+        append top time_el;
+        append card top;
+
+        let show_summary =
+          e.summary <> ""
+          && Some e.summary <> e.after_content
+          && Some e.summary <> e.before_content
+        in
+        if show_summary then
+          append card (text_div ~cls:"ai-edit-summary" e.summary);
+
+        let diff_box = div ~cls:"ai-edit-diff" () in
+        let has_diff = ref false in
+        (match (e.before_content, e.after_content) with
+        | Some b, Some a when b <> a ->
+            has_diff := true;
+            append diff_box (text_div ~cls:"ai-diff-line is-before" ("− " ^ b));
+            append diff_box (text_div ~cls:"ai-diff-line is-after" ("+ " ^ a))
+        | None, Some a ->
+            has_diff := true;
+            append diff_box (text_div ~cls:"ai-diff-line is-after" ("+ " ^ a))
+        | Some b, None ->
+            has_diff := true;
+            append diff_box (text_div ~cls:"ai-diff-line is-before" ("− " ^ b))
+        | Some b, Some _ ->
+            has_diff := true;
+            append diff_box (text_div ~cls:"ai-diff-line is-neutral" b)
+        | None, None -> ());
+        if !has_diff then append card diff_box;
+
+        let actions = div ~cls:"ai-edit-actions" () in
+        if e.page_id <> "" && e.block_id <> "" && Option.is_some (Doc.get_block st.doc e.block_id) then (
+          let jump_btn =
+            btn ~cls:"ai-edit-btn" ~txt:"Jump to item"
+              ~on_click:(fun _ ->
+                dispatch
+                  (State.Jump_to_agent_edit
+                     { page_id = e.page_id; block_id = e.block_id }))
+              ()
+          in
+          append actions jump_btn);
+        let can_revert =
+          (not e.reverted)
+          && ((e.tool = "create_blocks" && e.created_block_ids <> [])
+             || e.tool = "update_block"
+             || (e.tool = "archive_block" && e.after_archived = Some true))
+        in
+        if can_revert then (
+          let rev_btn =
+            btn ~cls:"ai-edit-btn is-revert" ~txt:"Revert"
+              ~on_click:(fun _ -> dispatch (State.Revert_agent_edit e.id))
+              ()
+          in
+          append actions rev_btn);
+        if actions##.childNodes##.length > 0 then append card actions;
+        append list_el card)
+      st.agent_edits;
+    append body list_el);
+
+  append modal body;
+  append backdrop modal;
+  backdrop
+
 let render_overlays (st : State.t) dispatch =
   let frag = div ~cls:"overlays-root" () in
   if st.cmd_palette_open then append frag (render_cmd_palette st dispatch);
   if st.shortcuts_open then append frag (render_shortcuts_modal dispatch);
+  if st.agent_edits_open then append frag (render_agent_edits_modal st dispatch);
   (match st.snooze_picker with
   | Some sp -> append frag (render_snooze_picker_modal st dispatch sp)
   | None -> ());

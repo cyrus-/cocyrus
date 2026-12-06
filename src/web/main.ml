@@ -14,7 +14,7 @@ type dispatch_snapshot = {
   prev_right_open : bool;
   prev_left_open : bool;
   prev_theme : [ `Light | `Dark ];
-  prev_overlays : bool * bool * bool * bool * bool;
+  prev_overlays : bool * bool * bool * bool * bool * bool;
 }
 
 let active_dispatch_snap : dispatch_snapshot option ref = ref None
@@ -725,7 +725,8 @@ let boot () =
         st.shortcuts_open,
         Option.is_some st.snooze_picker,
         Option.is_some st.lightbox_image,
-        Option.is_some st.streak_modal )
+        Option.is_some st.streak_modal,
+        st.agent_edits_open )
     in
     let chrome_unchanged =
       match snap_opt with
@@ -832,7 +833,8 @@ let boot () =
             st.shortcuts_open,
             Option.is_some st.snooze_picker,
             Option.is_some st.lightbox_image,
-            Option.is_some st.streak_modal );
+            Option.is_some st.streak_modal,
+            st.agent_edits_open );
       }
     in
     active_dispatch_snap := Some snap;
@@ -2405,9 +2407,18 @@ let boot () =
         if pomo_only_change && not active_or_running_changed then (
           render_topbar ();
           Pomo_bar.update_live_tick_dom st)
-        else render_all ()
+        else (
+          render_all ();
+          if not pomo_only_change then
+            Storage.fetch_agent_edits (function
+              | Some res -> dispatch (State.Agent_edits_loaded res)
+              | None -> ()))
     | State.Sync_status_changed mode ->
         st.sync_status <- mode;
+        if mode = Storage.Prod_synced then
+          Storage.fetch_agent_edits (function
+            | Some res -> dispatch (State.Agent_edits_loaded res)
+            | None -> ());
         if mode = Storage.Prod_auth_required then (
           st.is_loading <- true;
           render_loading_slot ())
@@ -2494,6 +2505,80 @@ let boot () =
     | State.Close_streak_modal ->
         st.streak_modal <- None;
         render_modals ()
+    | State.Toggle_agent_edits ->
+        let opening = not st.agent_edits_open in
+        st.agent_edits_open <- opening;
+        if opening then (
+          st.cmd_palette_open <- false;
+          st.shortcuts_open <- false;
+          st.snooze_picker <- None;
+          st.streak_modal <- None;
+          Storage.fetch_agent_edits (function
+            | Some res ->
+                dispatch (State.Agent_edits_loaded res);
+                if res.unseen_count > 0 then
+                  Storage.mark_agent_edits_seen (fun _ ->
+                      st.agent_edits_unseen <- 0;
+                      render_topbar ())
+            | None -> ()));
+        render_topbar ();
+        render_modals ()
+    | State.Close_agent_edits ->
+        st.agent_edits_open <- false;
+        render_topbar ();
+        render_modals ()
+    | State.Refresh_agent_edits ->
+        Storage.fetch_agent_edits (function
+          | Some res -> dispatch (State.Agent_edits_loaded res)
+          | None -> ())
+    | State.Agent_edits_loaded res ->
+        let unseen =
+          if st.agent_edits_open then 0 else res.unseen_count
+        in
+        let changed =
+          st.agent_edits_unseen <> unseen || st.agent_edits <> res.edits
+        in
+        if changed then (
+          st.agent_edits <- res.edits;
+          st.agent_edits_unseen <- unseen;
+          render_topbar ();
+          if st.agent_edits_open then render_modals ());
+        if st.agent_edits_open && res.unseen_count > 0 then
+          Storage.mark_agent_edits_seen (fun _ -> ())
+    | State.Revert_agent_edit edit_id ->
+        Storage.revert_agent_edit ~id:edit_id (function
+          | Ok (msg, res_opt) ->
+              (match res_opt with
+              | Some res -> dispatch (State.Agent_edits_loaded res)
+              | None -> dispatch State.Refresh_agent_edits);
+              show_toast msg
+          | Error err -> show_toast ("Revert failed: " ^ err))
+    | State.Jump_to_agent_edit { page_id; block_id } ->
+        st.agent_edits_open <- false;
+        let doc2, expanded = Ops.expand_ancestors st.doc block_id in
+        if expanded then (
+          st.doc <- doc2;
+          Storage.save_doc st.doc);
+        let in_right =
+          st.right_open && st.right_active_tab = page_id
+        in
+        let target_pane =
+          if in_right then State.Right_pane
+          else (
+            st.main_view <- State.Page_view { page_id; zoom_block_id = None };
+            State.Main_pane)
+        in
+        st.focused <-
+          Some
+            {
+              pane = target_pane;
+              embed_host = None;
+              block_id;
+              mode = State.Wysiwyg;
+              caret = `End;
+            };
+        render_all ();
+        Outliner_view.scroll_to_heading_in_pane ~pane:target_pane ~block_id
     | State.Jump_to_heading { pane; block_id } ->
         let doc2, expanded = Ops.expand_ancestors st.doc block_id in
         if expanded then (
@@ -2558,6 +2643,10 @@ let boot () =
             else if key = "Escape" && Option.is_some st.streak_modal then (
               Dom.preventDefault ev;
               dispatch State.Close_streak_modal;
+              Js._false)
+            else if key = "Escape" && st.agent_edits_open then (
+              Dom.preventDefault ev;
+              dispatch State.Close_agent_edits;
               Js._false)
             else
             match st.snooze_picker with
@@ -2793,7 +2882,8 @@ let boot () =
             if hidden then Storage.flush_all_for_lifecycle ()
             else (
               tick_pomo ();
-              check_expired_snoozes ());
+              check_expired_snoozes ();
+              dispatch State.Refresh_agent_edits);
             Js._true))
        Js._false);
 

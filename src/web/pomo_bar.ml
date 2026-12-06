@@ -247,8 +247,32 @@ let render (st : State.t) dispatch =
     append center dock);
   append bar center;
 
-  (* Right section: Theme Toggle + Quick Switcher + Long-Term Todos Split Pane toggle *)
+  (* Right section: Recent AI Edits + Theme Toggle + Quick Switcher + Long-Term Todos *)
   let right = div ~cls:"topbar-right" () in
+  if st.sync_status <> Storage.Dev_local || st.agent_edits <> [] then (
+    let ai_btn =
+      btn
+        ~cls:
+          (Printf.sprintf "topbar-pill-btn ai-edits-btn%s%s"
+             (if st.agent_edits_open then " is-active" else "")
+             (if st.agent_edits_unseen > 0 then " has-unseen" else ""))
+        ~title:
+          (if st.agent_edits_unseen > 0 then
+             Printf.sprintf "%d new AI edit%s · Click to inspect"
+               st.agent_edits_unseen
+               (if st.agent_edits_unseen = 1 then "" else "s")
+           else "Recent AI edits")
+        ~on_click:(fun _ -> dispatch State.Toggle_agent_edits)
+        ()
+    in
+    append ai_btn (svg_icon ~cls:"icon-xs" Icons.sparkles);
+    append ai_btn (span ~cls:"topbar-btn-label" ~txt:"AI Edits" ());
+    if st.agent_edits_unseen > 0 then
+      append ai_btn
+        (span ~cls:"ai-edits-badge"
+           ~txt:(string_of_int st.agent_edits_unseen)
+           ());
+    append right ai_btn);
   let theme_btn =
     btn ~cls:"icon-btn"
       ~title:

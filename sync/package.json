@@ -13,6 +13,7 @@
     "@automerge/automerge-repo-network-websocket": "^1.2.1",
     "@automerge/automerge-repo-storage-indexeddb": "^1.2.1",
     "@automerge/automerge-repo-storage-nodefs": "^1.2.1",
+    "@huggingface/transformers": "^4.3.2",
     "chokidar": "^4.0.3",
     "ws": "^8.18.0"
   },

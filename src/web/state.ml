@@ -105,6 +105,9 @@ type t = {
   mutable snooze_picker : snooze_picker option;
   mutable lightbox_image : (string * string) option;
   mutable streak_modal : (string * string * Date.t) option;
+  mutable agent_edits_open : bool;
+  mutable agent_edits : Storage.agent_edit list;
+  mutable agent_edits_unseen : int;
   mutable slash_menu : popup_menu option;
   mutable link_menu : popup_menu option;
   mutable toast : string option;
@@ -308,6 +311,12 @@ type action =
   | Close_lightbox
   | Open_streak_modal of { key : string; label : string; as_of : Date.t }
   | Close_streak_modal
+  | Toggle_agent_edits
+  | Close_agent_edits
+  | Refresh_agent_edits
+  | Agent_edits_loaded of Storage.agent_edits_state
+  | Revert_agent_edit of string
+  | Jump_to_agent_edit of { page_id : Doc.page_id; block_id : Doc.block_id }
   | Jump_to_heading of { pane : pane_id; block_id : Doc.block_id }
   | Append_image_to_block of { block_id : Doc.block_id; alt : string; url : string }
   | Show_toast of string
@@ -390,6 +399,9 @@ let init ?(loading = false) ~(doc : Doc.t) ~prefs ~today () =
     snooze_picker = None;
     lightbox_image = None;
     streak_modal = None;
+    agent_edits_open = false;
+    agent_edits = [];
+    agent_edits_unseen = 0;
     slash_menu = None;
     link_menu = None;
     toast = None;

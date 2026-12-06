@@ -18,6 +18,12 @@ crdt/
 backups/
 # Machine-local Automerge document URL pointer
 .cocyrus-meta.json
+# Local hybrid search index, cached ONNX embedding models, and agent edit log
+search.db
+search.db-wal
+search.db-shm
+models/
+agent-edits.json
 # Raw Roam exports (large, not tracked in backup repo)
 roam-*.json
 roam-*.zip
@@ -25,6 +31,24 @@ roam-*.zip
 *.tmp
 *.swp
 |}
+
+let ensure_gitignore_entries gi_path entries =
+  let cur = Option.value (read_file_utf8 gi_path) ~default:"" in
+  let lines =
+    String.split_on_char '\n' cur |> List.map String.trim
+  in
+  let missing =
+    List.filter (fun e -> not (List.mem e lines)) entries
+  in
+  if missing <> [] then (
+    let sep =
+      if cur = "" || cur.[String.length cur - 1] = '\n' then "" else "\n"
+    in
+    let extra =
+      "# Local search index, embedding models & agent edit log\n"
+      ^ String.concat "\n" missing ^ "\n"
+    in
+    write_file_atomic_utf8 gi_path (cur ^ sep ^ extra))
 
 let default_agents_md =
   {|# cocyrus Data Directory — Guide for AI Agents & Editors
@@ -211,6 +235,18 @@ let main () =
   let auth_enabled = Auth.enabled auth in
   let is_authorized = Auth.is_authorized auth in
   let send_unauth = Auth.send_unauthorized in
+  let mcp_token = String.trim (env_default "COCYRUS_MCP_TOKEN" "") in
+  let is_mcp_authorized (req : Http.req) =
+    if is_authorized req then true
+    else if mcp_token = "" then false
+    else
+      let hdr = String.trim (Http.header req "authorization") in
+      let prefix = "Bearer " in
+      let plen = String.length prefix in
+      String.length hdr > plen
+      && String.lowercase_ascii (String.sub hdr 0 plen) = "bearer "
+      && String.trim (String.sub hdr plen (String.length hdr - plen)) = mcp_token
+  in
 
   let crdt_dir = path_join [ data_dir; "crdt" ] in
   let pages_dir = path_join [ data_dir; "pages" ] in
@@ -227,10 +263,16 @@ let main () =
   mkdir_p backups_dir;
   let gi_path = path_join [ data_dir; ".gitignore" ] in
   if not (exists_sync gi_path) then
-    write_file_atomic_utf8 gi_path default_gitignore;
+    write_file_atomic_utf8 gi_path default_gitignore
+  else
+    ensure_gitignore_entries gi_path
+      [ "search.db"; "search.db-wal"; "search.db-shm"; "models/"; "agent-edits.json" ];
   let agents_path = path_join [ data_dir; "AGENTS.md" ] in
   if not (exists_sync agents_path) then
     write_file_atomic_utf8 agents_path default_agents_md;
+
+  let search_index = Search_index.create ~data_dir in
+  let agent_log = Agent_log.create ~data_dir in
 
   (* 2. Start Automerge Repo + WebSocket server adapter *)
   let sync = Sync_server.create ~storage_dir:crdt_dir in
@@ -468,8 +510,30 @@ let main () =
 
     flush_to_disk h ~force_backup:false;
 
+    let get_live_doc () =
+      Option.value (Automerge_ffi.doc_of_handle h) ~default:!last_doc
+    in
+    Search_index.schedule_sync search_index ~delay_ms:50 ~get_doc:get_live_doc ();
+
+    let mcp_ctx : Mcp.ctx =
+      {
+        get_doc = get_live_doc;
+        commit_doc =
+          (fun ~prev ~next ->
+            Automerge_ffi.commit_doc_diff ~prev ~next h;
+            last_doc := next;
+            Search_index.schedule_sync search_index ~delay_ms:150
+              ~get_doc:get_live_doc ());
+        search_index;
+        agent_log;
+      }
+    in
+
     (* Listen for Automerge changes (from browser tabs or other peers) *)
-    Automerge_ffi.on_handle_change h (fun () -> schedule_flush h);
+    Automerge_ffi.on_handle_change h (fun () ->
+        schedule_flush h;
+        Search_index.schedule_sync search_index ~delay_ms:600
+          ~get_doc:get_live_doc ());
 
     (* Watch pages/**/*.md for external edits by AI agents or text editors *)
     ignore
@@ -579,7 +643,102 @@ let main () =
                         match !last_git_error with
                         | Some e -> `String e
                         | None -> `Null );
+                      ("searchIndex", Search_index.status_json search_index);
+                      ("agentEditsUnseen", `Int (Agent_log.unseen_count agent_log));
                     ])
+          | "POST", "/mcp" ->
+              if not (is_mcp_authorized req) then send_unauth res
+              else
+                Http.read_body req (fun body ->
+                    Mcp.handle_http_post mcp_ctx body (fun (status, resp_opt) ->
+                        match resp_opt with
+                        | None ->
+                            Http.write_head res status [];
+                            ignore (Js.Unsafe.meth_call res "end" [||])
+                        | Some json -> Http.send_json res status json))
+          | ("GET" | "DELETE"), "/mcp" ->
+              if not (is_mcp_authorized req) then send_unauth res
+              else (
+                Http.write_head res 405
+                  [ ("Allow", "POST"); ("Content-Type", "application/json") ];
+                ignore
+                  (Js.Unsafe.meth_call res "end"
+                     [|
+                       Js.Unsafe.inject
+                         (Js.string
+                            {|{"jsonrpc":"2.0","error":{"code":-32000,"message":"Stateless Streamable HTTP MCP: use POST /mcp"}}|});
+                     |]))
+          | "POST", "/api/search" ->
+              if not (is_authorized req) then send_unauth res
+              else
+                Http.read_body req (fun body ->
+                    let j =
+                      try Yojson.Safe.from_string body
+                      with _ -> `Assoc []
+                    in
+                    let query = Mcp.get_str j "query" "" in
+                    let page_id =
+                      match Mcp.get_str_opt j "page" with
+                      | None -> None
+                      | Some spec -> (
+                          match Mcp.resolve_page (get_live_doc ()) spec with
+                          | Some p -> Some p.id
+                          | None -> Some spec)
+                    in
+                    let under = Mcp.get_str_opt j "under" in
+                    let todo_status = Mcp.get_str j "todo_status" "any" in
+                    let include_archived =
+                      Option.value (Mcp.get_bool_opt j "include_archived")
+                        ~default:false
+                    in
+                    let limit =
+                      Option.value (Mcp.get_int_opt j "limit") ~default:15
+                    in
+                    let mode = Mcp.get_str j "mode" "hybrid" in
+                    Search_index.search search_index ~query ?page_id ?under
+                      ~todo_status ~include_archived ~limit ~mode (fun res_json ->
+                        Http.send_json res 200 res_json))
+          | "GET", "/api/agent-edits" ->
+              if not (is_authorized req) then send_unauth res
+              else Http.send_json res 200 (Agent_log.list_json agent_log ())
+          | "POST", "/api/agent-edits/seen" ->
+              if not (is_authorized req) then send_unauth res
+              else
+                Http.read_body req (fun body ->
+                    let id =
+                      try Mcp.get_str_opt (Yojson.Safe.from_string body) "id"
+                      with _ -> None
+                    in
+                    let unseen = Agent_log.mark_seen agent_log ?id () in
+                    Http.send_json res 200
+                      (`Assoc
+                        [ ("ok", `Bool true); ("unseenCount", `Int unseen) ]))
+          | "POST", "/api/agent-edits/revert" ->
+              if not (is_authorized req) then send_unauth res
+              else
+                Http.read_body req (fun body ->
+                    let id =
+                      try Mcp.get_str (Yojson.Safe.from_string body) "id" ""
+                      with _ -> ""
+                    in
+                    if id = "" then
+                      Http.send_json res 400
+                        (`Assoc
+                          [ ("ok", `Bool false); ("error", `String "Missing id") ])
+                    else
+                      match Mcp.revert_edit mcp_ctx id with
+                      | Ok msg ->
+                          Http.send_json res 200
+                            (`Assoc
+                              [
+                                ("ok", `Bool true);
+                                ("message", `String msg);
+                                ("edits", Agent_log.list_json agent_log ());
+                              ])
+                      | Error err ->
+                          Http.send_json res 400
+                            (`Assoc
+                              [ ("ok", `Bool false); ("error", `String err) ]))
           | "POST", "/api/backup" ->
               if not (is_authorized req) then send_unauth res
               else (
@@ -733,6 +892,7 @@ let main () =
 
     let shutdown sig_name () =
       log_info ("Received " ^ sig_name ^ ", flushing data before exit...");
+      Search_index.close search_index;
       flush_to_disk h ~force_backup:false;
       process_exit 0
     in

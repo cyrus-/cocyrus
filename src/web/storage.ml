@@ -878,6 +878,164 @@ let trigger_backup_now (cb : (string, string) result -> unit) =
             with _ -> cb (Ok "Backed up to ~/cocyrus-data"))
         | Ok (code, _) -> cb (Error (Printf.sprintf "Backup HTTP %d" code)))
 
+type agent_edit = {
+  id : string;
+  timestamp : float;
+  tool : string;
+  action : string;
+  summary : string;
+  page_id : string;
+  page_title : string;
+  block_id : string;
+  breadcrumb : string;
+  before_content : string option;
+  after_content : string option;
+  before_archived : bool option;
+  after_archived : bool option;
+  created_block_ids : string list;
+  seen : bool;
+  reverted : bool;
+}
+
+type agent_edits_state = {
+  unseen_count : int;
+  edits : agent_edit list;
+}
+
+let parse_agent_edit_json = function
+  | `Assoc fields ->
+      let str k d =
+        match List.assoc_opt k fields with Some (`String s) -> s | _ -> d
+      in
+      let str_opt k =
+        match List.assoc_opt k fields with Some (`String s) -> Some s | _ -> None
+      in
+      let bool k d =
+        match List.assoc_opt k fields with Some (`Bool b) -> b | _ -> d
+      in
+      let bool_opt k =
+        match List.assoc_opt k fields with Some (`Bool b) -> Some b | _ -> None
+      in
+      let flt k d =
+        match List.assoc_opt k fields with
+        | Some (`Float f) -> f
+        | Some (`Int i) -> float_of_int i
+        | _ -> d
+      in
+      let str_list k =
+        match List.assoc_opt k fields with
+        | Some (`List xs) ->
+            List.filter_map (function `String s -> Some s | _ -> None) xs
+        | _ -> []
+      in
+      let id = str "id" "" in
+      if id = "" then None
+      else
+        Some
+          {
+            id;
+            timestamp = flt "timestamp" 0.0;
+            tool = str "tool" "";
+            action = str "action" "";
+            summary = str "summary" "";
+            page_id = str "pageId" "";
+            page_title = str "pageTitle" "";
+            block_id = str "blockId" "";
+            breadcrumb = str "breadcrumb" "";
+            before_content = str_opt "beforeContent";
+            after_content = str_opt "afterContent";
+            before_archived = bool_opt "beforeArchived";
+            after_archived = bool_opt "afterArchived";
+            created_block_ids = str_list "createdBlockIds";
+            seen = bool "seen" false;
+            reverted = bool "reverted" false;
+          }
+  | _ -> None
+
+let parse_agent_edits_state_json = function
+  | `Assoc fields ->
+      let unseen_count =
+        match List.assoc_opt "unseenCount" fields with
+        | Some (`Int i) -> i
+        | _ -> 0
+      in
+      let edits =
+        match List.assoc_opt "edits" fields with
+        | Some (`List xs) -> List.filter_map parse_agent_edit_json xs
+        | _ -> []
+      in
+      Some { unseen_count; edits }
+  | _ -> None
+
+let fetch_agent_edits (cb : agent_edits_state option -> unit) =
+  match !current_mode with
+  | Dev_local -> cb None
+  | _ ->
+      fetch_text "api/agent-edits" (function
+        | Ok (200, body) -> (
+            try cb (parse_agent_edits_state_json (Yojson.Safe.from_string body))
+            with _ -> cb None)
+        | _ -> cb None)
+
+let mark_agent_edits_seen ?id (cb : int option -> unit) =
+  match !current_mode with
+  | Dev_local -> cb None
+  | _ ->
+      let payload =
+        match id with
+        | Some s -> Yojson.Safe.to_string (`Assoc [ ("id", `String s) ])
+        | None -> "{}"
+      in
+      fetch_text ~method_:"POST" ~body:payload "api/agent-edits/seen" (function
+        | Ok (200, body) -> (
+            try
+              match Yojson.Safe.from_string body with
+              | `Assoc fields -> (
+                  match List.assoc_opt "unseenCount" fields with
+                  | Some (`Int i) -> cb (Some i)
+                  | _ -> cb (Some 0))
+              | _ -> cb (Some 0)
+            with _ -> cb (Some 0))
+        | _ -> cb None)
+
+let revert_agent_edit ~id
+    (cb : (string * agent_edits_state option, string) result -> unit) =
+  match !current_mode with
+  | Dev_local -> cb (Error "Agent edits require the sync daemon")
+  | _ ->
+      let payload = Yojson.Safe.to_string (`Assoc [ ("id", `String id) ]) in
+      fetch_text ~method_:"POST" ~body:payload "api/agent-edits/revert" (function
+        | Error e -> cb (Error e)
+        | Ok (200, body) -> (
+            try
+              match Yojson.Safe.from_string body with
+              | `Assoc fields ->
+                  let msg =
+                    match List.assoc_opt "message" fields with
+                    | Some (`String s) -> s
+                    | _ -> "Reverted edit"
+                  in
+                  let st_opt =
+                    match List.assoc_opt "edits" fields with
+                    | Some j -> parse_agent_edits_state_json j
+                    | None -> None
+                  in
+                  cb (Ok (msg, st_opt))
+              | _ -> cb (Ok ("Reverted edit", None))
+            with _ -> cb (Ok ("Reverted edit", None)))
+        | Ok (_, body) -> (
+            let err =
+              try
+                match Yojson.Safe.from_string body with
+                | `Assoc fields -> (
+                    match List.assoc_opt "error" fields with
+                    | Some (`String s) -> s
+                    | _ -> "Failed to revert edit")
+                | _ -> "Failed to revert edit"
+              with _ -> "Failed to revert edit"
+            in
+            cb (Error err)))
+
 let clear_local_doc_cache () =
   match get_storage () with
   | None -> ()

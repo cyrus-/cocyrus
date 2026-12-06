@@ -12,11 +12,13 @@ import * as crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { createSearchEngine } from "./search_engine.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..");
 
 globalThis.AutomergeVendor = { Automerge, Repo };
+globalThis.CocyrusSearchEngine = { createSearchEngine };
 globalThis.CycommonNodeDeps = {
   repoRoot,
   NodeFSStorageAdapter,
