@@ -30,8 +30,9 @@ let list_remove x xs = List.filter (fun y -> y <> x) xs
 
 let put_block doc (blk : block) =
   Doc.record_dirty_block blk.id;
+  let prev_opt = get_block doc blk.id in
   let next_doc = { doc with blocks = StringMap.add blk.id blk doc.blocks } in
-  (match get_block doc blk.id with
+  (match prev_opt with
   | Some prev_b when prev_b.children == blk.children ->
       Doc.carry_parent_index ~prev_doc:doc ~next_doc ()
   | _ ->
@@ -39,6 +40,9 @@ let put_block doc (blk : block) =
         List.map (fun cid -> (cid, Block_parent blk.id)) blk.children
       in
       Doc.carry_parent_index ~prev_doc:doc ~next_doc ~add_links ());
+  let old_c = Option.map (fun (b : block) -> b.content) prev_opt in
+  Doc.carry_link_index ~prev_doc:doc ~next_doc
+    ~updated:[ (blk.id, old_c, Some blk.content) ] ();
   next_doc
 
 let put_page doc (page : page) =
@@ -52,6 +56,7 @@ let put_page doc (page : page) =
         List.map (fun cid -> (cid, Page_root page.id)) page.children
       in
       Doc.carry_parent_index ~prev_doc:doc ~next_doc ~add_links ());
+  Doc.carry_link_index ~prev_doc:doc ~next_doc ();
   next_doc
 
 let remove_blocks doc (ids : block_id list) =
@@ -59,12 +64,21 @@ let remove_blocks doc (ids : block_id list) =
   | [] -> doc
   | _ ->
       List.iter Doc.record_dirty_block ids;
+      let updated =
+        List.filter_map
+          (fun bid ->
+            match get_block doc bid with
+            | Some b -> Some (bid, Some b.content, None)
+            | None -> None)
+          ids
+      in
       let next_doc =
         List.fold_left
           (fun d bid -> { d with blocks = StringMap.remove bid d.blocks })
           doc ids
       in
       Doc.carry_parent_index ~prev_doc:doc ~next_doc ~remove_ids:ids ();
+      Doc.carry_link_index ~prev_doc:doc ~next_doc ~updated ();
       next_doc
 
 let list_replace_children doc parent new_children =
@@ -332,6 +346,7 @@ let wake_expired_snoozes ~now doc =
     Doc.record_dirty_overflow ();
     let next_doc = { doc with blocks } in
     Doc.carry_parent_index ~prev_doc:doc ~next_doc ();
+    Doc.carry_link_index ~prev_doc:doc ~next_doc ();
     (next_doc, !woke))
 
 let toggle_todo ~now doc block_id =
@@ -467,6 +482,7 @@ let update_settings doc settings =
   Doc.record_dirty_overflow ();
   let next_doc = { doc with settings } in
   Doc.carry_parent_index ~prev_doc:doc ~next_doc ();
+  Doc.carry_link_index ~prev_doc:doc ~next_doc ();
   next_doc
 
 (* Delete a block and all its descendants. If deleting leaves a page with 0

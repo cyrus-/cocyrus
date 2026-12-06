@@ -902,12 +902,29 @@ let test_streaks () =
   in
   Alcotest.(check bool) "track_mutations recorded today_bid" true
     (List.mem today_bid dirty3.dirty_blocks && not dirty3.dirty_overflow);
-  Doc.reconcile_caches ~prev_doc:prev_doc3 ~next_doc:doc ~dirty:dirty3;
   Streak.reconcile ~prev_doc:prev_doc3 ~next_doc:doc ~dirty:dirty3;
   let undone_blk = Option.get (Doc.get_block doc today_bid) in
   let s_undone = Option.get (Streak.stats_for_block doc ~as_of:nov20 undone_blk) in
   Alcotest.(check int) "unchecking reverts streak to 3" 3 s_undone.current;
   Alcotest.(check bool) "done_today is false after uncheck" false s_undone.done_today;
+
+  (* Incremental link_index stays exact across add, edit, and delete *)
+  let doc, link_bid =
+    Ops.append_block_to_page ~now ~content:"TODO Check #alpha [[Beta]]" doc
+      ~page_id:(Id.daily_page_id "2026-11-20") ~zoom_block_id:None
+  in
+  Alcotest.(check bool) "link_index finds #alpha" true
+    (Doc.StringSet.mem link_bid (Doc.blocks_with_link doc "alpha"));
+  Alcotest.(check bool) "link_index finds [[Beta]]" true
+    (Doc.StringSet.mem link_bid (Doc.blocks_with_link doc "beta"));
+  let doc = Ops.update_block_content ~now doc link_bid "TODO Check #gamma" in
+  Alcotest.(check bool) "link_index removed #alpha after edit" false
+    (Doc.StringSet.mem link_bid (Doc.blocks_with_link doc "alpha"));
+  Alcotest.(check bool) "link_index added #gamma after edit" true
+    (Doc.StringSet.mem link_bid (Doc.blocks_with_link doc "gamma"));
+  let doc, _ = Ops.delete_block ~now doc link_bid in
+  Alcotest.(check bool) "link_index removed #gamma after delete" false
+    (Doc.StringSet.mem link_bid (Doc.blocks_with_link doc "gamma"));
 
   (* Incremental parent_index stays exact across split -> indent -> outdent -> backspace *)
   let p_nov20 = Id.daily_page_id "2026-11-20" in

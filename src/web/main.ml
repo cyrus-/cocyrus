@@ -5,20 +5,16 @@ open Cocyrus_core
 open Dom_util
 
 let toast_timer : Dom_html.timeout_id option ref = ref None
-let opposite_pane_timer : Dom_html.timeout_id option ref = ref None
+let live_reconcile_timer : Dom_html.timeout_id option ref = ref None
 
 type dispatch_snapshot = {
   prev_doc : Doc.t;
-  prev_focus : State.focus_state option;
-  prev_had_sel : bool;
   prev_main_view : State.main_view;
   prev_right_tab : Doc.page_id;
   prev_right_open : bool;
   prev_left_open : bool;
   prev_theme : [ `Light | `Dark ];
   prev_overlays : bool * bool * bool * bool * bool;
-  prev_expanded_archives : Doc.StringSet.t;
-  prev_expanded_snoozed : Doc.StringSet.t;
 }
 
 let active_dispatch_snap : dispatch_snapshot option ref = ref None
@@ -637,57 +633,57 @@ let boot () =
               }
         | State.All_pages_view -> None)
 
-  and render_focus_change ~(prev_focus : State.focus_state option) ~prev_had_sel () =
-    (* Defer pending Automerge/localStorage flush to next macrotask (only if an edit
-       is actually pending!) so held ArrowUp/ArrowDown schedules zero timers. *)
-    Storage.flush_pending_save_async ();
+  and cancel_live_reconcile () =
+    match !live_reconcile_timer with
+    | Some tid ->
+        win##clearTimeout tid;
+        live_reconcile_timer := None
+    | None -> ()
+
+  (* Single principled pane synchronization routine: runs the pure-input keyed
+     reconciler on both visible panes (falling back to single-pane re-render
+     only when a pane's page/zoom/root-drawer changed). Keeps ALL derived views
+     (TOC, live queries, ((block_ref))s, #streaks, mirrors) automatically in
+     sync with zero per-feature invalidation rules! *)
+  and sync_panes ~(preserve_active_editor : bool) () =
+    cancel_live_reconcile ();
     st.is_rendering <- true;
     Fun.protect
       ~finally:(fun () -> st.is_rendering <- false)
       (fun () ->
-        let try_patch_focus = function
-          | None -> true
-          | Some (f : State.focus_state) -> (
-              match pane_opts_for f.pane with
-              | None -> false
-              | Some opts -> (
-                  match f.embed_host with
-                  | None ->
-                      Outliner_view.patch_block_row_in_place st dispatch opts
-                        ~block_id:f.block_id
-                  | Some query_blk_id ->
-                      Outliner_view.patch_embedded_row_in_place st dispatch opts
-                        ~query_blk_id ~block_id:f.block_id))
-        in
-        let same_target =
-          match (prev_focus, st.focused) with
-          | Some a, Some b ->
-              a.State.pane = b.State.pane
-              && a.State.embed_host = b.State.embed_host
-              && a.State.block_id = b.State.block_id
-          | _ -> false
-        in
-        let patched_ok =
-          if prev_had_sel then false
-          else if same_target then try_patch_focus st.focused
-          else try_patch_focus prev_focus && try_patch_focus st.focused
-        in
-        if not patched_ok then (
-          let touched_pane p =
-            prev_had_sel
-            || (match prev_focus with Some (f : State.focus_state) -> f.pane = p | None -> false)
-            || match st.focused with Some f -> f.pane = p | None -> false
+        let sync_one (p : State.pane_id) =
+          let is_vis =
+            match p with
+            | State.Main_pane -> true
+            | State.Right_pane -> st.right_open
           in
-          if touched_pane State.Main_pane then render_main_slot ();
-          if st.right_open && touched_pane State.Right_pane then
-            render_right_slot ());
-        if
-          Option.is_some st.slash_menu || Option.is_some st.link_menu
-          || Outliner_view.is_touch_or_narrow ()
-        then render_floating ()
-        else if floating_slot##.childNodes##.length > 0 then
-          clear_children floating_slot;
-        Outliner_view.restore_focus st)
+          if is_vis then
+            let ok =
+              match pane_opts_for p with
+              | None -> false
+              | Some opts ->
+                  Outliner_view.reconcile_pane st dispatch opts
+                    ~preserve_active_editor
+            in
+            if not ok then
+              match p with
+              | State.Main_pane -> render_main_slot ()
+              | State.Right_pane -> if st.right_open then render_right_slot ()
+        in
+        sync_one State.Main_pane;
+        sync_one State.Right_pane;
+        if not preserve_active_editor then (
+          if
+            Option.is_some st.slash_menu || Option.is_some st.link_menu
+            || Outliner_view.is_touch_or_narrow ()
+          then render_floating ()
+          else if floating_slot##.childNodes##.length > 0 then
+            clear_children floating_slot;
+          Outliner_view.restore_focus st))
+
+  and render_focus_change ~prev_focus:_ ~prev_had_sel:_ () =
+    Storage.flush_pending_save_async ();
+    sync_panes ~preserve_active_editor:false ()
 
   and show_toast msg =
     st.toast <- Some msg;
@@ -703,44 +699,11 @@ let boot () =
                 render_modals ()))
            (Js.number_of_float 2600.0))
 
-  and sync_undo_redo_btns () =
-    (match Js.Opt.to_option (doc##getElementById (Js.string "topbar-undo-btn")) with
-    | Some el ->
-        if st.undo_stack = [] then el##.classList##add (Js.string "is-disabled")
-        else el##.classList##remove (Js.string "is-disabled")
-    | None -> ());
-    match Js.Opt.to_option (doc##getElementById (Js.string "topbar-redo-btn")) with
-    | Some el ->
-        if st.redo_stack = [] then el##.classList##add (Js.string "is-disabled")
-        else el##.classList##remove (Js.string "is-disabled")
-    | None -> ()
-
-  and pane_query_membership_changed ~now ~prev_doc ~next_doc
-      ~(dirty_blocks : Doc.block_id list) (p : State.pane_id) =
-    match Outliner_view.pane_queries p with
-    | [] -> false
-    | qs ->
-        List.exists
-          (fun (ctx_date, q) ->
-            List.exists
-              (fun bid ->
-                Query.block_matches_query ~now_ms:now prev_doc
-                  ~context_date:ctx_date q bid
-                <> Query.block_matches_query ~now_ms:now next_doc
-                     ~context_date:ctx_date q bid)
-              dirty_blocks)
-          qs
-
-  (* General incremental render + post-paint Automerge commit used uniformly by
-     ALL outliner operations (Enter, Backspace, Tab, Shift+Tab, Delete, Toggle,
-     Collapse, Archive, Snooze, Move, etc.):
-     1. Reconciles Doc & Streak caches in O(k).
-     2. Patches ONLY affected rows/subtrees in affected pane(s) via
-        Outliner_view.patch_dirty_pane (never rebuilding Topbar, Sidebar, or
-        unaffected panes unless view/layout/page metadata changed!).
-     3. Schedules targeted O(1) Automerge persistence right AFTER paint! *)
+  (* General render + post-paint Automerge commit used uniformly by ALL
+     structural operations: reconciles both panes via [sync_panes] (falling
+     back to [render_all] only when global chrome/view/page metadata changed)
+     and schedules O(1) targeted CRDT persistence right AFTER paint. *)
   and save_and_render () =
-    let now = now_ms () in
     let raw_dirty = Doc.snapshot_current_dirty () in
     let effective_overflow, snap_opt =
       match !active_dispatch_snap with
@@ -755,9 +718,7 @@ let boot () =
     in
     let dirty = { raw_dirty with dirty_overflow = effective_overflow } in
     (match snap_opt with
-    | Some s ->
-        Doc.reconcile_caches ~prev_doc:s.prev_doc ~next_doc:st.doc ~dirty;
-        Streak.reconcile ~prev_doc:s.prev_doc ~next_doc:st.doc ~dirty
+    | Some s -> Streak.reconcile ~prev_doc:s.prev_doc ~next_doc:st.doc ~dirty
     | None -> ());
     let cur_overlays =
       ( st.cmd_palette_open,
@@ -766,20 +727,16 @@ let boot () =
         Option.is_some st.lightbox_image,
         Option.is_some st.streak_modal )
     in
-    let can_patch =
+    let chrome_unchanged =
       match snap_opt with
       | None -> false
       | Some s ->
-          (not effective_overflow) && (not st.is_loading)
+          (not st.is_loading)
           && st.main_view = s.prev_main_view
           && st.right_active_tab = s.prev_right_tab
           && st.right_open = s.prev_right_open
           && st.left_open = s.prev_left_open
           && st.theme = s.prev_theme
-          && st.expanded_archives == s.prev_expanded_archives
-          && st.expanded_snoozed == s.prev_expanded_snoozed
-          && (not s.prev_had_sel)
-          && Option.is_none st.selection
           && s.prev_doc.settings == st.doc.settings
           && s.prev_doc.pomo == st.doc.pomo
           && not
@@ -794,76 +751,13 @@ let boot () =
                     | _ -> true)
                   dirty.dirty_pages)
     in
-    if can_patch then (
+    if chrome_unchanged then (
       let s = Option.get snap_opt in
-      let update_pane (p : State.pane_id) =
-        let is_vis =
-          match p with
-          | State.Main_pane -> true
-          | State.Right_pane -> st.right_open
-        in
-        if is_vis then (
-          let rerender_this_pane () =
-            match p with
-            | State.Main_pane -> render_main_slot ()
-            | State.Right_pane -> if st.right_open then render_right_slot ()
-          in
-          match pane_opts_for p with
-          | None -> rerender_this_pane ()
-          | Some opts ->
-              let q_changed =
-                pane_query_membership_changed ~now ~prev_doc:s.prev_doc
-                  ~next_doc:st.doc ~dirty_blocks:dirty.dirty_blocks p
-              in
-              if q_changed then rerender_this_pane ()
-              else
-                let focus_in_p =
-                  (match s.prev_focus with
-                  | Some f -> f.pane = p
-                  | None -> false)
-                  ||
-                  match st.focused with Some f -> f.pane = p | None -> false
-                in
-                let page_in_p = List.mem opts.page_id dirty.dirty_pages in
-                let block_in_p =
-                  List.exists
-                    (fun bid ->
-                      Outliner_view.pane_has_block p bid
-                      || Doc.find_page_of_block s.prev_doc bid = Some opts.page_id
-                      || Doc.find_page_of_block st.doc bid = Some opts.page_id)
-                    dirty.dirty_blocks
-                in
-                if focus_in_p || page_in_p || block_in_p then (
-                  let patched =
-                    Outliner_view.patch_dirty_pane st dispatch opts
-                      ~prev_doc:s.prev_doc ~prev_focus:s.prev_focus ~dirty
-                  in
-                  if patched then
-                    (* Also patch any embedded occurrences of dirty blocks in [p] *)
-                    List.iter
-                      (fun bid ->
-                        ignore
-                          (Outliner_view.patch_embedded_for_block st dispatch opts
-                             ~block_id:bid))
-                      dirty.dirty_blocks
-                  else rerender_this_pane ()))
-      in
-      st.is_rendering <- true;
-      Fun.protect
-        ~finally:(fun () -> st.is_rendering <- false)
-        (fun () ->
-          update_pane State.Main_pane;
-          update_pane State.Right_pane;
-          if cur_overlays <> s.prev_overlays then render_modals ();
-          if
-            Option.is_some st.slash_menu || Option.is_some st.link_menu
-            || Outliner_view.is_touch_or_narrow ()
-          then render_floating ()
-          else if floating_slot##.childNodes##.length > 0 then
-            clear_children floating_slot;
-          sync_undo_redo_btns ();
-          Outliner_view.restore_focus st))
-    else render_all ();
+      sync_panes ~preserve_active_editor:false ();
+      if cur_overlays <> s.prev_overlays then render_modals ())
+    else (
+      cancel_live_reconcile ();
+      render_all ());
     Storage.save_doc_with_dirty_async ~dirty st.doc
 
   and refresh_running_remaining ~now () =
@@ -927,8 +821,6 @@ let boot () =
     let snap =
       {
         prev_doc = st.doc;
-        prev_focus = st.focused;
-        prev_had_sel = Option.is_some st.selection;
         prev_main_view = st.main_view;
         prev_right_tab = st.right_active_tab;
         prev_right_open = st.right_open;
@@ -940,8 +832,6 @@ let boot () =
             Option.is_some st.snooze_picker,
             Option.is_some st.lightbox_image,
             Option.is_some st.streak_modal );
-        prev_expanded_archives = st.expanded_archives;
-        prev_expanded_snoozed = st.expanded_snoozed;
       }
     in
     active_dispatch_snap := Some snap;
@@ -1097,9 +987,10 @@ let boot () =
             st.link_menu <- None;
             render_focus_change ~prev_focus ~prev_had_sel:false ()
         | _ -> ())
-    | State.Edit_block_live { pane; block_id; content } ->
-        (* Ultra-fast path: O(log N) in-memory update + 250ms debounced O(1) Automerge
-           commit, and ZERO DOM work unless the opposite pane actually mirrors this block! *)
+    | State.Edit_block_live { pane = _; block_id; content } ->
+        (* Fast path: O(log N) in-memory update + debounced O(1) Automerge
+           commit + ONE debounced keyed tree reconciliation that preserves the
+           active editor DOM while keeping TOCs, embeds, refs & mirrors live! *)
         let prev_content =
           match Doc.get_block st.doc block_id with
           | Some b -> b.content
@@ -1117,10 +1008,7 @@ let boot () =
           in
           if should_checkpoint then (
             State.push_undo st;
-            st.needs_undo_checkpoint <- false;
-            match Js.Opt.to_option (doc##getElementById (Js.string "topbar-undo-btn")) with
-            | Some el -> el##.classList##remove (Js.string "is-disabled")
-            | None -> ());
+            st.needs_undo_checkpoint <- false);
           st.last_edit_block_id <- Some block_id;
           st.last_edit_ts <- now;
           let prev_doc = st.doc in
@@ -1132,57 +1020,19 @@ let boot () =
               dirty_overflow = false;
             }
           in
-          Doc.reconcile_caches ~prev_doc ~next_doc ~dirty:live_dirty;
           Streak.reconcile ~prev_doc ~next_doc ~dirty:live_dirty;
           st.doc <- next_doc;
           sync_pomo_duration_if_changed st ~block_id ~old_content:prev_content
             ~new_content:content;
           Storage.save_block_edit_debounced ~block_id st.doc;
-          let opp_pane =
-            match pane with
-            | State.Main_pane -> State.Right_pane
-            | State.Right_pane -> State.Main_pane
-          in
-          let opp_visible =
-            match opp_pane with
-            | State.Right_pane -> st.right_open
-            | State.Main_pane -> true
-          in
-          if opp_visible then (
-            let opp_has_blk = Outliner_view.pane_has_block opp_pane block_id in
-            let query_membership_changed =
-              pane_query_membership_changed ~now ~prev_doc ~next_doc
-                ~dirty_blocks:[ block_id ] opp_pane
-            in
-            if opp_has_blk || query_membership_changed then (
-              (match !opposite_pane_timer with
-              | Some tid -> win##clearTimeout tid
-              | None -> ());
-              let delay_ms = if query_membership_changed then 320.0 else 150.0 in
-              opposite_pane_timer :=
-                Some
-                  (win##setTimeout
-                     (Js.wrap_callback (fun () ->
-                          opposite_pane_timer := None;
-                          st.is_rendering <- true;
-                          Fun.protect
-                            ~finally:(fun () -> st.is_rendering <- false)
-                            (fun () ->
-                              let patched_in_place =
-                                (not query_membership_changed)
-                                &&
-                                match pane_opts_for opp_pane with
-                                | Some opts ->
-                                    Outliner_view.patch_block_in_pane st dispatch
-                                      opts ~block_id
-                                | None -> false
-                              in
-                              if not patched_in_place then
-                                match opp_pane with
-                                | State.Right_pane ->
-                                    if st.right_open then render_right_slot ()
-                                | State.Main_pane -> render_main_slot ())))
-                     (Js.number_of_float delay_ms)))))
+          cancel_live_reconcile ();
+          live_reconcile_timer :=
+            Some
+              (win##setTimeout
+                 (Js.wrap_callback (fun () ->
+                      live_reconcile_timer := None;
+                      sync_panes ~preserve_active_editor:true ()))
+                 (Js.number_of_float 140.0)))
     | State.Promote_wysiwyg_block { pane; embed_host; block_id; content; caret } ->
         State.push_undo st;
         let prev_content =
