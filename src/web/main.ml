@@ -1890,7 +1890,7 @@ let boot () =
     | State.Pomo_toggle_block { block_id; minutes } ->
         let p = st.pomo in
         p.completed_banner <- None;
-        if p.active_block_id = Some block_id && p.mode = State.Focus then (
+        if State.is_block_pomo_active st block_id then (
           if p.running then (
             refresh_running_remaining ~now ();
             p.running <- false;
@@ -1970,6 +1970,8 @@ let boot () =
         in
         p.total_secs <- secs;
         p.remaining_secs <- secs;
+        p.active_block_id <- None;
+        p.mode <- State.Focus;
         persist_pomo_change ~now ();
         render_all ()
     | State.Pomo_add_five ->

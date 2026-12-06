@@ -63,11 +63,7 @@ let render_progress_ring (p : State.pomo_runtime) =
 
 let render (st : State.t) dispatch =
   let p = st.pomo in
-  let is_engaged =
-    p.running || Option.is_some p.active_block_id
-    || p.remaining_secs <> p.total_secs
-    || p.mode <> State.Focus
-  in
+  let is_engaged = State.is_pomo_active p in
   let bar =
     div
       ~cls:
@@ -177,7 +173,8 @@ let render (st : State.t) dispatch =
             | State.Short_break -> State.Long_break
             | State.Long_break -> State.Focus
           in
-          dispatch (State.Pomo_switch_mode next))
+          dispatch (State.Pomo_switch_mode next);
+          dispatch State.Pomo_play_pause)
         ()
     in
     append dock mode_btn;

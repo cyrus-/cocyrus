@@ -491,9 +491,14 @@ let sync_pomo_from_doc ~now ~initial (st : t) : pomo_mode option =
     dp.block_remaining;
   if remote_completed then Some prev_mode else None
 
+let is_pomo_active (p : pomo_runtime) =
+  p.running || (p.remaining_secs > 0 && p.remaining_secs < p.total_secs)
+
 let block_pomo_display_secs st (blk : Doc.block) default_mins =
   match st.pomo.active_block_id with
-  | Some aid when aid = blk.id && st.pomo.mode = Focus -> st.pomo.remaining_secs
+  | Some aid when aid = blk.id && st.pomo.mode = Focus && is_pomo_active st.pomo
+    ->
+      st.pomo.remaining_secs
   | _ -> (
       match Hashtbl.find_opt st.pomo.block_remaining blk.id with
       | Some rem -> rem
@@ -504,7 +509,9 @@ let is_block_pomo_running st block_id =
   && st.pomo.active_block_id = Some block_id
 
 let is_block_pomo_active st block_id =
-  st.pomo.mode = Focus && st.pomo.active_block_id = Some block_id
+  st.pomo.mode = Focus
+  && st.pomo.active_block_id = Some block_id
+  && is_pomo_active st.pomo
 
 let active_pomo_label st =
   match st.pomo.active_block_id with
