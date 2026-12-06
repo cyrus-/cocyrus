@@ -4041,34 +4041,34 @@ button {
 .toc-groups {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
   min-width: 0;
   flex: 1;
   max-height: 152px;
   overflow-y: auto;
 }
 
-.toc-group:first-child > .toc-h1-row {
+.toc-group:first-child {
   padding-right: 40px;
 }
 
 .toc-group {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  flex-direction: row;
+  align-items: center;
+  gap: 5px;
   min-width: 0;
 }
 
 .toc-h1-row {
   display: flex;
   align-items: center;
-  min-width: 0;
+  flex-shrink: 0;
 }
 
 .toc-h1-btn {
   display: inline-flex;
   align-items: center;
-  max-width: 100%;
   height: 19px;
   padding: 0 5px;
   margin-left: -5px;
@@ -4080,8 +4080,6 @@ button {
   font-weight: 600;
   line-height: 1.2;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
   cursor: pointer;
   transition: background 0.1s, color 0.1s;
 }
@@ -4096,8 +4094,8 @@ button {
   flex-wrap: nowrap;
   align-items: center;
   gap: 3px;
+  flex: 1;
   min-width: 0;
-  padding-left: 8px;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
