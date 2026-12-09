@@ -828,6 +828,9 @@ let render_smart_add_modal (_st : State.t) dispatch (sa : State.smart_add_state)
   let inp = Dom_html.createInput ~_type:(Js.string "text") doc in
   inp##.id := Js.string "smart-add-input";
   inp##.className := Js.string "smart-add-input";
+  set_attr inp "autocomplete" "off";
+  set_attr inp "aria-autocomplete" "none";
+  set_attr inp "data-form-type" "other";
   inp##.placeholder :=
     Js.string
       "Add to Long-Term Todos… (e.g. review draft #today)";
@@ -981,6 +984,9 @@ let render_smart_add_modal (_st : State.t) dispatch (sa : State.smart_add_state)
       let edit_inp = Dom_html.createInput ~_type:(Js.string "text") doc in
       edit_inp##.id := Js.string "smart-add-edit-input";
       edit_inp##.className := Js.string "smart-add-edit-input";
+      set_attr edit_inp "autocomplete" "off";
+      set_attr edit_inp "aria-autocomplete" "none";
+      set_attr edit_inp "data-form-type" "other";
       edit_inp##.value := Js.string sa.edited_content;
       if sa.committing then edit_inp##.disabled := Js._true;
       edit_inp##.oninput :=
