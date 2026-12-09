@@ -362,6 +362,7 @@ type action =
   | Jump_to_agent_edit of { page_id : Doc.page_id; block_id : Doc.block_id }
   | Mcp_info_loaded of Storage.mcp_info
   | Toggle_mcp_show_token
+  | Revoke_mcp_app of string
   | Smart_add_set_input of string
   | Smart_add_request_preview
   | Smart_add_preview_loaded of (Storage.smart_add_preview, string) result

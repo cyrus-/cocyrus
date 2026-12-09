@@ -2625,10 +2625,9 @@ let boot () =
                           render_topbar ())
                 | None -> ())
           | State.Ai_connect ->
-              if Option.is_none st.mcp_info then
-                Storage.fetch_mcp_info (function
-                  | Some info -> dispatch (State.Mcp_info_loaded info)
-                  | None -> ()));
+              Storage.fetch_mcp_info (function
+                | Some info -> dispatch (State.Mcp_info_loaded info)
+                | None -> ()));
           render_topbar ();
           render_modals ())
     | State.Select_ai_tab tab ->
@@ -2661,10 +2660,9 @@ let boot () =
                         render_topbar ())
               | None -> ())
         | State.Ai_connect ->
-            if Option.is_none st.mcp_info then
-              Storage.fetch_mcp_info (function
-                | Some info -> dispatch (State.Mcp_info_loaded info)
-                | None -> ()));
+            Storage.fetch_mcp_info (function
+              | Some info -> dispatch (State.Mcp_info_loaded info)
+              | None -> ()));
         render_topbar ();
         render_modals ()
     | State.Close_ai_panel ->
@@ -2698,6 +2696,17 @@ let boot () =
         st.mcp_show_token <- not st.mcp_show_token;
         if st.ai_panel_open && st.ai_panel_tab = State.Ai_connect then
           render_modals ()
+    | State.Revoke_mcp_app token_id ->
+        Storage.revoke_mcp_app ~token_id (function
+          | Ok apps ->
+              (match st.mcp_info with
+              | Some info ->
+                  st.mcp_info <- Some { info with mcp_connected_apps = apps }
+              | None -> ());
+              if st.ai_panel_open && st.ai_panel_tab = State.Ai_connect then
+                render_modals ();
+              show_toast "Revoked app access"
+          | Error err -> show_toast ("Revoke failed: " ^ err))
     | State.Revert_agent_edit edit_id ->
         Storage.revert_agent_edit ~id:edit_id (function
           | Ok (msg, res_opt) ->

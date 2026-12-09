@@ -1221,13 +1221,47 @@ let smart_add_commit ~parent_block_id ~content ~position ~reason
                    (extract_error_msg body
                       (Printf.sprintf "Smart Add commit HTTP %d" code))))
 
+type mcp_connected_app = {
+  mca_token_id : string;
+  mca_client_id : string;
+  mca_client_name : string;
+  mca_created_at : float;
+}
+
 type mcp_info = {
   mcp_token : string;
   mcp_auth_required : bool;
   mcp_has_separate_token : bool;
   mcp_ai_configured : bool;
   mcp_ai_model : string;
+  mcp_connected_apps : mcp_connected_app list;
 }
+
+let parse_connected_apps fields =
+  match List.assoc_opt "connectedApps" fields with
+  | Some (`List xs) ->
+      List.filter_map
+        (function
+          | `Assoc fs ->
+              let tid = json_str fs "tokenId" "" in
+              if tid = "" then None
+              else
+                let flt k =
+                  match List.assoc_opt k fs with
+                  | Some (`Float f) -> f
+                  | Some (`Int i) -> float_of_int i
+                  | _ -> 0.0
+                in
+                Some
+                  {
+                    mca_token_id = tid;
+                    mca_client_id = json_str fs "clientId" "";
+                    mca_client_name = json_str fs "clientName" "MCP App";
+                    mca_created_at = flt "createdAt";
+                  }
+          | _ -> None)
+        xs
+  | _ -> []
 
 let fetch_mcp_info (cb : mcp_info option -> unit) =
   match !current_mode with
@@ -1252,10 +1286,29 @@ let fetch_mcp_info (cb : mcp_info option -> unit) =
                            bool "hasSeparateMcpToken" false;
                          mcp_ai_configured = bool "aiConfigured" false;
                          mcp_ai_model = json_str fields "aiModel" "";
+                         mcp_connected_apps = parse_connected_apps fields;
                        })
               | _ -> cb None
             with _ -> cb None)
         | _ -> cb None)
+
+let revoke_mcp_app ~token_id (cb : (mcp_connected_app list, string) result -> unit) =
+  match !current_mode with
+  | Dev_local -> cb (Error "Requires sync daemon")
+  | _ ->
+      let payload =
+        Yojson.Safe.to_string (`Assoc [ ("tokenId", `String token_id) ])
+      in
+      fetch_text ~method_:"POST" ~body:payload "api/mcp-clients/revoke"
+        (function
+          | Error e -> cb (Error e)
+          | Ok (200, body) -> (
+              try
+                match Yojson.Safe.from_string body with
+                | `Assoc fields -> cb (Ok (parse_connected_apps fields))
+                | _ -> cb (Ok [])
+              with _ -> cb (Ok []))
+          | Ok (code, _) -> cb (Error (Printf.sprintf "HTTP %d" code)))
 
 let clear_local_doc_cache () =
   match get_storage () with

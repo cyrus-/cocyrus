@@ -1044,24 +1044,31 @@ let render_ai_connect_tab (st : State.t) dispatch =
 
   append body
     (text_div ~cls:"ai-connect-intro"
-       "Connect Gemini, ChatGPT, Claude, or Antigravity via Streamable HTTP MCP. Copying automatically includes your auth token.");
+       "Connect Claude, ChatGPT, or Gemini Web/Mobile by pasting just the MCP URL (OAuth 2.1 one-click approval), or copy a CLI/JSON snippet below for terminal and desktop tools.");
 
   (* Endpoint URL + Token quick row *)
   let cred_box = div ~cls:"ai-connect-card" () in
   let url_row = div ~cls:"ai-connect-kv" () in
   let url_left = div ~cls:"ai-connect-kv-left" () in
-  append url_left (text_div ~cls:"smart-add-label" "MCP Endpoint URL");
+  append url_left (text_div ~cls:"smart-add-label" "MCP Endpoint URL (OAuth 2.1 + Bearer)");
   append url_left (text_div ~cls:"ai-connect-mono" url);
   append url_row url_left;
   append url_row
-    (btn ~cls:"ai-edit-btn" ~txt:"Copy URL"
+    (btn ~cls:"smart-add-find-btn is-primary ai-copy-btn" ~txt:"Copy URL"
        ~on_click:(fun _ -> copy_with_toast "MCP URL" url)
        ());
   append cred_box url_row;
 
+  let web_guide = div ~cls:"ai-connect-guide" () in
+  web_guide##.textContent :=
+    Js.some
+      (Js.string
+         "Web & Mobile (Claude, ChatGPT, Gemini): open Connectors / Connected Apps → Add custom MCP server → paste the URL above → click Approve in the cocyrus popup (no token needed).");
+  append cred_box web_guide;
+
   let tok_row = div ~cls:"ai-connect-kv" () in
   let tok_left = div ~cls:"ai-connect-kv-left" () in
-  append tok_left (text_div ~cls:"smart-add-label" "Bearer Token");
+  append tok_left (text_div ~cls:"smart-add-label" "Static Bearer Token (CLI / Desktop)");
   append tok_left (text_div ~cls:"ai-connect-mono" display_tok);
   append tok_row tok_left;
   let tok_btns = div ~cls:"ai-connect-btns" () in
@@ -1079,6 +1086,31 @@ let render_ai_connect_tab (st : State.t) dispatch =
   append cred_box tok_row;
   append body cred_box;
 
+  (* Connected OAuth apps list (if any) *)
+  (match st.mcp_info with
+  | Some info when info.mcp_connected_apps <> [] ->
+      let apps_card = div ~cls:"ai-connect-card" () in
+      append apps_card
+        (text_div ~cls:"ai-connect-snip-title" "Connected OAuth Apps");
+      List.iter
+        (fun (app : Storage.mcp_connected_app) ->
+          let row = div ~cls:"ai-connect-kv" () in
+          let left = div ~cls:"ai-connect-kv-left" () in
+          append left (text_div ~cls:"ai-connect-mono" app.mca_client_name);
+          let rel, _ = format_relative_time app.mca_created_at in
+          append left
+            (text_div ~cls:"ai-connect-snip-sub" ("Connected " ^ rel));
+          append row left;
+          append row
+            (btn ~cls:"ai-edit-btn is-revert" ~txt:"Revoke"
+               ~on_click:(fun _ ->
+                 dispatch (State.Revoke_mcp_app app.mca_token_id))
+               ());
+          append apps_card row)
+        info.mcp_connected_apps;
+      append body apps_card
+  | _ -> ());
+
   (* One-click copy snippet cards *)
   let add_snippet ~title ~subtitle ~display ~copy_text ~copy_label =
     let card = div ~cls:"ai-connect-card" () in
@@ -1089,7 +1121,7 @@ let render_ai_connect_tab (st : State.t) dispatch =
       append left (text_div ~cls:"ai-connect-snip-sub" subtitle);
     append top left;
     append top
-      (btn ~cls:"smart-add-find-btn is-primary ai-copy-btn" ~txt:"Copy"
+      (btn ~cls:"ai-edit-btn" ~txt:"Copy"
          ~on_click:(fun _ -> copy_with_toast copy_label copy_text)
          ());
     append card top;
@@ -1111,17 +1143,9 @@ let render_ai_connect_tab (st : State.t) dispatch =
     ~copy_label:"Claude Code command";
 
   add_snippet ~title:"MCP JSON Config"
-    ~subtitle:"Antigravity, Cursor, Claude Desktop, or custom clients"
+    ~subtitle:"Antigravity (~/.gemini/config/mcp_config.json), Cursor, Claude Desktop"
     ~display:(json_cfg display_tok) ~copy_text:(json_cfg raw_tok)
     ~copy_label:"MCP JSON config";
-
-  let web_card = div ~cls:"ai-connect-card" () in
-  append web_card
-    (text_div ~cls:"ai-connect-snip-title" "ChatGPT & Claude Web / Mobile");
-  append web_card
-    (text_div ~cls:"ai-connect-guide"
-       "• ChatGPT: Settings → Apps & Connectors → Add MCP Server → paste the MCP Endpoint URL above and set Authentication to Bearer Token.\n• Claude: Settings → Connectors → Add custom connector → paste the MCP Endpoint URL and Bearer Token.");
-  append body web_card;
   body
 
 let render_ai_panel (st : State.t) dispatch =

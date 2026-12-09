@@ -18,12 +18,13 @@ crdt/
 backups/
 # Machine-local Automerge document URL pointer
 .cocyrus-meta.json
-# Local hybrid search index, cached ONNX embedding models, and agent edit log
+# Local hybrid search index, cached ONNX embedding models, agent edit log & OAuth tokens
 search.db
 search.db-wal
 search.db-shm
 models/
 agent-edits.json
+mcp-oauth.json
 # Raw Roam exports (large, not tracked in backup repo)
 roam-*.json
 roam-*.zip
@@ -267,13 +268,24 @@ let main () =
     write_file_atomic_utf8 gi_path default_gitignore
   else
     ensure_gitignore_entries gi_path
-      [ "search.db"; "search.db-wal"; "search.db-shm"; "models/"; "agent-edits.json" ];
+      [
+        "search.db";
+        "search.db-wal";
+        "search.db-shm";
+        "models/";
+        "agent-edits.json";
+        "mcp-oauth.json";
+      ];
   let agents_path = path_join [ data_dir; "AGENTS.md" ] in
   if not (exists_sync agents_path) then
     write_file_atomic_utf8 agents_path default_agents_md;
 
   let search_index = Search_index.create ~data_dir in
   let agent_log = Agent_log.create ~data_dir in
+  let mcp_oauth = Mcp_oauth.create ~data_dir in
+  let is_mcp_authorized (req : Http.req) =
+    is_mcp_authorized req || Mcp_oauth.verify_bearer_token mcp_oauth req
+  in
 
   (* 2. Start Automerge Repo + WebSocket server adapter *)
   let sync = Sync_server.create ~storage_dir:crdt_dir in
@@ -664,7 +676,48 @@ let main () =
                       ("hasSeparateMcpToken", `Bool (mcp_token <> ""));
                       ("aiConfigured", `Bool (Ai.is_configured ()));
                       ("aiModel", `String (Ai.model_name ()));
+                      ("connectedApps", Mcp_oauth.list_connected_json mcp_oauth);
                     ])
+          | "POST", "/api/mcp-clients/revoke" ->
+              if not (is_authorized req) then send_unauth res
+              else
+                Http.read_body req (fun body ->
+                    let tid =
+                      try Mcp.get_str (Yojson.Safe.from_string body) "tokenId" ""
+                      with _ -> ""
+                    in
+                    let removed = Mcp_oauth.revoke_by_id mcp_oauth tid in
+                    Http.send_json res 200
+                      (`Assoc
+                        [
+                          ("ok", `Bool removed);
+                          ( "connectedApps",
+                            Mcp_oauth.list_connected_json mcp_oauth );
+                        ]))
+          | "OPTIONS", p
+            when p = "/mcp"
+                 || (String.length p >= 12 && String.sub p 0 12 = "/.well-known")
+                 || (String.length p >= 7 && String.sub p 0 7 = "/oauth/") ->
+              Mcp_oauth.handle_cors_preflight res
+          | "GET", ( "/.well-known/oauth-protected-resource"
+                   | "/.well-known/oauth-protected-resource/mcp" ) ->
+              Mcp_oauth.handle_protected_resource_metadata req res
+          | "GET", ( "/.well-known/oauth-authorization-server"
+                   | "/.well-known/openid-configuration" ) ->
+              Mcp_oauth.handle_auth_server_metadata req res
+          | "POST", "/oauth/register" ->
+              Mcp_oauth.handle_register mcp_oauth req res
+          | "GET", "/oauth/authorize" ->
+              Mcp_oauth.handle_authorize_get mcp_oauth
+                ~is_session_authorized:is_authorized req res
+          | "POST", "/oauth/authorize" ->
+              Mcp_oauth.handle_authorize_post mcp_oauth
+                ~is_session_authorized:is_authorized
+                ~auth_tokens:[ auth_token; mcp_token ] req res
+          | "POST", "/oauth/token" ->
+              Mcp_oauth.handle_token mcp_oauth req res
+          | "POST", "/oauth/revoke" ->
+              Mcp_oauth.handle_revoke mcp_oauth req res
           | "POST", "/api/ai/smart-add/preview" ->
               if not (is_authorized req) then send_unauth res
               else
@@ -702,20 +755,26 @@ let main () =
                           (`Assoc
                             [ ("ok", `Bool false); ("error", `String err) ]))
           | "POST", "/mcp" ->
-              if not (is_mcp_authorized req) then send_unauth res
+              if not (is_mcp_authorized req) then
+                Mcp_oauth.send_mcp_unauthorized req res
               else
                 Http.read_body req (fun body ->
                     Mcp.handle_http_post mcp_ctx body (fun (status, resp_opt) ->
                         match resp_opt with
                         | None ->
-                            Http.write_head res status [];
+                            Http.write_head res status Mcp_oauth.cors_headers;
                             ignore (Js.Unsafe.meth_call res "end" [||])
-                        | Some json -> Http.send_json res status json))
+                        | Some json ->
+                            Http.send_json ~extra_headers:Mcp_oauth.cors_headers
+                              res status json))
           | ("GET" | "DELETE"), "/mcp" ->
-              if not (is_mcp_authorized req) then send_unauth res
+              if not (is_mcp_authorized req) then
+                Mcp_oauth.send_mcp_unauthorized req res
               else (
                 Http.write_head res 405
-                  [ ("Allow", "POST"); ("Content-Type", "application/json") ];
+                  (("Allow", "POST")
+                  :: ("Content-Type", "application/json")
+                  :: Mcp_oauth.cors_headers);
                 ignore
                   (Js.Unsafe.meth_call res "end"
                      [|
