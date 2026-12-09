@@ -80,6 +80,11 @@ type snooze_picker = {
   selected : int;
 }
 
+type ai_tab =
+  | Ai_smart_add
+  | Ai_edits
+  | Ai_connect
+
 type smart_add_state = {
   input : string;
   loading : bool;
@@ -90,6 +95,18 @@ type smart_add_state = {
   edited_content : string;
   position : string;
 }
+
+let empty_smart_add : smart_add_state =
+  {
+    input = "";
+    loading = false;
+    committing = false;
+    error = None;
+    preview = None;
+    selected_parent_id = "";
+    edited_content = "";
+    position = "below_hr";
+  }
 
 type t = {
   mutable doc : Doc.t;
@@ -116,10 +133,13 @@ type t = {
   mutable snooze_picker : snooze_picker option;
   mutable lightbox_image : (string * string) option;
   mutable streak_modal : (string * string * Date.t) option;
-  mutable agent_edits_open : bool;
+  mutable ai_panel_open : bool;
+  mutable ai_panel_tab : ai_tab;
   mutable agent_edits : Storage.agent_edit list;
   mutable agent_edits_unseen : int;
-  mutable smart_add : smart_add_state option;
+  mutable smart_add : smart_add_state;
+  mutable mcp_info : Storage.mcp_info option;
+  mutable mcp_show_token : bool;
   mutable slash_menu : popup_menu option;
   mutable link_menu : popup_menu option;
   mutable toast : string option;
@@ -333,14 +353,15 @@ type action =
   | Close_lightbox
   | Open_streak_modal of { key : string; label : string; as_of : Date.t }
   | Close_streak_modal
-  | Toggle_agent_edits
-  | Close_agent_edits
+  | Toggle_ai_panel of ai_tab option
+  | Select_ai_tab of ai_tab
+  | Close_ai_panel
   | Refresh_agent_edits
   | Agent_edits_loaded of Storage.agent_edits_state
   | Revert_agent_edit of string
   | Jump_to_agent_edit of { page_id : Doc.page_id; block_id : Doc.block_id }
-  | Open_smart_add
-  | Close_smart_add
+  | Mcp_info_loaded of Storage.mcp_info
+  | Toggle_mcp_show_token
   | Smart_add_set_input of string
   | Smart_add_request_preview
   | Smart_add_preview_loaded of (Storage.smart_add_preview, string) result
@@ -432,10 +453,13 @@ let init ?(loading = false) ~(doc : Doc.t) ~prefs ~today () =
     snooze_picker = None;
     lightbox_image = None;
     streak_modal = None;
-    agent_edits_open = false;
+    ai_panel_open = false;
+    ai_panel_tab = Ai_smart_add;
     agent_edits = [];
     agent_edits_unseen = 0;
-    smart_add = None;
+    smart_add = empty_smart_add;
+    mcp_info = None;
+    mcp_show_token = false;
     slash_menu = None;
     link_menu = None;
     toast = None;

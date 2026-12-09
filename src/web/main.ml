@@ -14,7 +14,7 @@ type dispatch_snapshot = {
   prev_right_open : bool;
   prev_left_open : bool;
   prev_theme : [ `Light | `Dark ];
-  prev_overlays : bool * bool * bool * bool * bool * bool * bool;
+  prev_overlays : bool * bool * bool * bool * bool * bool;
 }
 
 let active_dispatch_snap : dispatch_snapshot option ref = ref None
@@ -726,8 +726,7 @@ let boot () =
         Option.is_some st.snooze_picker,
         Option.is_some st.lightbox_image,
         Option.is_some st.streak_modal,
-        st.agent_edits_open,
-        Option.is_some st.smart_add )
+        st.ai_panel_open )
     in
     let chrome_unchanged =
       match snap_opt with
@@ -835,8 +834,7 @@ let boot () =
             Option.is_some st.snooze_picker,
             Option.is_some st.lightbox_image,
             Option.is_some st.streak_modal,
-            st.agent_edits_open,
-            Option.is_some st.smart_add );
+            st.ai_panel_open );
       }
     in
     active_dispatch_snap := Some snap;
@@ -2566,26 +2564,111 @@ let boot () =
     | State.Close_streak_modal ->
         st.streak_modal <- None;
         render_modals ()
-    | State.Toggle_agent_edits ->
-        let opening = not st.agent_edits_open in
-        st.agent_edits_open <- opening;
-        if opening then (
+    | State.Toggle_ai_panel tab_opt ->
+        let focus_smart_add () =
+          ignore
+            (win##setTimeout
+               (Js.wrap_callback (fun () ->
+                    let target_id =
+                      if Option.is_some st.smart_add.preview then
+                        "smart-add-edit-input"
+                      else "smart-add-input"
+                    in
+                    match
+                      Js.Opt.to_option
+                        (doc##getElementById (Js.string target_id))
+                    with
+                    | Some el -> (
+                        match Js.Opt.to_option (Dom_html.CoerceTo.input el) with
+                        | Some i ->
+                            i##focus;
+                            let len = i##.value##.length in
+                            (try i##setSelectionRange len len with _ -> ())
+                        | None -> ())
+                    | None -> ()))
+               (Js.number_of_float 0.0))
+        in
+        let should_close =
+          st.ai_panel_open
+          &&
+          match tab_opt with
+          | None -> true
+          | Some t -> st.ai_panel_tab = t
+        in
+        if should_close then (
+          st.ai_panel_open <- false;
+          render_topbar ();
+          render_modals ())
+        else (
+          let next_tab =
+            match tab_opt with
+            | Some t -> t
+            | None ->
+                if st.agent_edits_unseen > 0 then State.Ai_edits
+                else State.Ai_smart_add
+          in
+          st.ai_panel_open <- true;
+          st.ai_panel_tab <- next_tab;
           st.cmd_palette_open <- false;
           st.shortcuts_open <- false;
           st.snooze_picker <- None;
           st.streak_modal <- None;
-          Storage.fetch_agent_edits (function
-            | Some res ->
-                dispatch (State.Agent_edits_loaded res);
-                if res.unseen_count > 0 then
-                  Storage.mark_agent_edits_seen (fun _ ->
-                      st.agent_edits_unseen <- 0;
-                      render_topbar ())
-            | None -> ()));
+          (match next_tab with
+          | State.Ai_smart_add -> focus_smart_add ()
+          | State.Ai_edits ->
+              Storage.fetch_agent_edits (function
+                | Some res ->
+                    dispatch (State.Agent_edits_loaded res);
+                    if res.unseen_count > 0 then
+                      Storage.mark_agent_edits_seen (fun _ ->
+                          st.agent_edits_unseen <- 0;
+                          render_topbar ())
+                | None -> ())
+          | State.Ai_connect ->
+              if Option.is_none st.mcp_info then
+                Storage.fetch_mcp_info (function
+                  | Some info -> dispatch (State.Mcp_info_loaded info)
+                  | None -> ()));
+          render_topbar ();
+          render_modals ())
+    | State.Select_ai_tab tab ->
+        st.ai_panel_open <- true;
+        st.ai_panel_tab <- tab;
+        (match tab with
+        | State.Ai_smart_add ->
+            ignore
+              (win##setTimeout
+                 (Js.wrap_callback (fun () ->
+                      match
+                        Js.Opt.to_option
+                          (doc##getElementById (Js.string "smart-add-input"))
+                      with
+                      | Some el -> (
+                          match
+                            Js.Opt.to_option (Dom_html.CoerceTo.input el)
+                          with
+                          | Some i -> i##focus
+                          | None -> ())
+                      | None -> ()))
+                 (Js.number_of_float 0.0))
+        | State.Ai_edits ->
+            Storage.fetch_agent_edits (function
+              | Some res ->
+                  dispatch (State.Agent_edits_loaded res);
+                  if res.unseen_count > 0 then
+                    Storage.mark_agent_edits_seen (fun _ ->
+                        st.agent_edits_unseen <- 0;
+                        render_topbar ())
+              | None -> ())
+        | State.Ai_connect ->
+            if Option.is_none st.mcp_info then
+              Storage.fetch_mcp_info (function
+                | Some info -> dispatch (State.Mcp_info_loaded info)
+                | None -> ()));
         render_topbar ();
         render_modals ()
-    | State.Close_agent_edits ->
-        st.agent_edits_open <- false;
+    | State.Close_ai_panel ->
+        st.ai_panel_open <- false;
         render_topbar ();
         render_modals ()
     | State.Refresh_agent_edits ->
@@ -2593,9 +2676,10 @@ let boot () =
           | Some res -> dispatch (State.Agent_edits_loaded res)
           | None -> ())
     | State.Agent_edits_loaded res ->
-        let unseen =
-          if st.agent_edits_open then 0 else res.unseen_count
+        let viewing_edits =
+          st.ai_panel_open && st.ai_panel_tab = State.Ai_edits
         in
+        let unseen = if viewing_edits then 0 else res.unseen_count in
         let changed =
           st.agent_edits_unseen <> unseen || st.agent_edits <> res.edits
         in
@@ -2603,9 +2687,17 @@ let boot () =
           st.agent_edits <- res.edits;
           st.agent_edits_unseen <- unseen;
           render_topbar ();
-          if st.agent_edits_open then render_modals ());
-        if st.agent_edits_open && res.unseen_count > 0 then
+          if st.ai_panel_open then render_modals ());
+        if viewing_edits && res.unseen_count > 0 then
           Storage.mark_agent_edits_seen (fun _ -> ())
+    | State.Mcp_info_loaded info ->
+        st.mcp_info <- Some info;
+        if st.ai_panel_open && st.ai_panel_tab = State.Ai_connect then
+          render_modals ()
+    | State.Toggle_mcp_show_token ->
+        st.mcp_show_token <- not st.mcp_show_token;
+        if st.ai_panel_open && st.ai_panel_tab = State.Ai_connect then
+          render_modals ()
     | State.Revert_agent_edit edit_id ->
         Storage.revert_agent_edit ~id:edit_id (function
           | Ok (msg, res_opt) ->
@@ -2615,7 +2707,6 @@ let boot () =
               show_toast msg
           | Error err -> show_toast ("Revert failed: " ^ err))
     | State.Jump_to_agent_edit { page_id; block_id } ->
-        st.agent_edits_open <- false;
         let doc2, expanded = Ops.expand_ancestors st.doc block_id in
         if expanded then (
           st.doc <- doc2;
@@ -2640,156 +2731,90 @@ let boot () =
             };
         render_all ();
         Outliner_view.scroll_to_heading_in_pane ~pane:target_pane ~block_id
-    | State.Open_smart_add ->
-        st.cmd_palette_open <- false;
-        st.shortcuts_open <- false;
-        st.snooze_picker <- None;
-        st.streak_modal <- None;
-        st.agent_edits_open <- false;
-        if Option.is_none st.smart_add then
-          st.smart_add <-
-            Some
-              {
-                input = "";
-                loading = false;
-                committing = false;
-                error = None;
-                preview = None;
-                selected_parent_id = "";
-                edited_content = "";
-                position = "below_hr";
-              };
-        render_topbar ();
-        render_modals ();
-        ignore
-          (win##setTimeout
-             (Js.wrap_callback (fun () ->
-                  match
-                    Js.Opt.to_option
-                      (doc##getElementById (Js.string "smart-add-input"))
-                  with
-                  | Some el -> (
-                      match Js.Opt.to_option (Dom_html.CoerceTo.input el) with
-                      | Some i ->
-                          i##focus;
-                          let len = i##.value##.length in
-                          (try i##setSelectionRange len len with _ -> ())
-                      | None -> ())
-                  | None -> ()))
-             (Js.number_of_float 0.0))
-    | State.Close_smart_add ->
-        st.smart_add <- None;
-        render_topbar ();
-        render_modals ()
-    | State.Smart_add_set_input text -> (
-        match st.smart_add with
-        | Some sa -> st.smart_add <- Some { sa with input = text; error = None }
-        | None -> ())
-    | State.Smart_add_request_preview -> (
-        match st.smart_add with
-        | Some sa ->
-            let text = String.trim sa.input in
-            if text = "" then (
-              st.smart_add <-
-                Some { sa with error = Some "Type an item to add first." };
-              render_modals ())
-            else (
-              st.smart_add <-
-                Some { sa with loading = true; error = None };
-              render_modals ();
-              Storage.smart_add_preview ~text (fun res ->
-                  dispatch (State.Smart_add_preview_loaded res)))
-        | None -> ())
+    | State.Smart_add_set_input text ->
+        st.smart_add <- { st.smart_add with input = text; error = None }
+    | State.Smart_add_request_preview ->
+        let sa = st.smart_add in
+        let text = String.trim sa.input in
+        if text = "" then (
+          st.smart_add <- { sa with error = Some "Type an item to add first." };
+          render_modals ())
+        else (
+          st.smart_add <- { sa with loading = true; error = None };
+          render_modals ();
+          Storage.smart_add_preview ~text (fun res ->
+              dispatch (State.Smart_add_preview_loaded res)))
     | State.Smart_add_preview_loaded res -> (
-        match st.smart_add with
-        | None -> ()
-        | Some sa -> (
-            match res with
-            | Ok pv ->
-                st.smart_add <-
-                  Some
-                    {
-                      sa with
-                      loading = false;
-                      error = None;
-                      preview = Some pv;
-                      selected_parent_id = pv.sa_parent_block_id;
-                      edited_content = pv.sa_content;
-                      position = pv.sa_position;
-                    };
-                render_modals ();
-                ignore
-                  (win##setTimeout
-                     (Js.wrap_callback (fun () ->
-                          match
-                            Js.Opt.to_option
-                              (doc##getElementById
-                                 (Js.string "smart-add-edit-input"))
-                          with
-                          | Some el -> (
-                              match
-                                Js.Opt.to_option (Dom_html.CoerceTo.input el)
-                              with
-                              | Some i ->
-                                  i##focus;
-                                  let len = i##.value##.length in
-                                  (try i##setSelectionRange len len with _ -> ())
-                              | None -> ())
-                          | None -> ()))
-                     (Js.number_of_float 0.0))
-            | Error err ->
-                st.smart_add <-
-                  Some { sa with loading = false; error = Some err };
-                render_modals ()))
-    | State.Smart_add_set_parent pid -> (
-        match st.smart_add with
-        | Some sa ->
-            st.smart_add <- Some { sa with selected_parent_id = pid };
-            render_modals ()
-        | None -> ())
-    | State.Smart_add_set_content content -> (
-        match st.smart_add with
-        | Some sa ->
-            st.smart_add <- Some { sa with edited_content = content }
-        | None -> ())
-    | State.Smart_add_toggle_today -> (
-        match st.smart_add with
-        | Some sa ->
-            let next_c = Syntax.toggle_tag ~tag:"today" sa.edited_content in
-            st.smart_add <- Some { sa with edited_content = next_c };
-            render_modals ()
-        | None -> ())
-    | State.Smart_add_set_position pos -> (
-        match st.smart_add with
-        | Some sa ->
-            st.smart_add <- Some { sa with position = pos };
-            render_modals ()
-        | None -> ())
-    | State.Smart_add_commit -> (
-        match st.smart_add with
-        | Some sa when not sa.committing ->
-            let content = String.trim sa.edited_content in
-            if content = "" then (
-              st.smart_add <-
-                Some { sa with error = Some "Item text cannot be empty." };
-              render_modals ())
-            else (
-              let reason =
-                match sa.preview with
-                | Some pv -> pv.sa_reason
-                | None -> ""
-              in
-              st.smart_add <- Some { sa with committing = true; error = None };
-              render_modals ();
-              Storage.smart_add_commit
-                ~parent_block_id:sa.selected_parent_id ~content
-                ~position:sa.position ~reason (fun res ->
-                  dispatch (State.Smart_add_commit_done res)))
-        | _ -> ())
+        let sa = st.smart_add in
+        match res with
+        | Ok pv ->
+            st.smart_add <-
+              {
+                sa with
+                loading = false;
+                error = None;
+                preview = Some pv;
+                selected_parent_id = pv.sa_parent_block_id;
+                edited_content = pv.sa_content;
+                position = pv.sa_position;
+              };
+            render_modals ();
+            if st.ai_panel_open && st.ai_panel_tab = State.Ai_smart_add then
+              ignore
+                (win##setTimeout
+                   (Js.wrap_callback (fun () ->
+                        match
+                          Js.Opt.to_option
+                            (doc##getElementById
+                               (Js.string "smart-add-edit-input"))
+                        with
+                        | Some el -> (
+                            match
+                              Js.Opt.to_option (Dom_html.CoerceTo.input el)
+                            with
+                            | Some i ->
+                                i##focus;
+                                let len = i##.value##.length in
+                                (try i##setSelectionRange len len with _ -> ())
+                            | None -> ())
+                        | None -> ()))
+                   (Js.number_of_float 0.0))
+        | Error err ->
+            st.smart_add <- { sa with loading = false; error = Some err };
+            render_modals ())
+    | State.Smart_add_set_parent pid ->
+        st.smart_add <- { st.smart_add with selected_parent_id = pid };
+        render_modals ()
+    | State.Smart_add_set_content content ->
+        st.smart_add <- { st.smart_add with edited_content = content }
+    | State.Smart_add_toggle_today ->
+        let next_c = Syntax.toggle_tag ~tag:"today" st.smart_add.edited_content in
+        st.smart_add <- { st.smart_add with edited_content = next_c };
+        render_modals ()
+    | State.Smart_add_set_position pos ->
+        st.smart_add <- { st.smart_add with position = pos };
+        render_modals ()
+    | State.Smart_add_commit ->
+        let sa = st.smart_add in
+        if not sa.committing then (
+          let content = String.trim sa.edited_content in
+          if content = "" then (
+            st.smart_add <- { sa with error = Some "Item text cannot be empty." };
+            render_modals ())
+          else (
+            let reason =
+              match sa.preview with Some pv -> pv.sa_reason | None -> ""
+            in
+            st.smart_add <- { sa with committing = true; error = None };
+            render_modals ();
+            Storage.smart_add_commit ~parent_block_id:sa.selected_parent_id
+              ~content ~position:sa.position ~reason (fun res ->
+                dispatch (State.Smart_add_commit_done res))))
     | State.Smart_add_commit_done res -> (
         match res with
         | Ok added ->
-            st.smart_add <- None;
+            st.smart_add <- State.empty_smart_add;
+            st.ai_panel_open <- false;
             render_topbar ();
             render_modals ();
             let where =
@@ -2798,13 +2823,10 @@ let boot () =
             in
             show_toast ("Added under " ^ where);
             dispatch State.Refresh_agent_edits
-        | Error err -> (
-            match st.smart_add with
-            | Some sa ->
-                st.smart_add <-
-                  Some { sa with committing = false; error = Some err };
-                render_modals ()
-            | None -> show_toast ("Smart Add failed: " ^ err)))
+        | Error err ->
+            st.smart_add <-
+              { st.smart_add with committing = false; error = Some err };
+            render_modals ())
     | State.Jump_to_heading { pane; block_id } ->
         let doc2, expanded = Ops.expand_ancestors st.doc block_id in
         if expanded then (
@@ -2894,13 +2916,9 @@ let boot () =
               Dom.preventDefault ev;
               dispatch State.Close_streak_modal;
               Js._false)
-            else if key = "Escape" && st.agent_edits_open then (
+            else if key = "Escape" && st.ai_panel_open then (
               Dom.preventDefault ev;
-              dispatch State.Close_agent_edits;
-              Js._false)
-            else if key = "Escape" && Option.is_some st.smart_add then (
-              Dom.preventDefault ev;
-              dispatch State.Close_smart_add;
+              dispatch State.Close_ai_panel;
               Js._false)
             else
             match st.snooze_picker with
@@ -2942,8 +2960,7 @@ let boot () =
               Js._false)
             else if meta_or_ctrl && (key = "j" || key = "J") then (
               Dom.preventDefault ev;
-              if Option.is_some st.smart_add then dispatch State.Close_smart_add
-              else dispatch State.Open_smart_add;
+              dispatch (State.Toggle_ai_panel (Some State.Ai_smart_add));
               Js._false)
             else if meta_or_ctrl && key = "\\" then (
               Dom.preventDefault ev;

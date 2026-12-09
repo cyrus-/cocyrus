@@ -664,48 +664,27 @@ let text_div ~cls s =
   d##.textContent := Js.some (Js.string s);
   d
 
-let render_agent_edits_modal (st : State.t) dispatch =
-  let backdrop = div ~cls:"modal-backdrop" () in
-  backdrop##.onclick :=
-    Dom_html.handler (fun ev ->
-        if
-          Js.Opt.test ev##.target
-          && Js.Opt.get ev##.target (fun () -> assert false)
-             == (backdrop :> Dom_html.element Js.t)
-        then dispatch State.Close_agent_edits;
-        Js._true);
-  let modal = div ~cls:"modal-card ai-edits-modal" () in
-  let hdr = div ~cls:"modal-header" () in
-  let title_wrap = div ~cls:"ai-edits-title-wrap" () in
-  append title_wrap (svg_icon ~cls:"icon-sm ai-edits-hdr-icon" Icons.sparkles);
-  append title_wrap (span ~cls:"modal-title" ~txt:"Recent AI Edits" ());
-  append hdr title_wrap;
-  let hdr_actions = div ~cls:"ai-edits-hdr-actions" () in
-  let refresh_btn =
-    btn ~cls:"icon-btn" ~title:"Refresh"
-      ~on_click:(fun _ -> dispatch State.Refresh_agent_edits)
-      ()
-  in
-  append refresh_btn (svg_icon ~cls:"icon-xs" Icons.reset);
-  append hdr_actions refresh_btn;
-  let close_btn =
-    btn ~cls:"icon-btn" ~title:"Close (Esc)"
-      ~on_click:(fun _ -> dispatch State.Close_agent_edits)
-      ()
-  in
-  append close_btn (svg_icon ~cls:"icon-xs" Icons.x_mark);
-  append hdr_actions close_btn;
-  append hdr hdr_actions;
-  append modal hdr;
+let resolve_mcp_url () : string =
+  try
+    let url_ctor = Js.Unsafe.get Js.Unsafe.global (Js.string "URL") in
+    let base_uri : Js.js_string Js.t =
+      Js.Unsafe.get doc (Js.string "baseURI")
+    in
+    let u =
+      Js.Unsafe.new_obj url_ctor
+        [| Js.Unsafe.inject (Js.string "mcp"); Js.Unsafe.inject base_uri |]
+    in
+    Js.to_string (Js.Unsafe.get u (Js.string "href"))
+  with _ -> "/mcp"
 
+let render_ai_edits_tab (st : State.t) dispatch =
   let body = div ~cls:"ai-edits-body" () in
   if st.agent_edits = [] then (
     let empty = div ~cls:"ai-edits-empty" () in
-    append empty
-      (text_div ~cls:"ai-edits-empty-title" "No AI edits yet");
+    append empty (text_div ~cls:"ai-edits-empty-title" "No AI edits yet");
     append empty
       (text_div ~cls:"ai-edits-empty-sub"
-         "When an MCP agent adds, updates, moves, or archives items in cocyrus, each change appears here with its diff and one-click jump or revert.");
+         "Edits from Smart Add or connected MCP agents (Gemini, ChatGPT, Claude, Antigravity) appear here with diffs, jump, and one-click revert.");
     append body empty)
   else (
     let list_el = div ~cls:"ai-edits-list" () in
@@ -800,27 +779,9 @@ let render_agent_edits_modal (st : State.t) dispatch =
         append list_el card)
       st.agent_edits;
     append body list_el);
+  body
 
-  append modal body;
-  append backdrop modal;
-  backdrop
-
-let render_smart_add_modal (_st : State.t) dispatch (sa : State.smart_add_state) =
-  let panel = div ~cls:"smart-add-popover" () in
-  let hdr = div ~cls:"modal-header smart-add-hdr" () in
-  let title_wrap = div ~cls:"ai-edits-title-wrap" () in
-  append title_wrap (svg_icon ~cls:"icon-sm ai-edits-hdr-icon" Icons.sparkles);
-  append title_wrap (span ~cls:"modal-title" ~txt:"Smart Add" ());
-  append hdr title_wrap;
-  let close_btn =
-    btn ~cls:"icon-btn" ~title:"Close (Esc)"
-      ~on_click:(fun _ -> dispatch State.Close_smart_add)
-      ()
-  in
-  append close_btn (svg_icon ~cls:"icon-xs" Icons.x_mark);
-  append hdr close_btn;
-  append panel hdr;
-
+let render_ai_smart_add_tab (_st : State.t) dispatch (sa : State.smart_add_state) =
   let body = div ~cls:"smart-add-body" () in
 
   (* Step 1: Natural-language input row *)
@@ -849,7 +810,7 @@ let render_smart_add_modal (_st : State.t) dispatch (sa : State.smart_add_state)
           Js._false)
         else if k = "Escape" then (
           Dom.preventDefault ev;
-          dispatch State.Close_smart_add;
+          dispatch State.Close_ai_panel;
           Js._false)
         else Js._true);
   append input_row inp;
@@ -1002,7 +963,7 @@ let render_smart_add_modal (_st : State.t) dispatch (sa : State.smart_add_state)
               Js._false)
             else if k = "Escape" then (
               Dom.preventDefault ev;
-              dispatch State.Close_smart_add;
+              dispatch State.Close_ai_panel;
               Js._false)
             else Js._true);
       append item_sec edit_inp;
@@ -1021,7 +982,7 @@ let render_smart_add_modal (_st : State.t) dispatch (sa : State.smart_add_state)
       let foot_btns = div ~cls:"smart-add-footer-btns" () in
       let cancel_btn =
         btn ~cls:"ai-edit-btn" ~txt:"Cancel"
-          ~on_click:(fun _ -> dispatch State.Close_smart_add)
+          ~on_click:(fun _ -> dispatch State.Close_ai_panel)
           ()
       in
       let confirm_btn =
@@ -1037,7 +998,196 @@ let render_smart_add_modal (_st : State.t) dispatch (sa : State.smart_add_state)
       append foot foot_btns;
       append card foot;
       append body card);
+  body
 
+let render_ai_connect_tab (st : State.t) dispatch =
+  let body = div ~cls:"ai-connect-body" () in
+  let url = resolve_mcp_url () in
+  let raw_tok, has_tok =
+    match st.mcp_info with
+    | Some info when info.mcp_token <> "" -> (info.mcp_token, true)
+    | _ -> ("YOUR_TOKEN", false)
+  in
+  let display_tok =
+    if not has_tok then "<YOUR_TOKEN>"
+    else if st.mcp_show_token then raw_tok
+    else "••••••••••••"
+  in
+  let copy_with_toast label text =
+    copy_to_clipboard text;
+    dispatch (State.Show_toast ("Copied " ^ label))
+  in
+  let json_cfg tok =
+    Printf.sprintf
+      {|{
+  "mcpServers": {
+    "cocyrus": {
+      "url": "%s",
+      "headers": {
+        "Authorization": "Bearer %s"
+      }
+    }
+  }
+}|}
+      url tok
+  in
+  let gemini_cmd tok =
+    Printf.sprintf
+      {|gemini mcp add --scope user --transport http --header "Authorization: Bearer %s" cocyrus %s|}
+      tok url
+  in
+  let claude_cmd tok =
+    Printf.sprintf
+      {|claude mcp add --transport http --header "Authorization: Bearer %s" cocyrus %s|}
+      tok url
+  in
+
+  append body
+    (text_div ~cls:"ai-connect-intro"
+       "Connect Gemini, ChatGPT, Claude, or Antigravity via Streamable HTTP MCP. Copying automatically includes your auth token.");
+
+  (* Endpoint URL + Token quick row *)
+  let cred_box = div ~cls:"ai-connect-card" () in
+  let url_row = div ~cls:"ai-connect-kv" () in
+  let url_left = div ~cls:"ai-connect-kv-left" () in
+  append url_left (text_div ~cls:"smart-add-label" "MCP Endpoint URL");
+  append url_left (text_div ~cls:"ai-connect-mono" url);
+  append url_row url_left;
+  append url_row
+    (btn ~cls:"ai-edit-btn" ~txt:"Copy URL"
+       ~on_click:(fun _ -> copy_with_toast "MCP URL" url)
+       ());
+  append cred_box url_row;
+
+  let tok_row = div ~cls:"ai-connect-kv" () in
+  let tok_left = div ~cls:"ai-connect-kv-left" () in
+  append tok_left (text_div ~cls:"smart-add-label" "Bearer Token");
+  append tok_left (text_div ~cls:"ai-connect-mono" display_tok);
+  append tok_row tok_left;
+  let tok_btns = div ~cls:"ai-connect-btns" () in
+  if has_tok then
+    append tok_btns
+      (btn ~cls:"ai-edit-btn"
+         ~txt:(if st.mcp_show_token then "Hide" else "Show")
+         ~on_click:(fun _ -> dispatch State.Toggle_mcp_show_token)
+         ());
+  append tok_btns
+    (btn ~cls:"ai-edit-btn" ~txt:"Copy Token"
+       ~on_click:(fun _ -> copy_with_toast "Bearer token" raw_tok)
+       ());
+  append tok_row tok_btns;
+  append cred_box tok_row;
+  append body cred_box;
+
+  (* One-click copy snippet cards *)
+  let add_snippet ~title ~subtitle ~display ~copy_text ~copy_label =
+    let card = div ~cls:"ai-connect-card" () in
+    let top = div ~cls:"ai-connect-snip-hdr" () in
+    let left = div ~cls:"ai-connect-kv-left" () in
+    append left (text_div ~cls:"ai-connect-snip-title" title);
+    if subtitle <> "" then
+      append left (text_div ~cls:"ai-connect-snip-sub" subtitle);
+    append top left;
+    append top
+      (btn ~cls:"smart-add-find-btn is-primary ai-copy-btn" ~txt:"Copy"
+         ~on_click:(fun _ -> copy_with_toast copy_label copy_text)
+         ());
+    append card top;
+    let pre = Dom_html.createPre doc in
+    pre##.className := Js.string "ai-connect-pre";
+    pre##.textContent := Js.some (Js.string display);
+    append card pre;
+    append body card
+  in
+
+  add_snippet ~title:"Gemini CLI"
+    ~subtitle:"Run once in your terminal (adds cocyrus globally)"
+    ~display:(gemini_cmd display_tok) ~copy_text:(gemini_cmd raw_tok)
+    ~copy_label:"Gemini CLI command";
+
+  add_snippet ~title:"Claude Code"
+    ~subtitle:"Run once in your terminal"
+    ~display:(claude_cmd display_tok) ~copy_text:(claude_cmd raw_tok)
+    ~copy_label:"Claude Code command";
+
+  add_snippet ~title:"MCP JSON Config"
+    ~subtitle:"Antigravity, Cursor, Claude Desktop, or custom clients"
+    ~display:(json_cfg display_tok) ~copy_text:(json_cfg raw_tok)
+    ~copy_label:"MCP JSON config";
+
+  let web_card = div ~cls:"ai-connect-card" () in
+  append web_card
+    (text_div ~cls:"ai-connect-snip-title" "ChatGPT & Claude Web / Mobile");
+  append web_card
+    (text_div ~cls:"ai-connect-guide"
+       "• ChatGPT: Settings → Apps & Connectors → Add MCP Server → paste the MCP Endpoint URL above and set Authentication to Bearer Token.\n• Claude: Settings → Connectors → Add custom connector → paste the MCP Endpoint URL and Bearer Token.");
+  append body web_card;
+  body
+
+let render_ai_panel (st : State.t) dispatch =
+  let panel = div ~cls:"smart-add-popover ai-hub-popover" () in
+  let hdr = div ~cls:"modal-header ai-hub-hdr" () in
+  let left = div ~cls:"ai-hub-hdr-left" () in
+  append left (svg_icon ~cls:"icon-sm ai-edits-hdr-icon" Icons.sparkles);
+  let tabs = div ~cls:"ai-hub-tabs" () in
+  let mk_tab (tab : State.ai_tab) label badge_opt =
+    let is_active = st.ai_panel_tab = tab in
+    let b =
+      btn
+        ~cls:(Printf.sprintf "ai-hub-tab%s" (if is_active then " is-active" else ""))
+        ~on_click:(fun _ -> dispatch (State.Select_ai_tab tab))
+        ()
+    in
+    append b (span ~cls:"ai-hub-tab-lbl" ~txt:label ());
+    (match badge_opt with
+    | Some (txt, is_unseen) ->
+        append b
+          (span
+             ~cls:
+               (Printf.sprintf "ai-hub-tab-badge%s"
+                  (if is_unseen then " is-unseen" else ""))
+             ~txt ())
+    | None -> ());
+    append tabs b
+  in
+  mk_tab State.Ai_smart_add "Smart Add" None;
+  let edits_badge =
+    if st.agent_edits_unseen > 0 then
+      Some (string_of_int st.agent_edits_unseen, true)
+    else if st.agent_edits <> [] then
+      Some (string_of_int (List.length st.agent_edits), false)
+    else None
+  in
+  mk_tab State.Ai_edits "Edits" edits_badge;
+  mk_tab State.Ai_connect "Connect" None;
+  append left tabs;
+  append hdr left;
+
+  let hdr_actions = div ~cls:"ai-edits-hdr-actions" () in
+  if st.ai_panel_tab = State.Ai_edits then (
+    let refresh_btn =
+      btn ~cls:"icon-btn" ~title:"Refresh edits"
+        ~on_click:(fun _ -> dispatch State.Refresh_agent_edits)
+        ()
+    in
+    append refresh_btn (svg_icon ~cls:"icon-xs" Icons.reset);
+    append hdr_actions refresh_btn);
+  let close_btn =
+    btn ~cls:"icon-btn" ~title:"Close (Esc)"
+      ~on_click:(fun _ -> dispatch State.Close_ai_panel)
+      ()
+  in
+  append close_btn (svg_icon ~cls:"icon-xs" Icons.x_mark);
+  append hdr_actions close_btn;
+  append hdr hdr_actions;
+  append panel hdr;
+
+  let body =
+    match st.ai_panel_tab with
+    | State.Ai_smart_add -> render_ai_smart_add_tab st dispatch st.smart_add
+    | State.Ai_edits -> render_ai_edits_tab st dispatch
+    | State.Ai_connect -> render_ai_connect_tab st dispatch
+  in
   append panel body;
   panel
 
@@ -1045,10 +1195,7 @@ let render_overlays (st : State.t) dispatch =
   let frag = div ~cls:"overlays-root" () in
   if st.cmd_palette_open then append frag (render_cmd_palette st dispatch);
   if st.shortcuts_open then append frag (render_shortcuts_modal dispatch);
-  if st.agent_edits_open then append frag (render_agent_edits_modal st dispatch);
-  (match st.smart_add with
-  | Some sa -> append frag (render_smart_add_modal st dispatch sa)
-  | None -> ());
+  if st.ai_panel_open then append frag (render_ai_panel st dispatch);
   (match st.snooze_picker with
   | Some sp -> append frag (render_snooze_picker_modal st dispatch sp)
   | None -> ());

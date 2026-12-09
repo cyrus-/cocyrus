@@ -247,47 +247,32 @@ let render (st : State.t) dispatch =
     append center dock);
   append bar center;
 
-  (* Right section: Smart Add + Recent AI Edits + Theme Toggle + Quick Switcher + Long-Term Todos *)
+  (* Right section: unified AI Hub + Theme Toggle + Quick Switcher + Long-Term Todos *)
   let right = div ~cls:"topbar-right" () in
-  if st.sync_status <> Storage.Dev_local then (
-    let sa_btn =
-      btn
-        ~cls:
-          (Printf.sprintf "topbar-pill-btn smart-add-topbar-btn%s"
-             (if Option.is_some st.smart_add then " is-active" else ""))
-        ~title:"Smart Add to Long-Term Todos with AI (⌘J)"
-        ~on_click:(fun _ ->
-          if Option.is_some st.smart_add then dispatch State.Close_smart_add
-          else dispatch State.Open_smart_add)
-        ()
-    in
-    append sa_btn (svg_icon ~cls:"icon-xs" Icons.plus);
-    append sa_btn (span ~cls:"topbar-btn-label" ~txt:"Smart Add" ());
-    append sa_btn (span ~cls:"kbd-hint" ~txt:"⌘J" ());
-    append right sa_btn);
   if st.sync_status <> Storage.Dev_local || st.agent_edits <> [] then (
     let ai_btn =
       btn
         ~cls:
-          (Printf.sprintf "topbar-pill-btn ai-edits-btn%s%s"
-             (if st.agent_edits_open then " is-active" else "")
+          (Printf.sprintf "topbar-pill-btn ai-hub-btn%s%s"
+             (if st.ai_panel_open then " is-active" else "")
              (if st.agent_edits_unseen > 0 then " has-unseen" else ""))
         ~title:
           (if st.agent_edits_unseen > 0 then
-             Printf.sprintf "%d new AI edit%s · Click to inspect"
+             Printf.sprintf "AI Hub (⌘J) · %d new agent edit%s"
                st.agent_edits_unseen
                (if st.agent_edits_unseen = 1 then "" else "s")
-           else "Recent AI edits")
-        ~on_click:(fun _ -> dispatch State.Toggle_agent_edits)
+           else "AI Hub — Smart Add, Recent Edits & MCP Connect (⌘J)")
+        ~on_click:(fun _ -> dispatch (State.Toggle_ai_panel None))
         ()
     in
     append ai_btn (svg_icon ~cls:"icon-xs" Icons.sparkles);
-    append ai_btn (span ~cls:"topbar-btn-label" ~txt:"AI Edits" ());
+    append ai_btn (span ~cls:"topbar-btn-label" ~txt:"AI" ());
     if st.agent_edits_unseen > 0 then
       append ai_btn
         (span ~cls:"ai-edits-badge"
            ~txt:(string_of_int st.agent_edits_unseen)
-           ());
+           ())
+    else append ai_btn (span ~cls:"kbd-hint" ~txt:"⌘J" ());
     append right ai_btn);
   let theme_btn =
     btn ~cls:"icon-btn"

@@ -1221,6 +1221,42 @@ let smart_add_commit ~parent_block_id ~content ~position ~reason
                    (extract_error_msg body
                       (Printf.sprintf "Smart Add commit HTTP %d" code))))
 
+type mcp_info = {
+  mcp_token : string;
+  mcp_auth_required : bool;
+  mcp_has_separate_token : bool;
+  mcp_ai_configured : bool;
+  mcp_ai_model : string;
+}
+
+let fetch_mcp_info (cb : mcp_info option -> unit) =
+  match !current_mode with
+  | Dev_local -> cb None
+  | _ ->
+      fetch_text "api/mcp-info" (function
+        | Ok (200, body) -> (
+            try
+              match Yojson.Safe.from_string body with
+              | `Assoc fields ->
+                  let bool k d =
+                    match List.assoc_opt k fields with
+                    | Some (`Bool b) -> b
+                    | _ -> d
+                  in
+                  cb
+                    (Some
+                       {
+                         mcp_token = json_str fields "token" "";
+                         mcp_auth_required = bool "authRequired" false;
+                         mcp_has_separate_token =
+                           bool "hasSeparateMcpToken" false;
+                         mcp_ai_configured = bool "aiConfigured" false;
+                         mcp_ai_model = json_str fields "aiModel" "";
+                       })
+              | _ -> cb None
+            with _ -> cb None)
+        | _ -> cb None)
+
 let clear_local_doc_cache () =
   match get_storage () with
   | None -> ()

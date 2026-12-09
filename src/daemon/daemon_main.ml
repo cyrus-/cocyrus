@@ -225,11 +225,12 @@ let main () =
   let git_enabled =
     String.lowercase_ascii (env_default "COCYRUS_GIT_ENABLED" "true") <> "false"
   in
+  let auth_token = String.trim (env_default "COCYRUS_AUTH_TOKEN" "") in
   let auth =
     Auth.create ~cookie_name:"cocyrus_auth" ~session_label:"cocyrus-session-v1"
       ~force_secure_cookie:
         (String.lowercase_ascii (env_default "COCYRUS_COOKIE_SECURE" "false") = "true")
-      ~token:(env_default "COCYRUS_AUTH_TOKEN" "")
+      ~token:auth_token
       ()
   in
   let auth_enabled = Auth.enabled auth in
@@ -645,6 +646,22 @@ let main () =
                         | None -> `Null );
                       ("searchIndex", Search_index.status_json search_index);
                       ("agentEditsUnseen", `Int (Agent_log.unseen_count agent_log));
+                      ("aiConfigured", `Bool (Ai.is_configured ()));
+                      ("aiModel", `String (Ai.model_name ()));
+                    ])
+          | "GET", "/api/mcp-info" ->
+              if not (is_authorized req) then send_unauth res
+              else
+                let effective_token =
+                  if mcp_token <> "" then mcp_token else auth_token
+                in
+                Http.send_json res 200
+                  (`Assoc
+                    [
+                      ("ok", `Bool true);
+                      ("token", `String effective_token);
+                      ("authRequired", `Bool (auth_enabled || mcp_token <> ""));
+                      ("hasSeparateMcpToken", `Bool (mcp_token <> ""));
                       ("aiConfigured", `Bool (Ai.is_configured ()));
                       ("aiModel", `String (Ai.model_name ()));
                     ])
