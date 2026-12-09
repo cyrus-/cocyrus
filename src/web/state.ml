@@ -254,6 +254,16 @@ type action =
   | Selection_indent
   | Selection_outdent
   | Selection_copy of { cut : bool }
+  | Selection_paste of string
+  | Paste_outline of {
+      pane : pane_id;
+      embed_host : Doc.block_id option;
+      block_id : Doc.block_id;
+      prefix : string;
+      suffix : string;
+      all_selected : bool;
+      raw_text : string;
+    }
   | Toggle_collapse of Doc.block_id
   | Toggle_todo of Doc.block_id
   | Toggle_archive of Doc.block_id

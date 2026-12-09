@@ -956,6 +956,103 @@ let test_streaks () =
   Alcotest.(check bool) "parent_index removes deleted block" true
     (Option.is_none (Doc.find_parent doc split_id))
 
+let test_outline_paste () =
+  Id.set_deterministic_seed 777;
+  let now = 1700000000000.0 in
+  let today = Date.make ~year:2026 ~month:12 ~day:8 in
+  let doc = Seed.create_initial_doc ~today ~now in
+  let doc, p = Ops.ensure_page ~now doc "Paste Test" in
+  let doc, b_parent =
+    Ops.append_block_to_page ~now ~content:"TODO Parent task" doc ~page_id:p.id
+      ~zoom_block_id:None
+  in
+  let doc, b_child1 =
+    Ops.append_block_to_parent ~now ~content:"Child one" doc
+      (Doc.Block_parent b_parent)
+  in
+  let doc, _ =
+    Ops.append_block_to_parent ~now ~content:"Grandchild" doc
+      (Doc.Block_parent b_child1)
+  in
+  let doc, _ =
+    Ops.append_block_to_parent ~now ~content:"Child two" doc
+      (Doc.Block_parent b_parent)
+  in
+  let doc, b_sib =
+    Ops.append_block_to_page ~now ~content:"Second root" doc ~page_id:p.id
+      ~zoom_block_id:None
+  in
+
+  (* 1. Single plain line should NOT trigger outline paste *)
+  Alcotest.(check bool) "single plain line returns None" true
+    (Option.is_none (Markdown.parse_pasted_outline "hello world"));
+  Alcotest.(check bool) "fenced code block returns None" true
+    (Option.is_none (Markdown.parse_pasted_outline "```ocaml\nlet x = 1\n```"));
+
+  (* 2. Export selected blocks -> parse -> paste into an empty target bullet *)
+  let exported = Ops.export_blocks_markdown doc [ b_parent; b_sib ] in
+  let nodes, is_bulleted =
+    match Markdown.parse_pasted_outline exported with
+    | Some pair -> pair
+    | None -> Alcotest.fail ("expected parsed outline for:\n" ^ exported)
+  in
+  Alcotest.(check bool) "exported markdown detected as bulleted" true is_bulleted;
+  Alcotest.(check int) "parsed 2 root nodes" 2 (List.length nodes);
+  let doc, dst_page = Ops.ensure_page ~now doc "Paste Dest" in
+  let doc, empty_bid =
+    Ops.append_block_to_page ~now ~content:"" doc ~page_id:dst_page.id
+      ~zoom_block_id:None
+  in
+  let doc, focus =
+    Ops.paste_outline ~now doc ~target_block_id:empty_bid ~prefix:"" ~suffix:""
+      ~all_selected:true ~is_bulleted nodes
+  in
+  Alcotest.(check bool) "paste returned focus hint" true (Option.is_some focus);
+  let dst = Option.get (Doc.get_page doc dst_page.id) in
+  let pasted_roots =
+    List.filter_map (fun id -> Doc.get_block doc id) dst.children
+    |> List.filter (fun (b : Doc.block) -> String.trim b.content <> "")
+  in
+  Alcotest.(check int) "2 pasted root blocks on dest page" 2
+    (List.length pasted_roots);
+  let r0 = List.nth pasted_roots 0 in
+  let r1 = List.nth pasted_roots 1 in
+  Alcotest.(check string) "root 0 text" "TODO Parent task" r0.content;
+  Alcotest.(check string) "root 1 text" "Second root" r1.content;
+  Alcotest.(check int) "root 0 has 2 children" 2 (List.length r0.children);
+  let c0 = Option.get (Doc.get_block doc (List.nth r0.children 0)) in
+  let c1 = Option.get (Doc.get_block doc (List.nth r0.children 1)) in
+  Alcotest.(check string) "child 0 text" "Child one" c0.content;
+  Alcotest.(check string) "child 1 text" "Child two" c1.content;
+  Alcotest.(check int) "child 0 has 1 grandchild" 1 (List.length c0.children);
+  let gc = Option.get (Doc.get_block doc (List.hd c0.children)) in
+  Alcotest.(check string) "grandchild text" "Grandchild" gc.content;
+
+  (* 3. Pasting bulleted outline at end of a non-empty block inserts as siblings after *)
+  let doc, anchor =
+    Ops.append_block_to_page ~now ~content:"Existing item" doc
+      ~page_id:dst_page.id ~zoom_block_id:None
+  in
+  let single_nodes, single_bul =
+    Option.get (Markdown.parse_pasted_outline "- New sibling\n  - Nested sub")
+  in
+  let doc, _ =
+    Ops.paste_outline ~now doc ~target_block_id:anchor ~prefix:"Existing item"
+      ~suffix:"" ~all_selected:false ~is_bulleted:single_bul single_nodes
+  in
+  let anchor_after = Option.get (Doc.get_block doc anchor) in
+  Alcotest.(check string) "existing block preserved intact" "Existing item"
+    anchor_after.content;
+  let dst2 = Option.get (Doc.get_page doc dst_page.id) in
+  let idx_anchor = Option.get (Ops.list_index_of anchor dst2.children) in
+  let next_sib =
+    Option.get (Doc.get_block doc (List.nth dst2.children (idx_anchor + 1)))
+  in
+  Alcotest.(check string) "pasted sibling placed right after anchor"
+    "New sibling" next_sib.content;
+  Alcotest.(check int) "pasted sibling kept nested child" 1
+    (List.length next_sib.children)
+
 let () =
   Alcotest.run "cocyrus_core"
     [
@@ -969,4 +1066,5 @@ let () =
       ("snooze", [ Alcotest.test_case "snooze hide, wake & roundtrip" `Quick test_snooze ]);
       ("recurrence", [ Alcotest.test_case "recurrence annotations & next dates" `Quick test_recurrence ]);
       ("streaks", [ Alcotest.test_case "daily routine streaks & history" `Quick test_streaks ]);
+      ("paste", [ Alcotest.test_case "structured outline cut/copy/paste" `Quick test_outline_paste ]);
     ]

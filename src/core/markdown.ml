@@ -160,24 +160,20 @@ let measure_indent line =
 let parse_bullet rest =
   let len = String.length rest in
   if len = 0 then None
-  else if (rest.[0] = '-' || rest.[0] = '*') && len = 1 then Some ""
-  else if (rest.[0] = '-' || rest.[0] = '*') && (rest.[1] = ' ' || rest.[1] = '\t')
+  else if (rest.[0] = '-' || rest.[0] = '*' || rest.[0] = '+') && len = 1 then
+    Some ""
+  else if
+    (rest.[0] = '-' || rest.[0] = '*' || rest.[0] = '+')
+    && (rest.[1] = ' ' || rest.[1] = '\t')
   then Some (String.sub rest 2 (len - 2))
+  else if
+    (* UTF-8 bullet "• " = \xe2\x80\xa2 *)
+    len >= 4 && rest.[0] = '\xe2' && rest.[1] = '\x80' && rest.[2] = '\xa2'
+    && (rest.[3] = ' ' || rest.[3] = '\t')
+  then Some (String.sub rest 4 (len - 4))
   else None
 
-let parse_outline_md (raw : string) : parsed_node list =
-  let lines = String.split_on_char '\n' raw |> List.map strip_cr in
-  (* Skip optional YAML frontmatter delimited by --- *)
-  let lines =
-    match lines with
-    | first :: rest when String.trim first = "---" ->
-        let rec drop_fm = function
-          | [] -> []
-          | l :: tl -> if String.trim l = "---" then tl else drop_fm tl
-        in
-        drop_fm rest
-    | _ -> lines
-  in
+let parse_outline_lines (lines : string list) : parsed_node list =
   let roots : mut_node list ref = ref [] in
   let stack : mut_node list ref = ref [] in
   let push_node indent text =
@@ -224,6 +220,44 @@ let parse_outline_md (raw : string) : parsed_node list =
     }
   in
   List.rev_map freeze !roots
+
+let parse_outline_md (raw : string) : parsed_node list =
+  let lines = String.split_on_char '\n' raw |> List.map strip_cr in
+  (* Skip optional YAML frontmatter delimited by --- *)
+  let lines =
+    match lines with
+    | first :: rest when String.trim first = "---" ->
+        let rec drop_fm = function
+          | [] -> []
+          | l :: tl -> if String.trim l = "---" then tl else drop_fm tl
+        in
+        drop_fm rest
+    | _ -> lines
+  in
+  parse_outline_lines lines
+
+(* Detect whether clipboard plain text represents a structured outline (either
+   bulleted lines like cocyrus's own cut/copy export, or multi-line text) and
+   parse it into nested [parsed_node]s. Returns [None] for ordinary single-line
+   inline text or fenced code blocks so normal inline paste stays untouched. *)
+let parse_pasted_outline (raw : string) : (parsed_node list * bool) option =
+  let lines = String.split_on_char '\n' raw |> List.map strip_cr in
+  let non_empty = List.filter (fun l -> String.trim l <> "") lines in
+  match non_empty with
+  | [] -> None
+  | first :: rest ->
+      let trimmed_first = String.trim first in
+      if starts_with ~prefix:"```" trimmed_first then None
+      else
+        let idx, _ = measure_indent first in
+        let first_rest = String.sub first idx (String.length first - idx) in
+        let is_bulleted = Option.is_some (parse_bullet first_rest) in
+        if (not is_bulleted) && rest = [] then None
+        else
+          let nodes = parse_outline_lines lines in
+          match nodes with
+          | [] -> None
+          | _ -> Some (nodes, is_bulleted)
 
 (* Similarity score for preserving block IDs when an agent edits a line in place *)
 let normalize_for_match s =

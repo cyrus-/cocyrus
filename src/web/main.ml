@@ -1503,6 +1503,65 @@ let boot () =
             else
               show_toast
                 (Printf.sprintf "Copied %d block%s" n (if n = 1 then "" else "s")))
+    | State.Selection_paste raw_text -> (
+        match st.selection with
+        | None -> ()
+        | Some s ->
+            let nodes =
+              match Markdown.parse_pasted_outline raw_text with
+              | Some (ns, _) -> ns
+              | None ->
+                  let t = String.trim raw_text in
+                  if t = "" then []
+                  else [ { Markdown.text = t; children = [] } ]
+            in
+            if nodes <> [] then (
+              State.push_undo st;
+              let doc', focus =
+                Ops.replace_blocks_with_outline ~now st.doc
+                  ~selected_ids:s.block_ids nodes
+              in
+              st.doc <- doc';
+              st.selection <- None;
+              (match focus with
+              | Some f ->
+                  st.focused <-
+                    Some
+                      {
+                        pane = s.pane;
+                        embed_host = s.embed_host;
+                        block_id = f.block_id;
+                        mode = State.Wysiwyg;
+                        caret = (f.caret :> State.caret_pos);
+                      }
+              | None -> st.focused <- None);
+              save_and_render ()))
+    | State.Paste_outline
+        { pane; embed_host; block_id; prefix; suffix; all_selected; raw_text } -> (
+        match Markdown.parse_pasted_outline raw_text with
+        | None -> ()
+        | Some (nodes, is_bulleted) ->
+            State.push_undo st;
+            let doc', focus =
+              Ops.paste_outline ~now st.doc ~target_block_id:block_id ~prefix
+                ~suffix ~all_selected ~is_bulleted nodes
+            in
+            st.doc <- doc';
+            st.selection <- None;
+            (match focus with
+            | Some f ->
+                st.focused <-
+                  Some
+                    {
+                      pane;
+                      embed_host;
+                      block_id = f.block_id;
+                      mode = State.Wysiwyg;
+                      caret = (f.caret :> State.caret_pos);
+                    }
+            | None -> ());
+            st.needs_undo_checkpoint <- true;
+            save_and_render ())
     | State.Selection_archive -> (
         match st.selection with
         | None -> ()
@@ -2770,6 +2829,30 @@ let boot () =
 
   (* Install Roam-style drag-across-blocks multi-selection listeners *)
   Outliner_view.install_drag_select_listeners st dispatch;
+
+  (* Global paste when a multi-block selection is active (and no text input is focused) *)
+  ignore
+    (Dom_html.addEventListener doc (Dom.Event.make "paste")
+       (Dom_html.handler (fun ev ->
+            if Option.is_some st.selection && not (is_any_text_input_focused ())
+            then
+              try
+                let cd = Js.Unsafe.get ev (Js.string "clipboardData") in
+                if Js.Optdef.test cd then (
+                  let plain_js : Js.js_string Js.t =
+                    Js.Unsafe.meth_call cd "getData"
+                      [| Js.Unsafe.inject (Js.string "text/plain") |]
+                  in
+                  let plain = Js.to_string plain_js in
+                  if String.trim plain <> "" then (
+                    Dom.preventDefault ev;
+                    dispatch (State.Selection_paste plain);
+                    Js._false)
+                  else Js._true)
+                else Js._true
+              with _ -> Js._true
+            else Js._true))
+       Js._false);
 
   (* Clicking outside any block row or selection bar clears multi-block selection *)
   ignore

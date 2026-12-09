@@ -971,7 +971,39 @@ let render_editor (st : State.t) dispatch (opts : pane_opts)
                     let lo = max 0 (min s cur_len) in
                     let hi = max lo (min e cur_len) in
                     let selected_text = String.sub cur lo (hi - lo) in
-                    match extract_pasted_parts cd ~selected_text with
+                    let plain =
+                      try
+                        let p : Js.js_string Js.t =
+                          Js.Unsafe.meth_call cd "getData"
+                            [| Js.Unsafe.inject (Js.string "text/plain") |]
+                        in
+                        Js.to_string p
+                      with _ -> ""
+                    in
+                    match Markdown.parse_pasted_outline plain with
+                    | Some _ ->
+                        Dom.preventDefault ev;
+                        dispatch
+                          (State.Edit_block_live
+                             {
+                               pane = opts.pane;
+                               block_id = blk.id;
+                               content = cur;
+                             });
+                        dispatch
+                          (State.Paste_outline
+                             {
+                               pane = opts.pane;
+                               embed_host;
+                               block_id = blk.id;
+                               prefix = String.sub cur 0 lo;
+                               suffix = String.sub cur hi (cur_len - hi);
+                               all_selected = lo = 0 && hi = cur_len;
+                               raw_text = plain;
+                             });
+                        Js._false
+                    | None -> (
+                        match extract_pasted_parts cd ~selected_text with
                     | Some parts ->
                         Dom.preventDefault ev;
                         let md = pasted_parts_to_markdown parts in
@@ -999,7 +1031,7 @@ let render_editor (st : State.t) dispatch (opts : pane_opts)
                           (State.Edit_block_live
                              { pane = opts.pane; block_id = blk.id; content });
                         Js._false
-                    | None -> Js._true)
+                        | None -> Js._true))
               else Js._true
             with _ -> Js._true))
        Js._false);
@@ -1444,39 +1476,76 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
                                  { block_id = blk.id; alt; url }));
                     Js._false
                 | None ->
-                    let selected_text =
-                      try
-                        let sel = Js.Unsafe.meth_call win "getSelection" [||] in
-                        let s : Js.js_string Js.t =
-                          Js.Unsafe.meth_call sel "toString" [||]
-                        in
-                        Js.to_string s
-                      with _ -> ""
+                    let plain_js : Js.js_string Js.t =
+                      Js.Unsafe.meth_call cd "getData"
+                        [| Js.Unsafe.inject (Js.string "text/plain") |]
                     in
-                    (match extract_pasted_parts cd ~selected_text with
-                    | Some parts ->
-                        if not (insert_pasted_parts_in_editable ed parts) then
-                          let md = pasted_parts_to_markdown parts in
-                          ignore
-                            (Js.Unsafe.meth_call doc "execCommand"
-                               [|
-                                 Js.Unsafe.inject (Js.string "insertText");
-                                 Js.Unsafe.inject Js._false;
-                                 Js.Unsafe.inject (Js.string md);
-                               |])
-                    | None ->
-                        let plain : Js.js_string Js.t =
-                          Js.Unsafe.meth_call cd "getData"
-                            [| Js.Unsafe.inject (Js.string "text/plain") |]
+                    let plain = Js.to_string plain_js in
+                    (match Markdown.parse_pasted_outline plain with
+                    | Some _ ->
+                        let before_body, after_body =
+                          match clone_editable_split ed with
+                          | Some (b_frag, a_frag) ->
+                              ( Render_inline.serialize_editable_node b_frag,
+                                Render_inline.serialize_editable_node a_frag )
+                          | None ->
+                              (Render_inline.serialize_editable_node ed, "")
                         in
-                        ignore
-                          (Js.Unsafe.meth_call doc "execCommand"
-                             [|
-                               Js.Unsafe.inject (Js.string "insertText");
-                               Js.Unsafe.inject Js._false;
-                               Js.Unsafe.inject plain;
-                             |]));
-                    sync_live_content ();
+                        sync_live_content ();
+                        let all_selected =
+                          String.trim before_body = ""
+                          && String.trim after_body = ""
+                        in
+                        let prefix =
+                          if all_selected then ""
+                          else
+                            Syntax.recompose_wysiwyg
+                              { parts with body = before_body }
+                        in
+                        dispatch
+                          (State.Paste_outline
+                             {
+                               pane = opts.pane;
+                               embed_host;
+                               block_id = blk.id;
+                               prefix;
+                               suffix = after_body;
+                               all_selected;
+                               raw_text = plain;
+                             })
+                    | None ->
+                        let selected_text =
+                          try
+                            let sel =
+                              Js.Unsafe.meth_call win "getSelection" [||]
+                            in
+                            let s : Js.js_string Js.t =
+                              Js.Unsafe.meth_call sel "toString" [||]
+                            in
+                            Js.to_string s
+                          with _ -> ""
+                        in
+                        (match extract_pasted_parts cd ~selected_text with
+                        | Some parts ->
+                            if not (insert_pasted_parts_in_editable ed parts)
+                            then
+                              let md = pasted_parts_to_markdown parts in
+                              ignore
+                                (Js.Unsafe.meth_call doc "execCommand"
+                                   [|
+                                     Js.Unsafe.inject (Js.string "insertText");
+                                     Js.Unsafe.inject Js._false;
+                                     Js.Unsafe.inject (Js.string md);
+                                   |])
+                        | None ->
+                            ignore
+                              (Js.Unsafe.meth_call doc "execCommand"
+                                 [|
+                                   Js.Unsafe.inject (Js.string "insertText");
+                                   Js.Unsafe.inject Js._false;
+                                   Js.Unsafe.inject plain_js;
+                                 |]));
+                        sync_live_content ());
                     Js._false)
               else Js._true
             with _ -> Js._true))

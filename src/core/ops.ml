@@ -1003,15 +1003,215 @@ let export_blocks_markdown doc ids =
           match get_block doc bid with
           | None -> ()
           | Some blk ->
-              Buffer.add_string buf (String.make (depth * 2) ' ');
-              Buffer.add_string buf "- ";
-              Buffer.add_string buf blk.content;
-              Buffer.add_char buf '\n';
+              let indent = String.make (depth * 2) ' ' in
+              let lines = String.split_on_char '\n' blk.content in
+              (match lines with
+              | [] ->
+                  Buffer.add_string buf indent;
+                  Buffer.add_string buf "-\n"
+              | first :: rest ->
+                  Buffer.add_string buf indent;
+                  if first = "" then Buffer.add_string buf "-\n"
+                  else (
+                    Buffer.add_string buf "- ";
+                    Buffer.add_string buf first;
+                    Buffer.add_char buf '\n');
+                  let cont_indent = indent ^ "  " in
+                  List.iter
+                    (fun l ->
+                      Buffer.add_string buf cont_indent;
+                      Buffer.add_string buf l;
+                      Buffer.add_char buf '\n')
+                    rest);
               emit (depth + 1) visited blk.children)
       bs
   in
   emit 0 StringSet.empty roots;
-  String.trim (Buffer.contents buf)
+  let s = Buffer.contents buf in
+  if String.length s > 0 && s.[String.length s - 1] = '\n' then
+    String.sub s 0 (String.length s - 1)
+  else s
+
+let rec create_parsed_node ~now doc (node : Markdown.parsed_node) :
+    Doc.t * block_id * block_id =
+  let doc, child_ids_rev, last_desc =
+    List.fold_left
+      (fun (d, cids, _) ch ->
+        let d', cid, desc_last = create_parsed_node ~now d ch in
+        (d', cid :: cids, Some desc_last))
+      (doc, [], None) node.children
+  in
+  let child_ids = List.rev child_ids_rev in
+  let blk = make_block ~now ~children:child_ids node.text in
+  let doc = put_block doc blk in
+  let deepest = Option.value last_desc ~default:blk.id in
+  (doc, blk.id, deepest)
+
+let create_parsed_nodes ~now doc (nodes : Markdown.parsed_node list) :
+    Doc.t * block_id list * block_id option =
+  let doc, root_ids_rev, last_id =
+    List.fold_left
+      (fun (d, rids, _) node ->
+        let d', rid, deepest = create_parsed_node ~now d node in
+        (d', rid :: rids, Some deepest))
+      (doc, [], None) nodes
+  in
+  (doc, List.rev root_ids_rev, last_id)
+
+let insert_siblings_after doc parent ~after_id new_ids =
+  if new_ids = [] then doc
+  else
+    let sibs = get_children doc parent in
+    let rec go acc = function
+      | [] -> List.rev acc @ new_ids
+      | x :: xs when x = after_id -> List.rev (x :: acc) @ new_ids @ xs
+      | x :: xs -> go (x :: acc) xs
+    in
+    list_replace_children doc parent (go [] sibs)
+
+(* Paste a parsed outline tree into [target_block_id] with [prefix] before
+   caret/selection and [suffix] after caret/selection.
+   - Empty block (or empty TODO/heading shell or full-text selection): replaces target
+     in place with the first root node (preserving/prepending its children) and inserts
+     remaining roots as siblings immediately after.
+   - Non-empty block with bulleted outline pasted at end: inserts all pasted roots as
+     siblings right after [target_block_id] so existing text isn't garbled.
+   - Otherwise (mid-text paste): merges first root into prefix, attaches its children,
+     inserts remaining roots as siblings, and appends suffix to the last root. *)
+let paste_outline ~now doc ~target_block_id ~prefix ~suffix ~all_selected
+    ~is_bulleted (nodes : Markdown.parsed_node list) :
+    Doc.t * focus_hint option =
+  match (nodes, get_block doc target_block_id, find_parent doc target_block_id) with
+  | [], _, _ | _, None, _ | _, _, None -> (doc, None)
+  | first :: rest, Some tgt, Some parent ->
+      let cur = tgt.content in
+      let body_is_empty =
+        String.trim cur = ""
+        || String.trim (Syntax.parse_block_meta cur).body = ""
+      in
+      if body_is_empty || all_selected then
+        let doc, first_child_ids, first_last =
+          create_parsed_nodes ~now doc first.children
+        in
+        let updated_tgt =
+          {
+            tgt with
+            content = first.text;
+            children = first_child_ids @ tgt.children;
+            collapsed = if first_child_ids <> [] then false else tgt.collapsed;
+            completed_at =
+              next_completed_at ~now ~old_content:tgt.content
+                ~new_content:first.text tgt.completed_at;
+            updated_at = now;
+          }
+        in
+        let doc = put_block doc updated_tgt in
+        let doc, rest_root_ids, rest_last = create_parsed_nodes ~now doc rest in
+        let doc =
+          insert_siblings_after doc parent ~after_id:target_block_id rest_root_ids
+        in
+        let focus_id =
+          match rest_last with
+          | Some id -> id
+          | None -> Option.value first_last ~default:target_block_id
+        in
+        (doc, Some { block_id = focus_id; caret = `End })
+      else if is_bulleted && suffix = "" then
+        let doc, root_ids, last_id = create_parsed_nodes ~now doc nodes in
+        let doc =
+          insert_siblings_after doc parent ~after_id:target_block_id root_ids
+        in
+        let focus_id = Option.value last_id ~default:target_block_id in
+        (doc, Some { block_id = focus_id; caret = `End })
+      else
+        let doc, first_child_ids, first_last =
+          create_parsed_nodes ~now doc first.children
+        in
+        match rest with
+        | [] ->
+            let merged = prefix ^ first.text ^ suffix in
+            let updated_tgt =
+              {
+                tgt with
+                content = merged;
+                children = first_child_ids @ tgt.children;
+                collapsed =
+                  if first_child_ids <> [] then false else tgt.collapsed;
+                completed_at =
+                  next_completed_at ~now ~old_content:tgt.content
+                    ~new_content:merged tgt.completed_at;
+                updated_at = now;
+              }
+            in
+            let doc = put_block doc updated_tgt in
+            let focus =
+              match first_last with
+              | Some id -> { block_id = id; caret = `End }
+              | None ->
+                  {
+                    block_id = target_block_id;
+                    caret = `Pos (String.length prefix + String.length first.text);
+                  }
+            in
+            (doc, Some focus)
+        | _ ->
+            let first_merged = prefix ^ first.text in
+            let updated_tgt =
+              {
+                tgt with
+                content = first_merged;
+                children = first_child_ids @ tgt.children;
+                collapsed =
+                  if first_child_ids <> [] then false else tgt.collapsed;
+                completed_at =
+                  next_completed_at ~now ~old_content:tgt.content
+                    ~new_content:first_merged tgt.completed_at;
+                updated_at = now;
+              }
+            in
+            let doc = put_block doc updated_tgt in
+            let rest_with_suffix =
+              let rec append_last = function
+                | [] -> []
+                | [ (last : Markdown.parsed_node) ] ->
+                    [ { last with text = last.text ^ suffix } ]
+                | x :: xs -> x :: append_last xs
+              in
+              append_last rest
+            in
+            let doc, rest_root_ids, rest_last =
+              create_parsed_nodes ~now doc rest_with_suffix
+            in
+            let doc =
+              insert_siblings_after doc parent ~after_id:target_block_id
+                rest_root_ids
+            in
+            let focus_id =
+              match rest_last with
+              | Some id -> id
+              | None -> Option.value first_last ~default:target_block_id
+            in
+            (doc, Some { block_id = focus_id; caret = `End })
+
+(* Replace a multi-block selection with a pasted outline tree *)
+let replace_blocks_with_outline ~now doc ~selected_ids
+    (nodes : Markdown.parsed_node list) : Doc.t * focus_hint option =
+  let roots = top_level_selection doc selected_ids in
+  match (nodes, roots) with
+  | [], _ | _, [] -> (doc, None)
+  | _, first_sel :: rest_sel -> (
+      match find_parent doc first_sel with
+      | None -> (doc, None)
+      | Some parent ->
+          let doc, new_root_ids, last_id = create_parsed_nodes ~now doc nodes in
+          let doc =
+            insert_siblings_after doc parent ~after_id:first_sel new_root_ids
+          in
+          let doc = delete_blocks ~now doc (first_sel :: rest_sel) in
+          let focus_opt =
+            Option.map (fun id -> { block_id = id; caret = `End }) last_id
+          in
+          (doc, focus_opt))
 let add_to_backlog ~now doc ?section_block_id text =
   let text = String.trim text in
   if text = "" then (doc, None)
