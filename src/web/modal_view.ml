@@ -684,7 +684,7 @@ let render_ai_edits_tab (st : State.t) dispatch =
     append empty (text_div ~cls:"ai-edits-empty-title" "No AI edits yet");
     append empty
       (text_div ~cls:"ai-edits-empty-sub"
-         "Edits from Smart Add or connected MCP agents (Gemini, ChatGPT, Claude, Antigravity) appear here with diffs, jump, and one-click revert.");
+         "Edits from Smart Add or connected MCP agents (Gemini, ChatGPT, Claude, Codex, Antigravity) appear here with diffs, jump, and one-click revert.");
     append body empty)
   else (
     let list_el = div ~cls:"ai-edits-list" () in
@@ -1041,6 +1041,9 @@ let render_ai_connect_tab (st : State.t) dispatch =
       {|claude mcp add --transport http --header "Authorization: Bearer %s" cocyrus %s|}
       tok url
   in
+  let codex_cmd =
+    Printf.sprintf {|codex mcp add cocyrus --url %s|} url
+  in
 
   append body
     (text_div ~cls:"ai-connect-intro"
@@ -1136,6 +1139,11 @@ let render_ai_connect_tab (st : State.t) dispatch =
     ~subtitle:"Run once in your terminal (adds cocyrus globally)"
     ~display:(gemini_cmd display_tok) ~copy_text:(gemini_cmd raw_tok)
     ~copy_label:"Gemini CLI command";
+
+  add_snippet ~title:"Codex (CLI & App)"
+    ~subtitle:"Run once in your terminal (opens browser for 1-click OAuth approval)"
+    ~display:codex_cmd ~copy_text:codex_cmd
+    ~copy_label:"Codex command";
 
   add_snippet ~title:"Claude Code"
     ~subtitle:"Run once in your terminal"
