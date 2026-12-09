@@ -150,7 +150,7 @@ let create ~data_dir : t =
 let record (t : t) ~(tool : string) ~(action : string) ~(summary : string)
     ~(page_id : string) ~(page_title : string) ~(block_id : string)
     ~(breadcrumb : string) ?before_content ?after_content ?before_archived
-    ?after_archived ?(created_block_ids = []) () : entry =
+    ?after_archived ?(created_block_ids = []) ?(seen = false) () : entry =
   let e =
     {
       id = Id.fresh ~prefix:"ae" ();
@@ -167,7 +167,7 @@ let record (t : t) ~(tool : string) ~(action : string) ~(summary : string)
       before_archived;
       after_archived;
       created_block_ids;
-      seen = false;
+      seen;
       reverted = false;
     }
   in

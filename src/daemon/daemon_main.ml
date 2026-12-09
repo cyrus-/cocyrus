@@ -645,7 +645,45 @@ let main () =
                         | None -> `Null );
                       ("searchIndex", Search_index.status_json search_index);
                       ("agentEditsUnseen", `Int (Agent_log.unseen_count agent_log));
+                      ("aiConfigured", `Bool (Ai.is_configured ()));
+                      ("aiModel", `String (Ai.model_name ()));
                     ])
+          | "POST", "/api/ai/smart-add/preview" ->
+              if not (is_authorized req) then send_unauth res
+              else
+                Http.read_body req (fun body ->
+                    let j =
+                      try Yojson.Safe.from_string body
+                      with _ -> `Assoc []
+                    in
+                    let text = Mcp.get_str j "text" "" in
+                    Ai.preview mcp_ctx ~text (function
+                      | Ok json -> Http.send_json res 200 json
+                      | Error err ->
+                          Http.send_json res 400
+                            (`Assoc
+                              [ ("ok", `Bool false); ("error", `String err) ])))
+          | "POST", "/api/ai/smart-add/commit" ->
+              if not (is_authorized req) then send_unauth res
+              else
+                Http.read_body req (fun body ->
+                    let j =
+                      try Yojson.Safe.from_string body
+                      with _ -> `Assoc []
+                    in
+                    let parent_block_id = Mcp.get_str j "parentBlockId" "" in
+                    let content = Mcp.get_str j "content" "" in
+                    let position = Mcp.get_str j "position" "bottom" in
+                    let reason = Mcp.get_str j "reason" "" in
+                    match
+                      Ai.commit mcp_ctx ~parent_block_id ~content ~position
+                        ~reason
+                    with
+                    | Ok json -> Http.send_json res 200 json
+                    | Error err ->
+                        Http.send_json res 400
+                          (`Assoc
+                            [ ("ok", `Bool false); ("error", `String err) ]))
           | "POST", "/mcp" ->
               if not (is_mcp_authorized req) then send_unauth res
               else

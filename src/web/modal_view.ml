@@ -805,11 +805,285 @@ let render_agent_edits_modal (st : State.t) dispatch =
   append backdrop modal;
   backdrop
 
+let render_smart_add_modal (_st : State.t) dispatch (sa : State.smart_add_state) =
+  let backdrop = div ~cls:"modal-backdrop" () in
+  backdrop##.onclick :=
+    Dom_html.handler (fun ev ->
+        if
+          Js.Opt.test ev##.target
+          && Js.Opt.get ev##.target (fun () -> assert false)
+             == (backdrop :> Dom_html.element Js.t)
+        then dispatch State.Close_smart_add;
+        Js._true);
+  let modal = div ~cls:"modal-card smart-add-modal" () in
+  let hdr = div ~cls:"modal-header" () in
+  let title_wrap = div ~cls:"ai-edits-title-wrap" () in
+  append title_wrap (svg_icon ~cls:"icon-sm ai-edits-hdr-icon" Icons.sparkles);
+  append title_wrap (span ~cls:"modal-title" ~txt:"Smart Add to Long-Term Todos" ());
+  append hdr title_wrap;
+  let close_btn =
+    btn ~cls:"icon-btn" ~title:"Close (Esc)"
+      ~on_click:(fun _ -> dispatch State.Close_smart_add)
+      ()
+  in
+  append close_btn (svg_icon ~cls:"icon-xs" Icons.x_mark);
+  append hdr close_btn;
+  append modal hdr;
+
+  let body = div ~cls:"smart-add-body" () in
+
+  (* Step 1: Natural-language input row *)
+  let input_row = div ~cls:"smart-add-input-row" () in
+  let inp = Dom_html.createInput ~_type:(Js.string "text") doc in
+  inp##.id := Js.string "smart-add-input";
+  inp##.className := Js.string "smart-add-input";
+  inp##.placeholder :=
+    Js.string
+      "What do you want to add? (e.g. review Sarah's draft #today, renew passport)";
+  inp##.value := Js.string sa.input;
+  if sa.loading || sa.committing then inp##.disabled := Js._true;
+  inp##.oninput :=
+    Dom_html.handler (fun _ ->
+        dispatch (State.Smart_add_set_input (Js.to_string inp##.value));
+        Js._true);
+  inp##.onkeydown :=
+    Dom_html.handler (fun ev ->
+        let k = event_key ev in
+        if k = "Enter" && not sa.loading && not sa.committing then (
+          Dom.preventDefault ev;
+          dispatch State.Smart_add_request_preview;
+          Js._false)
+        else if k = "Escape" then (
+          Dom.preventDefault ev;
+          dispatch State.Close_smart_add;
+          Js._false)
+        else Js._true);
+  append input_row inp;
+
+  let go_btn =
+    btn
+      ~cls:
+        (Printf.sprintf "smart-add-find-btn%s"
+           (if Option.is_none sa.preview then " is-primary" else ""))
+      ~txt:
+        (if sa.loading then "Thinking…"
+         else if Option.is_some sa.preview then "Re-classify"
+         else "Find spot ↵")
+      ~on_click:(fun _ ->
+        if not sa.loading && not sa.committing then
+          dispatch State.Smart_add_request_preview)
+      ()
+  in
+  if sa.loading || sa.committing then go_btn##.disabled := Js._true;
+  append input_row go_btn;
+  append body input_row;
+
+  if sa.loading then
+    append body
+      (text_div ~cls:"smart-add-status"
+         "Finding the best category and checking for duplicates…");
+
+  (match sa.error with
+  | Some err -> append body (text_div ~cls:"smart-add-error" err)
+  | None -> ());
+
+  (* Step 2: 1-step Preview Card *)
+  (match sa.preview with
+  | None -> ()
+  | Some pv ->
+      let card = div ~cls:"smart-add-preview-card" () in
+
+      (match pv.sa_duplicate with
+      | Some dup ->
+          let warn = div ~cls:"smart-add-dup-warn" () in
+          let warn_txt = div ~cls:"smart-add-dup-text" () in
+          append warn_txt
+            (text_div ~cls:"smart-add-dup-title"
+               (if dup.dup_note <> "" then "Possible duplicate: " ^ dup.dup_note
+                else "Possible duplicate already exists"));
+          append warn_txt
+            (text_div ~cls:"smart-add-dup-item"
+               (Printf.sprintf "%s (%s)" dup.dup_content dup.dup_path));
+          append warn warn_txt;
+          let jump =
+            btn ~cls:"ai-edit-btn" ~txt:"Jump to existing"
+              ~on_click:(fun _ ->
+                dispatch State.Close_smart_add;
+                dispatch
+                  (State.Jump_to_agent_edit
+                     { page_id = pv.sa_page_id; block_id = dup.dup_block_id }))
+              ()
+          in
+          append warn jump;
+          append card warn
+      | None -> ());
+
+      let dest_sec = div ~cls:"smart-add-field" () in
+      append dest_sec (text_div ~cls:"smart-add-label" "Placement in Long-Term Todos");
+      let dest_row = div ~cls:"smart-add-dest-row" () in
+      let sel = Dom_html.createSelect doc in
+      sel##.className := Js.string "smart-add-select";
+      let has_selected_in_cats =
+        List.exists
+          (fun (c : Storage.smart_add_category) ->
+            c.cat_block_id = sa.selected_parent_id)
+          pv.sa_categories
+      in
+      let add_opt value label =
+        let o = Dom_html.createOption doc in
+        o##.value := Js.string value;
+        o##.textContent := Js.some (Js.string label);
+        if value = sa.selected_parent_id then o##.selected := Js._true;
+        append sel o
+      in
+      if (not has_selected_in_cats) && sa.selected_parent_id <> "" then
+        add_opt sa.selected_parent_id (pv.sa_parent_path ^ " (nested under item)");
+      List.iter
+        (fun (c : Storage.smart_add_category) ->
+          add_opt c.cat_block_id c.cat_path)
+        pv.sa_categories;
+      if pv.sa_categories = [] then add_opt "" pv.sa_page_title;
+      sel##.onchange :=
+        Dom_html.handler (fun _ ->
+            dispatch (State.Smart_add_set_parent (Js.to_string sel##.value));
+            Js._true);
+      append dest_row sel;
+
+      let pos_btn =
+        btn ~cls:"smart-add-pos-btn"
+          ~title:"Toggle inserting at top or bottom of section"
+          ~txt:(if sa.position = "top" then "Top" else "Bottom")
+          ~on_click:(fun _ ->
+            let next_pos = if sa.position = "top" then "bottom" else "top" in
+            dispatch (State.Smart_add_set_position next_pos))
+          ()
+      in
+      append dest_row pos_btn;
+      append dest_sec dest_row;
+
+      let visible_alts =
+        List.filter
+          (fun (a : Storage.smart_add_alt) ->
+            a.alt_block_id <> sa.selected_parent_id)
+          pv.sa_alternatives
+      in
+      if visible_alts <> [] then (
+        let alts_row = div ~cls:"smart-add-alts" () in
+        append alts_row (span ~cls:"smart-add-alts-lbl" ~txt:"Or:" ());
+        List.iter
+          (fun (a : Storage.smart_add_alt) ->
+            let chip =
+              btn ~cls:"smart-add-alt-chip" ~txt:a.alt_path
+                ~on_click:(fun _ ->
+                  dispatch (State.Smart_add_set_parent a.alt_block_id))
+                ()
+            in
+            append alts_row chip)
+          visible_alts;
+        append dest_sec alts_row);
+      append card dest_sec;
+
+      let item_sec = div ~cls:"smart-add-field" () in
+      let item_hdr = div ~cls:"smart-add-item-hdr" () in
+      append item_hdr (text_div ~cls:"smart-add-label" "Item to add");
+      let has_today = Syntax.has_tag ~tag:"today" sa.edited_content in
+      let today_chip =
+        btn
+          ~cls:
+            (Printf.sprintf "block-action-pill %s"
+               (if has_today then "is-today-on" else "is-today-off"))
+          ~txt:(if has_today then "✓ Today" else "+ Today")
+          ~on_click:(fun _ -> dispatch State.Smart_add_toggle_today)
+          ()
+      in
+      append item_hdr today_chip;
+      append item_sec item_hdr;
+
+      let edit_inp = Dom_html.createInput ~_type:(Js.string "text") doc in
+      edit_inp##.id := Js.string "smart-add-edit-input";
+      edit_inp##.className := Js.string "smart-add-edit-input";
+      edit_inp##.value := Js.string sa.edited_content;
+      if sa.committing then edit_inp##.disabled := Js._true;
+      edit_inp##.oninput :=
+        Dom_html.handler (fun _ ->
+            dispatch (State.Smart_add_set_content (Js.to_string edit_inp##.value));
+            Js._true);
+      edit_inp##.onkeydown :=
+        Dom_html.handler (fun ev ->
+            let k = event_key ev in
+            if k = "Enter" && not sa.committing then (
+              Dom.preventDefault ev;
+              dispatch State.Smart_add_commit;
+              Js._false)
+            else if k = "Escape" then (
+              Dom.preventDefault ev;
+              dispatch State.Close_smart_add;
+              Js._false)
+            else Js._true);
+      append item_sec edit_inp;
+      append card item_sec;
+
+      if pv.sa_reason <> "" then
+        append card (text_div ~cls:"smart-add-reason" pv.sa_reason);
+
+      let foot = div ~cls:"smart-add-footer" () in
+      append foot
+        (span ~cls:"smart-add-model-hint"
+           ~txt:
+             (if pv.sa_model <> "" then "via " ^ pv.sa_model
+              else "Press Enter to confirm")
+           ());
+      let foot_btns = div ~cls:"smart-add-footer-btns" () in
+      let cancel_btn =
+        btn ~cls:"ai-edit-btn" ~txt:"Cancel"
+          ~on_click:(fun _ -> dispatch State.Close_smart_add)
+          ()
+      in
+      let confirm_btn =
+        btn ~cls:"smart-add-confirm-btn"
+          ~txt:(if sa.committing then "Adding…" else "Add to Todos ↵")
+          ~on_click:(fun _ ->
+            if not sa.committing then dispatch State.Smart_add_commit)
+          ()
+      in
+      if sa.committing then confirm_btn##.disabled := Js._true;
+      append foot_btns cancel_btn;
+      append foot_btns confirm_btn;
+      append foot foot_btns;
+      append card foot;
+      append body card);
+
+  append modal body;
+  append backdrop modal;
+
+  let target_id =
+    match sa.preview with
+    | Some _ -> "smart-add-edit-input"
+    | None -> "smart-add-input"
+  in
+  ignore
+    (win##setTimeout
+       (Js.wrap_callback (fun () ->
+            match Js.Opt.to_option (doc##getElementById (Js.string target_id)) with
+            | Some el -> (
+                match Js.Opt.to_option (Dom_html.CoerceTo.input el) with
+                | Some i ->
+                    i##focus;
+                    let len = i##.value##.length in
+                    (try i##setSelectionRange len len with _ -> ())
+                | None -> ())
+            | None -> ()))
+       (Js.number_of_float 0.0));
+  backdrop
+
 let render_overlays (st : State.t) dispatch =
   let frag = div ~cls:"overlays-root" () in
   if st.cmd_palette_open then append frag (render_cmd_palette st dispatch);
   if st.shortcuts_open then append frag (render_shortcuts_modal dispatch);
   if st.agent_edits_open then append frag (render_agent_edits_modal st dispatch);
+  (match st.smart_add with
+  | Some sa -> append frag (render_smart_add_modal st dispatch sa)
+  | None -> ());
   (match st.snooze_picker with
   | Some sp -> append frag (render_snooze_picker_modal st dispatch sp)
   | None -> ());

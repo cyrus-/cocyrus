@@ -80,6 +80,17 @@ type snooze_picker = {
   selected : int;
 }
 
+type smart_add_state = {
+  input : string;
+  loading : bool;
+  committing : bool;
+  error : string option;
+  preview : Storage.smart_add_preview option;
+  selected_parent_id : string;
+  edited_content : string;
+  position : string;
+}
+
 type t = {
   mutable doc : Doc.t;
   mutable undo_stack : Doc.t list;
@@ -108,6 +119,7 @@ type t = {
   mutable agent_edits_open : bool;
   mutable agent_edits : Storage.agent_edit list;
   mutable agent_edits_unseen : int;
+  mutable smart_add : smart_add_state option;
   mutable slash_menu : popup_menu option;
   mutable link_menu : popup_menu option;
   mutable toast : string option;
@@ -317,6 +329,17 @@ type action =
   | Agent_edits_loaded of Storage.agent_edits_state
   | Revert_agent_edit of string
   | Jump_to_agent_edit of { page_id : Doc.page_id; block_id : Doc.block_id }
+  | Open_smart_add
+  | Close_smart_add
+  | Smart_add_set_input of string
+  | Smart_add_request_preview
+  | Smart_add_preview_loaded of (Storage.smart_add_preview, string) result
+  | Smart_add_set_parent of string
+  | Smart_add_set_content of string
+  | Smart_add_toggle_today
+  | Smart_add_set_position of string
+  | Smart_add_commit
+  | Smart_add_commit_done of (Storage.smart_add_commit_result, string) result
   | Jump_to_heading of { pane : pane_id; block_id : Doc.block_id }
   | Append_image_to_block of { block_id : Doc.block_id; alt : string; url : string }
   | Show_toast of string
@@ -402,6 +425,7 @@ let init ?(loading = false) ~(doc : Doc.t) ~prefs ~today () =
     agent_edits_open = false;
     agent_edits = [];
     agent_edits_unseen = 0;
+    smart_add = None;
     slash_menu = None;
     link_menu = None;
     toast = None;

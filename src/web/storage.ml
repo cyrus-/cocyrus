@@ -1036,6 +1036,191 @@ let revert_agent_edit ~id
             in
             cb (Error err)))
 
+type smart_add_category = {
+  cat_block_id : string;
+  cat_level : int;
+  cat_heading : string;
+  cat_path : string;
+}
+
+type smart_add_alt = {
+  alt_block_id : string;
+  alt_path : string;
+}
+
+type smart_add_duplicate = {
+  dup_block_id : string;
+  dup_content : string;
+  dup_path : string;
+  dup_note : string;
+}
+
+type smart_add_preview = {
+  sa_model : string;
+  sa_page_id : string;
+  sa_page_title : string;
+  sa_parent_block_id : string;
+  sa_parent_path : string;
+  sa_content : string;
+  sa_position : string;
+  sa_reason : string;
+  sa_alternatives : smart_add_alt list;
+  sa_duplicate : smart_add_duplicate option;
+  sa_categories : smart_add_category list;
+}
+
+type smart_add_commit_result = {
+  sac_block_id : string;
+  sac_page_id : string;
+  sac_page_title : string;
+  sac_breadcrumb : string;
+  sac_content : string;
+}
+
+let json_str fields k d =
+  match List.assoc_opt k fields with Some (`String s) -> s | _ -> d
+
+let json_int fields k d =
+  match List.assoc_opt k fields with Some (`Int i) -> i | _ -> d
+
+let parse_smart_add_preview = function
+  | `Assoc fields ->
+      let alts =
+        match List.assoc_opt "alternatives" fields with
+        | Some (`List xs) ->
+            List.filter_map
+              (function
+                | `Assoc fs ->
+                    let id = json_str fs "blockId" "" in
+                    if id = "" then None
+                    else
+                      Some
+                        {
+                          alt_block_id = id;
+                          alt_path = json_str fs "path" id;
+                        }
+                | _ -> None)
+              xs
+        | _ -> []
+      in
+      let dup =
+        match List.assoc_opt "duplicate" fields with
+        | Some (`Assoc fs) ->
+            let id = json_str fs "blockId" "" in
+            if id = "" then None
+            else
+              Some
+                {
+                  dup_block_id = id;
+                  dup_content = json_str fs "content" "";
+                  dup_path = json_str fs "path" "";
+                  dup_note = json_str fs "note" "";
+                }
+        | _ -> None
+      in
+      let cats =
+        match List.assoc_opt "categories" fields with
+        | Some (`List xs) ->
+            List.filter_map
+              (function
+                | `Assoc fs ->
+                    let id = json_str fs "blockId" "" in
+                    if id = "" then None
+                    else
+                      Some
+                        {
+                          cat_block_id = id;
+                          cat_level = json_int fs "level" 1;
+                          cat_heading = json_str fs "heading" "";
+                          cat_path = json_str fs "path" "";
+                        }
+                | _ -> None)
+              xs
+        | _ -> []
+      in
+      Some
+        {
+          sa_model = json_str fields "model" "";
+          sa_page_id = json_str fields "pageId" "";
+          sa_page_title = json_str fields "pageTitle" "Long-Term Todos";
+          sa_parent_block_id = json_str fields "parentBlockId" "";
+          sa_parent_path = json_str fields "parentPath" "";
+          sa_content = json_str fields "content" "";
+          sa_position = json_str fields "position" "bottom";
+          sa_reason = json_str fields "reason" "";
+          sa_alternatives = alts;
+          sa_duplicate = dup;
+          sa_categories = cats;
+        }
+  | _ -> None
+
+let extract_error_msg body fallback =
+  try
+    match Yojson.Safe.from_string body with
+    | `Assoc fields -> json_str fields "error" fallback
+    | _ -> fallback
+  with _ -> fallback
+
+let smart_add_preview ~text (cb : (smart_add_preview, string) result -> unit) =
+  match !current_mode with
+  | Dev_local -> cb (Error "Smart Add requires the cocyrus sync daemon")
+  | _ ->
+      let payload = Yojson.Safe.to_string (`Assoc [ ("text", `String text) ]) in
+      fetch_text ~method_:"POST" ~body:payload "api/ai/smart-add/preview"
+        (function
+          | Error e -> cb (Error e)
+          | Ok (200, body) -> (
+              try
+                match parse_smart_add_preview (Yojson.Safe.from_string body) with
+                | Some p -> cb (Ok p)
+                | None -> cb (Error "Invalid preview response from daemon")
+              with _ -> cb (Error "Failed parsing preview response"))
+          | Ok (code, body) ->
+              cb
+                (Error
+                   (extract_error_msg body
+                      (Printf.sprintf "Smart Add HTTP %d" code))))
+
+let smart_add_commit ~parent_block_id ~content ~position ~reason
+    (cb : (smart_add_commit_result, string) result -> unit) =
+  match !current_mode with
+  | Dev_local -> cb (Error "Smart Add requires the cocyrus sync daemon")
+  | _ ->
+      let payload =
+        Yojson.Safe.to_string
+          (`Assoc
+            [
+              ("parentBlockId", `String parent_block_id);
+              ("content", `String content);
+              ("position", `String position);
+              ("reason", `String reason);
+            ])
+      in
+      fetch_text ~method_:"POST" ~body:payload "api/ai/smart-add/commit"
+        (function
+          | Error e -> cb (Error e)
+          | Ok (200, body) -> (
+              try
+                match Yojson.Safe.from_string body with
+                | `Assoc fields ->
+                    cb
+                      (Ok
+                         {
+                           sac_block_id = json_str fields "blockId" "";
+                           sac_page_id = json_str fields "pageId" "";
+                           sac_page_title =
+                             json_str fields "pageTitle" "Long-Term Todos";
+                           sac_breadcrumb = json_str fields "breadcrumb" "";
+                           sac_content = json_str fields "content" content;
+                         })
+                | _ -> cb (Error "Invalid commit response")
+              with _ -> cb (Error "Failed parsing commit response"))
+          | Ok (code, body) ->
+              cb
+                (Error
+                   (extract_error_msg body
+                      (Printf.sprintf "Smart Add commit HTTP %d" code))))
+
 let clear_local_doc_cache () =
   match get_storage () with
   | None -> ()

@@ -14,7 +14,7 @@ type dispatch_snapshot = {
   prev_right_open : bool;
   prev_left_open : bool;
   prev_theme : [ `Light | `Dark ];
-  prev_overlays : bool * bool * bool * bool * bool * bool;
+  prev_overlays : bool * bool * bool * bool * bool * bool * bool;
 }
 
 let active_dispatch_snap : dispatch_snapshot option ref = ref None
@@ -726,7 +726,8 @@ let boot () =
         Option.is_some st.snooze_picker,
         Option.is_some st.lightbox_image,
         Option.is_some st.streak_modal,
-        st.agent_edits_open )
+        st.agent_edits_open,
+        Option.is_some st.smart_add )
     in
     let chrome_unchanged =
       match snap_opt with
@@ -834,7 +835,8 @@ let boot () =
             Option.is_some st.snooze_picker,
             Option.is_some st.lightbox_image,
             Option.is_some st.streak_modal,
-            st.agent_edits_open );
+            st.agent_edits_open,
+            Option.is_some st.smart_add );
       }
     in
     active_dispatch_snap := Some snap;
@@ -2579,6 +2581,136 @@ let boot () =
             };
         render_all ();
         Outliner_view.scroll_to_heading_in_pane ~pane:target_pane ~block_id
+    | State.Open_smart_add ->
+        st.cmd_palette_open <- false;
+        st.shortcuts_open <- false;
+        st.snooze_picker <- None;
+        st.streak_modal <- None;
+        st.agent_edits_open <- false;
+        if Option.is_none st.smart_add then
+          st.smart_add <-
+            Some
+              {
+                input = "";
+                loading = false;
+                committing = false;
+                error = None;
+                preview = None;
+                selected_parent_id = "";
+                edited_content = "";
+                position = "bottom";
+              };
+        render_topbar ();
+        render_modals ()
+    | State.Close_smart_add ->
+        st.smart_add <- None;
+        render_topbar ();
+        render_modals ()
+    | State.Smart_add_set_input text -> (
+        match st.smart_add with
+        | Some sa -> st.smart_add <- Some { sa with input = text; error = None }
+        | None -> ())
+    | State.Smart_add_request_preview -> (
+        match st.smart_add with
+        | Some sa ->
+            let text = String.trim sa.input in
+            if text = "" then (
+              st.smart_add <-
+                Some { sa with error = Some "Type an item to add first." };
+              render_modals ())
+            else (
+              st.smart_add <-
+                Some { sa with loading = true; error = None };
+              render_modals ();
+              Storage.smart_add_preview ~text (fun res ->
+                  dispatch (State.Smart_add_preview_loaded res)))
+        | None -> ())
+    | State.Smart_add_preview_loaded res -> (
+        match st.smart_add with
+        | None -> ()
+        | Some sa -> (
+            match res with
+            | Ok pv ->
+                st.smart_add <-
+                  Some
+                    {
+                      sa with
+                      loading = false;
+                      error = None;
+                      preview = Some pv;
+                      selected_parent_id = pv.sa_parent_block_id;
+                      edited_content = pv.sa_content;
+                      position = pv.sa_position;
+                    };
+                render_modals ()
+            | Error err ->
+                st.smart_add <-
+                  Some { sa with loading = false; error = Some err };
+                render_modals ()))
+    | State.Smart_add_set_parent pid -> (
+        match st.smart_add with
+        | Some sa ->
+            st.smart_add <- Some { sa with selected_parent_id = pid };
+            render_modals ()
+        | None -> ())
+    | State.Smart_add_set_content content -> (
+        match st.smart_add with
+        | Some sa ->
+            st.smart_add <- Some { sa with edited_content = content }
+        | None -> ())
+    | State.Smart_add_toggle_today -> (
+        match st.smart_add with
+        | Some sa ->
+            let next_c = Syntax.toggle_tag ~tag:"today" sa.edited_content in
+            st.smart_add <- Some { sa with edited_content = next_c };
+            render_modals ()
+        | None -> ())
+    | State.Smart_add_set_position pos -> (
+        match st.smart_add with
+        | Some sa ->
+            st.smart_add <- Some { sa with position = pos };
+            render_modals ()
+        | None -> ())
+    | State.Smart_add_commit -> (
+        match st.smart_add with
+        | Some sa when not sa.committing ->
+            let content = String.trim sa.edited_content in
+            if content = "" then (
+              st.smart_add <-
+                Some { sa with error = Some "Item text cannot be empty." };
+              render_modals ())
+            else (
+              let reason =
+                match sa.preview with
+                | Some pv -> pv.sa_reason
+                | None -> ""
+              in
+              st.smart_add <- Some { sa with committing = true; error = None };
+              render_modals ();
+              Storage.smart_add_commit
+                ~parent_block_id:sa.selected_parent_id ~content
+                ~position:sa.position ~reason (fun res ->
+                  dispatch (State.Smart_add_commit_done res)))
+        | _ -> ())
+    | State.Smart_add_commit_done res -> (
+        match res with
+        | Ok added ->
+            st.smart_add <- None;
+            render_topbar ();
+            render_modals ();
+            let where =
+              if added.sac_breadcrumb <> "" then added.sac_breadcrumb
+              else added.sac_page_title
+            in
+            show_toast ("Added under " ^ where);
+            dispatch State.Refresh_agent_edits
+        | Error err -> (
+            match st.smart_add with
+            | Some sa ->
+                st.smart_add <-
+                  Some { sa with committing = false; error = Some err };
+                render_modals ()
+            | None -> show_toast ("Smart Add failed: " ^ err)))
     | State.Jump_to_heading { pane; block_id } ->
         let doc2, expanded = Ops.expand_ancestors st.doc block_id in
         if expanded then (
@@ -2648,6 +2780,10 @@ let boot () =
               Dom.preventDefault ev;
               dispatch State.Close_agent_edits;
               Js._false)
+            else if key = "Escape" && Option.is_some st.smart_add then (
+              Dom.preventDefault ev;
+              dispatch State.Close_smart_add;
+              Js._false)
             else
             match st.snooze_picker with
             | Some sp ->
@@ -2685,6 +2821,11 @@ let boot () =
             if meta_or_ctrl && (key = "k" || key = "K") then (
               Dom.preventDefault ev;
               dispatch State.Toggle_cmd_palette;
+              Js._false)
+            else if meta_or_ctrl && (key = "j" || key = "J") then (
+              Dom.preventDefault ev;
+              if Option.is_some st.smart_add then dispatch State.Close_smart_add
+              else dispatch State.Open_smart_add;
               Js._false)
             else if meta_or_ctrl && key = "\\" then (
               Dom.preventDefault ev;

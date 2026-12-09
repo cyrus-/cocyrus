@@ -247,8 +247,22 @@ let render (st : State.t) dispatch =
     append center dock);
   append bar center;
 
-  (* Right section: Recent AI Edits + Theme Toggle + Quick Switcher + Long-Term Todos *)
+  (* Right section: Smart Add + Recent AI Edits + Theme Toggle + Quick Switcher + Long-Term Todos *)
   let right = div ~cls:"topbar-right" () in
+  if st.sync_status <> Storage.Dev_local then (
+    let sa_btn =
+      btn
+        ~cls:
+          (Printf.sprintf "topbar-pill-btn smart-add-topbar-btn%s"
+             (if Option.is_some st.smart_add then " is-active" else ""))
+        ~title:"Smart Add to Long-Term Todos with AI (⌘J)"
+        ~on_click:(fun _ -> dispatch State.Open_smart_add)
+        ()
+    in
+    append sa_btn (svg_icon ~cls:"icon-xs" Icons.plus);
+    append sa_btn (span ~cls:"topbar-btn-label" ~txt:"Smart Add" ());
+    append sa_btn (span ~cls:"kbd-hint" ~txt:"⌘J" ());
+    append right sa_btn);
   if st.sync_status <> Storage.Dev_local || st.agent_edits <> [] then (
     let ai_btn =
       btn

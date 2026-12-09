@@ -13,12 +13,14 @@ import { execFile } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { createSearchEngine } from "./search_engine.mjs";
+import * as GeminiClient from "./gemini_client.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..");
 
 globalThis.AutomergeVendor = { Automerge, Repo };
 globalThis.CocyrusSearchEngine = { createSearchEngine };
+globalThis.CocyrusGemini = GeminiClient;
 globalThis.CycommonNodeDeps = {
   repoRoot,
   NodeFSStorageAdapter,
