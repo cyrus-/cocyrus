@@ -3,7 +3,9 @@
 
 import { GoogleGenAI } from "@google/genai";
 
-const DEFAULT_MODEL = process.env.COCYRUS_AI_MODEL || "gemini-4-hydrogen";
+const DEFAULT_MODEL = process.env.COCYRUS_AI_MODEL || "gemini-3.5-flash-lite";
+const DEFAULT_THINKING_LEVEL =
+  process.env.COCYRUS_AI_THINKING_LEVEL || "minimal";
 
 let cachedClient = null;
 let cachedKey = null;
@@ -43,7 +45,7 @@ export async function generateJson({
     );
   }
   const useModel = (model || DEFAULT_MODEL).trim();
-  const interaction = await ai.interactions.create({
+  const req = {
     model: useModel,
     system_instruction: systemInstruction,
     input,
@@ -53,7 +55,14 @@ export async function generateJson({
       mime_type: "application/json",
       schema,
     },
-  });
+  };
+  if (
+    DEFAULT_THINKING_LEVEL &&
+    useModel.includes("flash-lite")
+  ) {
+    req.generation_config = { thinking_level: DEFAULT_THINKING_LEVEL };
+  }
+  const interaction = await ai.interactions.create(req);
   const txt = interaction?.output_text;
   if (!txt || typeof txt !== "string") {
     throw new Error("Gemini returned an empty response");
