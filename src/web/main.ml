@@ -2598,10 +2598,26 @@ let boot () =
                 preview = None;
                 selected_parent_id = "";
                 edited_content = "";
-                position = "bottom";
+                position = "below_hr";
               };
         render_topbar ();
-        render_modals ()
+        render_modals ();
+        ignore
+          (win##setTimeout
+             (Js.wrap_callback (fun () ->
+                  match
+                    Js.Opt.to_option
+                      (doc##getElementById (Js.string "smart-add-input"))
+                  with
+                  | Some el -> (
+                      match Js.Opt.to_option (Dom_html.CoerceTo.input el) with
+                      | Some i ->
+                          i##focus;
+                          let len = i##.value##.length in
+                          (try i##setSelectionRange len len with _ -> ())
+                      | None -> ())
+                  | None -> ()))
+             (Js.number_of_float 0.0))
     | State.Close_smart_add ->
         st.smart_add <- None;
         render_topbar ();
@@ -2642,7 +2658,26 @@ let boot () =
                       edited_content = pv.sa_content;
                       position = pv.sa_position;
                     };
-                render_modals ()
+                render_modals ();
+                ignore
+                  (win##setTimeout
+                     (Js.wrap_callback (fun () ->
+                          match
+                            Js.Opt.to_option
+                              (doc##getElementById
+                                 (Js.string "smart-add-edit-input"))
+                          with
+                          | Some el -> (
+                              match
+                                Js.Opt.to_option (Dom_html.CoerceTo.input el)
+                              with
+                              | Some i ->
+                                  i##focus;
+                                  let len = i##.value##.length in
+                                  (try i##setSelectionRange len len with _ -> ())
+                              | None -> ())
+                          | None -> ()))
+                     (Js.number_of_float 0.0))
             | Error err ->
                 st.smart_add <-
                   Some { sa with loading = false; error = Some err };
@@ -2753,7 +2788,7 @@ let boot () =
                           Js.Opt.test
                             (el##closest
                                (Js.string
-                                  ".selection-bar, .block-row[data-sel-block], .modal-backdrop"))
+                                  ".selection-bar, .block-row[data-sel-block], .modal-backdrop, .smart-add-popover"))
                         in
                         if not keep then dispatch (State.Set_selection None))));
             Js._true))

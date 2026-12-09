@@ -673,7 +673,7 @@ let main () =
                     in
                     let parent_block_id = Mcp.get_str j "parentBlockId" "" in
                     let content = Mcp.get_str j "content" "" in
-                    let position = Mcp.get_str j "position" "bottom" in
+                    let position = Mcp.get_str j "position" "below_hr" in
                     let reason = Mcp.get_str j "reason" "" in
                     match
                       Ai.commit mcp_ctx ~parent_block_id ~content ~position

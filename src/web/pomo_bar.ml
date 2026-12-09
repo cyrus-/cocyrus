@@ -256,7 +256,9 @@ let render (st : State.t) dispatch =
           (Printf.sprintf "topbar-pill-btn smart-add-topbar-btn%s"
              (if Option.is_some st.smart_add then " is-active" else ""))
         ~title:"Smart Add to Long-Term Todos with AI (⌘J)"
-        ~on_click:(fun _ -> dispatch State.Open_smart_add)
+        ~on_click:(fun _ ->
+          if Option.is_some st.smart_add then dispatch State.Close_smart_add
+          else dispatch State.Open_smart_add)
         ()
     in
     append sa_btn (svg_icon ~cls:"icon-xs" Icons.plus);

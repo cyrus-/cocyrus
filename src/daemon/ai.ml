@@ -315,11 +315,7 @@ let preview (ctx : Mcp.ctx) ~(text : string)
                     let content =
                       if content0 = "" then "TODO " ^ raw else content0
                     in
-                    let position =
-                      match Mcp.get_str j "position" "bottom" with
-                      | "top" -> "top"
-                      | _ -> "bottom"
-                    in
+                    let position = "below_hr" in
                     let reason = String.trim (Mcp.get_str j "reason" "") in
                     let raw_alts = Mcp.get_str_list j "alternatives" in
                     let alts =
@@ -381,6 +377,18 @@ let preview (ctx : Mcp.ctx) ~(text : string)
                                `List (List.map category_to_json categories) );
                            ]))))
 
+let insert_below_last_hr (doc : Doc.t) (children : Doc.block_id list)
+    (new_id : Doc.block_id) : Doc.block_id list =
+  let last_hr_idx = ref (-1) in
+  List.iteri
+    (fun i cid ->
+      match Doc.get_block doc cid with
+      | Some b when (not b.archived) && Syntax.is_horizontal_rule b.content ->
+          last_hr_idx := i
+      | _ -> ())
+    children;
+  Ops.list_insert_at (!last_hr_idx + 1) new_id children
+
 let commit (ctx : Mcp.ctx) ~(parent_block_id : string) ~(content : string)
     ~(position : string) ~(reason : string) : (Yojson.Safe.t, string) result =
   let content = String.trim content in
@@ -406,8 +414,10 @@ let commit (ctx : Mcp.ctx) ~(parent_block_id : string) ~(content : string)
         let doc1 = Ops.put_block doc blk in
         let existing = Ops.get_children doc1 parent_ref in
         let new_children =
-          if position = "top" then blk.id :: existing
-          else existing @ [ blk.id ]
+          match position with
+          | "top" -> blk.id :: existing
+          | "bottom" -> existing @ [ blk.id ]
+          | _ -> insert_below_last_hr doc1 existing blk.id
         in
         let doc2 = Ops.list_replace_children doc1 parent_ref new_children in
         let doc3 =

@@ -806,20 +806,11 @@ let render_agent_edits_modal (st : State.t) dispatch =
   backdrop
 
 let render_smart_add_modal (_st : State.t) dispatch (sa : State.smart_add_state) =
-  let backdrop = div ~cls:"modal-backdrop" () in
-  backdrop##.onclick :=
-    Dom_html.handler (fun ev ->
-        if
-          Js.Opt.test ev##.target
-          && Js.Opt.get ev##.target (fun () -> assert false)
-             == (backdrop :> Dom_html.element Js.t)
-        then dispatch State.Close_smart_add;
-        Js._true);
-  let modal = div ~cls:"modal-card smart-add-modal" () in
-  let hdr = div ~cls:"modal-header" () in
+  let panel = div ~cls:"smart-add-popover" () in
+  let hdr = div ~cls:"modal-header smart-add-hdr" () in
   let title_wrap = div ~cls:"ai-edits-title-wrap" () in
   append title_wrap (svg_icon ~cls:"icon-sm ai-edits-hdr-icon" Icons.sparkles);
-  append title_wrap (span ~cls:"modal-title" ~txt:"Smart Add to Long-Term Todos" ());
+  append title_wrap (span ~cls:"modal-title" ~txt:"Smart Add" ());
   append hdr title_wrap;
   let close_btn =
     btn ~cls:"icon-btn" ~title:"Close (Esc)"
@@ -828,7 +819,7 @@ let render_smart_add_modal (_st : State.t) dispatch (sa : State.smart_add_state)
   in
   append close_btn (svg_icon ~cls:"icon-xs" Icons.x_mark);
   append hdr close_btn;
-  append modal hdr;
+  append panel hdr;
 
   let body = div ~cls:"smart-add-body" () in
 
@@ -839,7 +830,7 @@ let render_smart_add_modal (_st : State.t) dispatch (sa : State.smart_add_state)
   inp##.className := Js.string "smart-add-input";
   inp##.placeholder :=
     Js.string
-      "What do you want to add? (e.g. review Sarah's draft #today, renew passport)";
+      "Add to Long-Term Todos… (e.g. review draft #today)";
   inp##.value := Js.string sa.input;
   if sa.loading || sa.committing then inp##.disabled := Js._true;
   inp##.oninput :=
@@ -906,9 +897,8 @@ let render_smart_add_modal (_st : State.t) dispatch (sa : State.smart_add_state)
                (Printf.sprintf "%s (%s)" dup.dup_content dup.dup_path));
           append warn warn_txt;
           let jump =
-            btn ~cls:"ai-edit-btn" ~txt:"Jump to existing"
+            btn ~cls:"ai-edit-btn" ~txt:"Jump"
               ~on_click:(fun _ ->
-                dispatch State.Close_smart_add;
                 dispatch
                   (State.Jump_to_agent_edit
                      { page_id = pv.sa_page_id; block_id = dup.dup_block_id }))
@@ -948,17 +938,6 @@ let render_smart_add_modal (_st : State.t) dispatch (sa : State.smart_add_state)
             dispatch (State.Smart_add_set_parent (Js.to_string sel##.value));
             Js._true);
       append dest_row sel;
-
-      let pos_btn =
-        btn ~cls:"smart-add-pos-btn"
-          ~title:"Toggle inserting at top or bottom of section"
-          ~txt:(if sa.position = "top" then "Top" else "Bottom")
-          ~on_click:(fun _ ->
-            let next_pos = if sa.position = "top" then "bottom" else "top" in
-            dispatch (State.Smart_add_set_position next_pos))
-          ()
-      in
-      append dest_row pos_btn;
       append dest_sec dest_row;
 
       let visible_alts =
@@ -1053,28 +1032,8 @@ let render_smart_add_modal (_st : State.t) dispatch (sa : State.smart_add_state)
       append card foot;
       append body card);
 
-  append modal body;
-  append backdrop modal;
-
-  let target_id =
-    match sa.preview with
-    | Some _ -> "smart-add-edit-input"
-    | None -> "smart-add-input"
-  in
-  ignore
-    (win##setTimeout
-       (Js.wrap_callback (fun () ->
-            match Js.Opt.to_option (doc##getElementById (Js.string target_id)) with
-            | Some el -> (
-                match Js.Opt.to_option (Dom_html.CoerceTo.input el) with
-                | Some i ->
-                    i##focus;
-                    let len = i##.value##.length in
-                    (try i##setSelectionRange len len with _ -> ())
-                | None -> ())
-            | None -> ()))
-       (Js.number_of_float 0.0));
-  backdrop
+  append panel body;
+  panel
 
 let render_overlays (st : State.t) dispatch =
   let frag = div ~cls:"overlays-root" () in
