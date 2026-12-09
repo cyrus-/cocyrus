@@ -544,9 +544,57 @@ let decompose_wysiwyg raw =
   let body, pomo = strip_pomo_tokens without_today in
   { heading = meta.heading; todo = meta.todo; has_today; pomo; body }
 
+(* When typing a block prefix ("# ", "## ", "### ", "TODO ", "DOING ", "DONE ")
+   at offset 0 in WYSIWYG mode on a bold/highlighted/italic/strikethrough item,
+   browsers place the caret inside the leading inline formatting span, producing
+   e.g. "**## Foo**" or "^^**TODO Bar**^^". Hoist that leading block prefix out
+   in front of the inline wrapper(s) while preserving the formatting. *)
+let hoist_leading_block_prefix (s : string) : string =
+  let delims = [ "**"; "^^"; "__"; "~~"; "*" ] in
+  let rec peel acc rest =
+    let found =
+      List.find_opt
+        (fun d ->
+          starts_with ~prefix:d rest
+          &&
+          let dlen = String.length d in
+          if d = "*" then
+            String.length rest > 1 && rest.[1] <> '*' && rest.[1] <> ' '
+          else String.length rest > dlen)
+        delims
+    in
+    match found with
+    | Some d -> peel (d :: acc) (drop_prefix (String.length d) rest)
+    | None -> (List.rev acc, rest)
+  in
+  let openers, inner = peel [] s in
+  if openers = [] then s
+  else
+    let meta = parse_block_meta inner in
+    if meta.heading = 0 && Option.is_none meta.todo then s
+    else
+      let h_pref = heading_prefix meta.heading in
+      let t_pref =
+        match meta.todo with
+        | Some (st, style) -> format_todo_prefix st style
+        | None -> ""
+      in
+      let rec rebuild ops body =
+        match ops with
+        | [] -> body
+        | d :: tl ->
+            let rest_body = rebuild tl body in
+            if starts_with ~prefix:d rest_body then
+              drop_prefix (String.length d) rest_body
+            else d ^ rest_body
+      in
+      h_pref ^ t_pref ^ rebuild openers meta.body
+
 let recompose_wysiwyg (parts : wysiwyg_parts) =
-  (* Allow typing "## ", "TODO ", "#today", or "{{pomo:N}}" directly inside WYSIWYG *)
-  let typed_meta = parse_block_meta parts.body in
+  (* Allow typing "## ", "TODO ", "#today", or "{{pomo:N}}" directly inside WYSIWYG,
+     including when the caret starts inside a leading bold/highlight span. *)
+  let hoisted_body = hoist_leading_block_prefix parts.body in
+  let typed_meta = parse_block_meta hoisted_body in
   let heading =
     if typed_meta.heading > 0 then typed_meta.heading else parts.heading
   in

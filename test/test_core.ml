@@ -1051,7 +1051,19 @@ let test_outline_paste () =
   Alcotest.(check string) "pasted sibling placed right after anchor"
     "New sibling" next_sib.content;
   Alcotest.(check int) "pasted sibling kept nested child" 1
-    (List.length next_sib.children)
+    (List.length next_sib.children);
+
+  (* 4. Typing heading or TODO prefix inside bold/highlight spans hoists cleanly *)
+  Alcotest.(check string) "hoist ## out of bold" "## **Section**"
+    (Syntax.hoist_leading_block_prefix "**## Section**");
+  Alcotest.(check string) "hoist # out of highlight" "# ^^Section^^"
+    (Syntax.hoist_leading_block_prefix "^^# Section^^");
+  Alcotest.(check string) "hoist ### out of highlight+bold" "### ^^**Sub**^^"
+    (Syntax.hoist_leading_block_prefix "^^**### Sub**^^");
+  Alcotest.(check string) "hoist TODO out of bold" "TODO **Call mom**"
+    (Syntax.hoist_leading_block_prefix "**TODO Call mom**");
+  Alcotest.(check string) "leave hashtag inside bold untouched" "**#tag only**"
+    (Syntax.hoist_leading_block_prefix "**#tag only**")
 
 let () =
   Alcotest.run "cocyrus_core"

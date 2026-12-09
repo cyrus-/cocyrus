@@ -1367,11 +1367,14 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
 
   let sync_live_content () =
     normalize_wysiwyg_inline_spans ed;
-    let body = Render_inline.serialize_editable_node ed in
+    let body =
+      Syntax.hoist_leading_block_prefix
+        (Render_inline.serialize_editable_node ed)
+    in
     let typed_meta = Syntax.parse_block_meta body in
     let _, typed_pomo = Syntax.strip_pomo_tokens typed_meta.body in
     let promoted =
-      (typed_meta.heading > 0 && parts.heading = 0)
+      typed_meta.heading > 0
       || (Option.is_some typed_meta.todo && Option.is_none parts.todo)
       || (Option.is_some typed_pomo && Option.is_none parts.pomo)
     in
