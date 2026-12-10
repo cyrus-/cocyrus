@@ -1017,6 +1017,24 @@ let render_ai_connect_tab (st : State.t) dispatch =
     copy_to_clipboard text;
     dispatch (State.Show_toast ("Copied " ^ label))
   in
+  let claude_desktop_cfg tok =
+    Printf.sprintf
+      {|{
+  "mcpServers": {
+    "cocyrus": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-remote",
+        "%s",
+        "--header",
+        "Authorization: Bearer %s"
+      ]
+    }
+  }
+}|}
+      url tok
+  in
   let json_cfg tok =
     Printf.sprintf
       {|{
@@ -1150,8 +1168,14 @@ let render_ai_connect_tab (st : State.t) dispatch =
     ~display:(claude_cmd display_tok) ~copy_text:(claude_cmd raw_tok)
     ~copy_label:"Claude Code command";
 
-  add_snippet ~title:"MCP JSON Config"
-    ~subtitle:"Antigravity (~/.gemini/config/mcp_config.json), Cursor, Claude Desktop"
+  add_snippet ~title:"Claude Desktop (claude_desktop_config.json)"
+    ~subtitle:"Settings → Developer → Edit Config (works even when org Custom Connectors are grayed out; if using nvm, use the full path from `which npx`)"
+    ~display:(claude_desktop_cfg display_tok)
+    ~copy_text:(claude_desktop_cfg raw_tok)
+    ~copy_label:"Claude Desktop config";
+
+  add_snippet ~title:"MCP JSON Config (Remote HTTP)"
+    ~subtitle:"Antigravity (~/.gemini/config/mcp_config.json), Cursor"
     ~display:(json_cfg display_tok) ~copy_text:(json_cfg raw_tok)
     ~copy_label:"MCP JSON config";
   body
