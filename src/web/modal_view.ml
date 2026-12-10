@@ -1038,8 +1038,8 @@ let render_ai_connect_tab (st : State.t) dispatch =
   in
   let claude_cmd tok =
     Printf.sprintf
-      {|claude mcp add --transport http --header "Authorization: Bearer %s" cocyrus %s|}
-      tok url
+      {|claude mcp add --scope user --transport http cocyrus %s --header "Authorization: Bearer %s"|}
+      url tok
   in
   let codex_cmd =
     Printf.sprintf {|codex mcp add cocyrus --url %s|} url
