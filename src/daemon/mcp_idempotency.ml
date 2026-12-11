@@ -1,10 +1,15 @@
 (* Persistent caller- and workspace-scoped idempotency store for MCP mutations (#7).
-   Persists receipts to <dataDir>/mcp-idempotency.json (0600 perms, gitignored)
-   with 24h TTL and bounded size so retries after lost responses or daemon
-   restarts return the original receipt without duplicating mutations or AI edits,
-   while rejecting key reuse with a different payload. *)
+   Uses two-phase persistence in <dataDir>/mcp-idempotency.json (0600 perms,
+   gitignored, 24h TTL, 500-record cap):
+   1. Writes a "pending" record atomically BEFORE executing the mutation.
+   2. Upgrades it to "completed" with the final receipt right AFTER commit.
+   Crash-window semantics:
+   - Crash AFTER "completed" is persisted (or lost HTTP response / orderly
+     restart): replay returns the exact original receipt with no second write.
+   - Crash BETWEEN "pending" and "completed" (commit outcome uncertain): replay
+     returns structured `idempotency_in_doubt` instead of silently duplicating
+     or falsely reporting success. *)
 
-open Cocyrus_core
 open Node_ffi
 
 let ttl_ms = 24.0 *. 3600.0 *. 1000.0
@@ -13,6 +18,7 @@ let max_records = 500
 type record = {
   scope_key : string; (* caller_id \000 workspace_id \000 tool_name \000 key *)
   payload_hash : string;
+  status : string; (* "pending" | "completed" *)
   receipt : Yojson.Safe.t;
   created_at : float;
   expires_at : float;
@@ -75,6 +81,7 @@ let record_to_json (r : record) : Yojson.Safe.t =
     [
       ("scopeKey", `String r.scope_key);
       ("payloadHash", `String r.payload_hash);
+      ("status", `String r.status);
       ("receipt", r.receipt);
       ("createdAt", `Float r.created_at);
       ("expiresAt", `Float r.expires_at);
@@ -89,8 +96,10 @@ let record_of_json = function
         match List.assoc_opt k fs with
         | Some (`Float f) -> Some f
         | Some (`Int i) -> Some (float_of_int i)
+        | Some (`Intlit s) -> float_of_string_opt s
         | _ -> None
       in
+      let status = Option.value (get_s "status") ~default:"completed" in
       match
         ( get_s "scopeKey",
           get_s "payloadHash",
@@ -100,7 +109,15 @@ let record_of_json = function
       with
       | Some scope_key, Some payload_hash, Some receipt, Some created_at, Some expires_at
         ->
-          Some { scope_key; payload_hash; receipt; created_at; expires_at }
+          Some
+            {
+              scope_key;
+              payload_hash;
+              status;
+              receipt;
+              created_at;
+              expires_at;
+            }
       | _ -> None)
   | _ -> None
 
@@ -151,7 +168,6 @@ let create ~data_dir ~workspace_id : t =
 let mark_replay (receipt : Yojson.Safe.t) : Yojson.Safe.t =
   match receipt with
   | `Assoc fs -> (
-      (* Mark inner tool text JSON with idempotent_replay: true *)
       match List.assoc_opt "content" fs with
       | Some (`List [ `Assoc c_fs ]) -> (
           match List.assoc_opt "text" c_fs with
@@ -189,20 +205,7 @@ let is_error_result (res : Yojson.Safe.t) : bool =
       match List.assoc_opt "isError" fs with Some (`Bool true) -> true | _ -> false)
   | _ -> false
 
-let conflict_response ~(key : string) : Yojson.Safe.t =
-  let body =
-    `Assoc
-      [
-        ("ok", `Bool false);
-        ("error", `String "idempotency_conflict");
-        ( "message",
-          `String
-            (Printf.sprintf
-               "idempotency_key %S was already used with a different request payload."
-               key) );
-        ("idempotency_key", `String key);
-      ]
-  in
+let err_tool_response (body : Yojson.Safe.t) : Yojson.Safe.t =
   `Assoc
     [
       ( "content",
@@ -217,8 +220,45 @@ let conflict_response ~(key : string) : Yojson.Safe.t =
       ("isError", `Bool true);
     ]
 
-(* Wrap an async MCP mutation with idempotency check, concurrent-call
-   coalescing, and persistent receipt caching. *)
+let conflict_response ~(key : string) : Yojson.Safe.t =
+  err_tool_response
+    (`Assoc
+      [
+        ("ok", `Bool false);
+        ("error", `String "idempotency_conflict");
+        ( "message",
+          `String
+            (Printf.sprintf
+               "idempotency_key %S was already used with a different request payload."
+               key) );
+        ("idempotency_key", `String key);
+      ])
+
+let in_doubt_response ~(key : string) : Yojson.Safe.t =
+  err_tool_response
+    (`Assoc
+      [
+        ("ok", `Bool false);
+        ("error", `String "idempotency_in_doubt");
+        ( "message",
+          `String
+            (Printf.sprintf
+               "A previous request with idempotency_key %S was interrupted before its receipt could be persisted (daemon crash window). Inspect the workspace before retrying with a fresh idempotency_key."
+               key) );
+        ("idempotency_key", `String key);
+      ])
+
+let upsert_record (t : t) (rec_ : record) : unit =
+  let rest = List.filter (fun r -> r.scope_key <> rec_.scope_key) t.records in
+  t.records <- rec_ :: rest;
+  persist t
+
+let remove_record (t : t) (scope_key : string) : unit =
+  t.records <- List.filter (fun r -> r.scope_key <> scope_key) t.records;
+  persist t
+
+(* Wrap an async MCP mutation with two-phase persistence, concurrent-call
+   coalescing, and crash-window detection. *)
 let with_idempotency (t : t) ~(caller_id : string) ~(tool_name : string)
     ~(key : string) ~(args : Yojson.Safe.t)
     ~(run : (Yojson.Safe.t -> unit) -> unit) (cb : Yojson.Safe.t -> unit) : unit =
@@ -231,33 +271,47 @@ let with_idempotency (t : t) ~(caller_id : string) ~(tool_name : string)
     in
     let phash = payload_hash_of_args args in
     t.records <- prune ~now t.records;
-    match List.find_opt (fun r -> r.scope_key = scope_key) t.records with
-    | Some existing ->
-        if existing.payload_hash = phash then cb (mark_replay existing.receipt)
+    match Hashtbl.find_opt t.inflight scope_key with
+    | Some inf ->
+        if inf.inf_payload_hash = phash then
+          inf.waiters <- (fun r -> cb (mark_replay r)) :: inf.waiters
         else cb (conflict_response ~key)
     | None -> (
-        match Hashtbl.find_opt t.inflight scope_key with
-        | Some inf ->
-            if inf.inf_payload_hash = phash then
-              inf.waiters <- (fun r -> cb (mark_replay r)) :: inf.waiters
+        match List.find_opt (fun r -> r.scope_key = scope_key) t.records with
+        | Some existing when existing.status = "completed" ->
+            if existing.payload_hash = phash then cb (mark_replay existing.receipt)
+            else cb (conflict_response ~key)
+        | Some existing ->
+            (* Persisted "pending" record with no in-flight handler means an
+               earlier process crashed between phase 1 and phase 2. *)
+            if existing.payload_hash = phash then cb (in_doubt_response ~key)
             else cb (conflict_response ~key)
         | None ->
             let inf = { inf_payload_hash = phash; waiters = [] } in
             Hashtbl.replace t.inflight scope_key inf;
+            (* Phase 1: durably mark pending before mutating *)
+            upsert_record t
+              {
+                scope_key;
+                payload_hash = phash;
+                status = "pending";
+                receipt = `Null;
+                created_at = now;
+                expires_at = now +. ttl_ms;
+              };
             run (fun res ->
                 Hashtbl.remove t.inflight scope_key;
-                if not (is_error_result res) then (
+                if is_error_result res then remove_record t scope_key
+                else
                   let now2 = now_ms () in
-                  let rec_ =
+                  upsert_record t
                     {
                       scope_key;
                       payload_hash = phash;
+                      status = "completed";
                       receipt = res;
                       created_at = now2;
                       expires_at = now2 +. ttl_ms;
-                    }
-                  in
-                  t.records <- prune ~now:now2 (rec_ :: t.records);
-                  persist t);
+                    };
                 cb res;
                 List.iter (fun w -> w res) (List.rev inf.waiters)))
