@@ -13,6 +13,8 @@ type undo_op =
       content : string;
       archived : bool;
       snoozed_until : float option;
+      after_content : string option;
+      after_archived : bool option;
     }
   | Undo_restore_position of {
       block_id : string;
@@ -65,7 +67,9 @@ let undo_op_to_json = function
           ("kind", `String "delete_blocks");
           ("blockIds", `List (List.map (fun s -> `String s) ids));
         ]
-  | Undo_restore_block { block_id; content; archived; snoozed_until } ->
+  | Undo_restore_block
+      { block_id; content; archived; snoozed_until; after_content; after_archived }
+    ->
       `Assoc
         [
           ("kind", `String "restore_block");
@@ -73,6 +77,8 @@ let undo_op_to_json = function
           ("content", `String content);
           ("archived", `Bool archived);
           ("snoozedUntil", opt_float_to_json snoozed_until);
+          ("afterContent", opt_string_to_json after_content);
+          ("afterArchived", opt_bool_to_json after_archived);
         ]
   | Undo_restore_position { block_id; parent_kind; parent_id; index } ->
       `Assoc
@@ -177,6 +183,8 @@ let undo_op_of_json = function
                    content = get_str fs "content" "";
                    archived = get_bool fs "archived" false;
                    snoozed_until = get_float_opt fs "snoozedUntil";
+                   after_content = get_str_opt fs "afterContent";
+                   after_archived = get_bool_opt fs "afterArchived";
                  })
       | "restore_position" ->
           let block_id = get_str fs "blockId" "" in

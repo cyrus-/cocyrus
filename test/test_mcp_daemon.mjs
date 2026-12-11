@@ -7,6 +7,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createRequire } from "node:module";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -607,10 +608,429 @@ async function testMarkdownImportExport() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// PR #15 tests: apply_edits + safe undo/rescue, two-phase idempotency, find_related
+// ---------------------------------------------------------------------------
+async function testAtomicEditsIdempotencyAndRelated() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cocyrus-test-pr15-"));
+  const port = 4315;
+  const tok = "pr15-token";
+  const baseUrl = `http://127.0.0.1:${port}`;
+  let daemon = startDaemon({ dataDir: tmpDir, port, authToken: tok });
+  const { tool } = makeClient(baseUrl, tok);
+
+  async function postRevert(id, force = false) {
+    const r = await fetch(`${baseUrl}/api/agent-edits/revert`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
+      body: JSON.stringify(force ? { id, force: true } : { id }),
+    });
+    return { status: r.status, json: await r.json() };
+  }
+
+  try {
+    await waitDaemonReady(baseUrl);
+
+    // --- 1. apply_edits: dry_run, atomic cycle rollback, clean revert ---
+    const seed = await tool("create_blocks", {
+      page: "Triage Board",
+      blocks: [
+        { content: "TODO Task Alpha" },
+        { content: "TODO Task Beta" },
+        { content: "TODO Task Gamma" },
+      ],
+    });
+    assert(!seed.isError, `seed create failed: ${seed.text}`);
+    const [tAlpha, tBeta, tGamma] = seed.json.root_block_ids;
+    const triagePageId = seed.json.page_id;
+
+    const beforeDry = await tool("get_page", { page: triagePageId, format: "flat" });
+    const dry = await tool("apply_edits", {
+      dry_run: true,
+      reason: "Dry run grouping",
+      operations: [
+        { op: "create_block", temp_id: "grp", page: triagePageId, content: "## Sprint Group" },
+        { op: "move_block", source_block_id: tAlpha, target_block_id: "grp", placement: "inside" },
+      ],
+    });
+    assert(!dry.isError && dry.json.dry_run === true && dry.json.ok, `dry_run failed: ${dry.text}`);
+    const afterDry = await tool("get_page", { page: triagePageId, format: "flat" });
+    assert(
+      afterDry.json.blocks.length === beforeDry.json.blocks.length,
+      `dry_run must not mutate workspace: before=${beforeDry.json.blocks.length} after=${afterDry.json.blocks.length}`
+    );
+
+    // Atomic rollback on cycle_detected at failed_index 1 (op 0 update must be rolled back)
+    const nested = await tool("create_blocks", {
+      page: "Cycle Test",
+      blocks: [{ content: "Parent", children: [{ content: "Child" }] }],
+    });
+    const cycParent = nested.json.root_block_ids[0];
+    const cycPage = await tool("get_block", { block_id: cycParent, format: "flat" });
+    const cycChild = cycPage.json.blocks[1].block_id;
+    const cycFail = await tool("apply_edits", {
+      reason: "Should fail atomically on cycle",
+      operations: [
+        { op: "update_block", block_id: cycParent, content: "Mutated Before Failure" },
+        { op: "move_block", source_block_id: cycParent, target_block_id: cycChild, placement: "inside" },
+      ],
+    });
+    assert(
+      cycFail.isError &&
+        cycFail.json.error === "cycle_detected" &&
+        cycFail.json.failed_index === 1,
+      `expected cycle_detected at failed_index 1, got ${cycFail.text}`
+    );
+    const cycAfter = await tool("get_block", { block_id: cycParent });
+    assert(
+      cycAfter.json.content === "Parent",
+      `atomic rollback must undo op 0 when op 1 fails: ${cycAfter.text}`
+    );
+
+    // Clean apply_edits + clean single-click revert restores exact order & content
+    const grpEdit = await tool("apply_edits", {
+      reason: "Group Alpha and Beta",
+      operations: [
+        { op: "create_block", temp_id: "grp", page: triagePageId, content: "## Sprint 1" },
+        { op: "move_block", source_block_id: tAlpha, target_block_id: "grp", placement: "inside" },
+        { op: "move_block", source_block_id: tBeta, target_block_id: "grp", placement: "inside" },
+        { op: "update_block", block_id: tAlpha, content: "TODO Task Alpha #sprint1" },
+      ],
+    });
+    assert(!grpEdit.isError && grpEdit.json.ok, `apply_edits failed: ${grpEdit.text}`);
+    const grpId = grpEdit.json.id_map.grp;
+    assert(grpId && grpEdit.json.edit_id, "id_map and edit_id returned");
+
+    const cleanRev = await postRevert(grpEdit.json.edit_id, false);
+    assert(cleanRev.status === 200 && cleanRev.json.ok, `clean revert failed: ${JSON.stringify(cleanRev)}`);
+    const afterCleanRev = await tool("get_page", { page: triagePageId, format: "flat" });
+    const alphaAfterClean = afterCleanRev.json.blocks.find((b) => b.block_id === tAlpha);
+    assert(
+      afterCleanRev.json.blocks.map((b) => b.block_id).join(",") ===
+        beforeDry.json.blocks.map((b) => b.block_id).join(",") &&
+        alphaAfterClean &&
+        alphaAfterClean.content === "TODO Task Alpha",
+      `clean revert restores original sibling order, content, and deletes container: ${afterCleanRev.text}`
+    );
+
+    // --- 2. Safe undo preserving later human edits & untracked human children (#9) ---
+    const grpEdit2 = await tool("apply_edits", {
+      reason: "Group Alpha and Beta (v2)",
+      operations: [
+        { op: "create_block", temp_id: "grp2", page: triagePageId, content: "## Sprint 2" },
+        { op: "move_block", source_block_id: tAlpha, target_block_id: "grp2", placement: "inside" },
+        { op: "move_block", source_block_id: tBeta, target_block_id: "grp2", placement: "inside" },
+        { op: "update_block", block_id: tAlpha, content: "TODO Task Alpha #sprint2" },
+      ],
+    });
+    assert(!grpEdit2.isError, `grpEdit2 failed: ${grpEdit2.text}`);
+    const grp2Id = grpEdit2.json.id_map.grp2;
+
+    // Simulate human adding 2 new tasks inside the agent-created container AND editing tAlpha
+    const humanAdds = await tool("create_blocks", {
+      parent_block_id: grp2Id,
+      blocks: [{ content: "TODO Human Task 1" }, { content: "TODO Human Task 2" }],
+    });
+    assert(!humanAdds.isError, "human adds inside grp2 ok");
+    const [humanTask1, humanTask2] = humanAdds.json.root_block_ids;
+    const humanEdit = await tool("update_block", {
+      block_id: tAlpha,
+      content: "TODO Task Alpha (human refined wording)",
+    });
+    assert(!humanEdit.isError, "human edit ok");
+
+    // Default safe revert (force=false) MUST refuse with HTTP 409 and preserve everything!
+    const blockedRev = await postRevert(grpEdit2.json.edit_id, false);
+    assert(
+      blockedRev.status === 409 && blockedRev.json.error === "revert_conflict",
+      `expected 409 revert_conflict, got ${JSON.stringify(blockedRev)}`
+    );
+    const conflictKinds = blockedRev.json.conflicts.map((c) => c.kind);
+    assert(
+      conflictKinds.includes("untracked_children") &&
+        conflictKinds.includes("modified_after_edit"),
+      `expected both untracked_children and modified_after_edit, got ${JSON.stringify(blockedRev.json.conflicts)}`
+    );
+    const untrackedConflict = blockedRev.json.conflicts.find(
+      (c) => c.kind === "untracked_children"
+    );
+    assert(untrackedConflict.child_count === 2, "untracked_children reports 2 human tasks");
+
+    // Verify zero mutations occurred on 409
+    const checkIntactAlpha = await tool("get_block", { block_id: tAlpha });
+    const checkIntactH1 = await tool("get_block", { block_id: humanTask1 });
+    assert(
+      checkIntactAlpha.json.content === "TODO Task Alpha (human refined wording)" &&
+        !checkIntactH1.isError,
+      "409 revert_conflict must leave human edits and human-added children untouched"
+    );
+
+    // Retry with force=true: removes grp2, restores moved tasks, AND RESCUES human tasks!
+    const forcedRev = await postRevert(grpEdit2.json.edit_id, true);
+    assert(forcedRev.status === 200 && forcedRev.json.ok, `forced revert failed: ${JSON.stringify(forcedRev)}`);
+    assert(
+      forcedRev.json.message.includes("rescued 2"),
+      `expected rescued count in message, got ${forcedRev.json.message}`
+    );
+    const grp2Gone = await tool("get_block", { block_id: grp2Id });
+    assert(grp2Gone.isError, "created container grp2 removed after forced revert");
+    const h1Alive = await tool("get_block", { block_id: humanTask1 });
+    const h2Alive = await tool("get_block", { block_id: humanTask2 });
+    assert(
+      !h1Alive.isError && !h2Alive.isError,
+      "human-added children MUST be rescued to parent, never deleted on forced revert!"
+    );
+
+    // Standalone update_block followed by human edit also returns 409 revert_conflict
+    const singleUpd = await tool("update_block", {
+      block_id: tGamma,
+      content: "TODO Task Gamma (agent edit)",
+    });
+    await tool("update_block", {
+      block_id: tGamma,
+      content: "TODO Task Gamma (human override)",
+    });
+    const singleBlocked = await postRevert(singleUpd.json.edit_id, false);
+    assert(
+      singleBlocked.status === 409 &&
+        singleBlocked.json.error === "revert_conflict" &&
+        singleBlocked.json.conflicts.some((c) => c.kind === "modified_after_edit"),
+      `expected 409 modified_after_edit on update_block revert, got ${JSON.stringify(singleBlocked)}`
+    );
+    const gammaCheck = await tool("get_block", { block_id: tGamma });
+    assert(
+      gammaCheck.json.content === "TODO Task Gamma (human override)",
+      "human override on tGamma preserved"
+    );
+
+    // --- 3. Idempotency keys, concurrent coalescing, restart replay, & crash window (#7) ---
+    const idemPayload = {
+      page: "Idempotency Lab",
+      blocks: [{ content: "Idempotent item one" }],
+      idempotency_key: "key-alpha-1",
+    };
+    const firstWrite = await tool("create_blocks", idemPayload);
+    assert(!firstWrite.isError && !firstWrite.json.idempotent_replay, "initial write ok");
+    const replayWrite = await tool("create_blocks", idemPayload);
+    assert(
+      !replayWrite.isError &&
+        replayWrite.json.idempotent_replay === true &&
+        replayWrite.json.root_block_ids[0] === firstWrite.json.root_block_ids[0] &&
+        replayWrite.json.edit_id === firstWrite.json.edit_id,
+      `replay should return exact original receipt: ${replayWrite.text}`
+    );
+
+    // Payload mismatch with same key -> idempotency_conflict
+    const mismatch = await tool("create_blocks", {
+      page: "Idempotency Lab",
+      blocks: [{ content: "DIFFERENT content" }],
+      idempotency_key: "key-alpha-1",
+    });
+    assert(
+      mismatch.isError && mismatch.json.error === "idempotency_conflict",
+      `expected idempotency_conflict, got ${mismatch.text}`
+    );
+
+    // Concurrent in-flight coalescing
+    const concPayload = {
+      page: "Idempotency Lab",
+      blocks: [{ content: "Concurrent item" }],
+      idempotency_key: "key-concurrent-1",
+    };
+    const [c1, c2] = await Promise.all([
+      tool("create_blocks", concPayload),
+      tool("create_blocks", concPayload),
+    ]);
+    assert(
+      !c1.isError &&
+        !c2.isError &&
+        c1.json.root_block_ids[0] === c2.json.root_block_ids[0],
+      "concurrent calls with same idempotency_key must coalesce to a single block"
+    );
+
+    // Check 0600 permissions on mcp-idempotency.json
+    const idemPath = path.join(tmpDir, "mcp-idempotency.json");
+    const st = fs.statSync(idemPath);
+    assert((st.mode & 0o777) === 0o600, `expected 0600 on mcp-idempotency.json, got ${(st.mode & 0o777).toString(8)}`);
+
+    // --- 4. Setup find_related & deterministic semantic fixtures BEFORE restart ---
+    const notesPage = await tool("create_blocks", {
+      page: "Notes",
+      blocks: [{ content: "Cat resting on a woven rug" }],
+    });
+    const seedBlockId = notesPage.json.root_block_ids[0];
+
+    const refsPage = await tool("create_blocks", {
+      page: "References Hub",
+      blocks: [
+        { content: "Explicit page link to [[Notes]]" },
+        { content: `Explicit block ref ((${seedBlockId}))` },
+        { content: "Unlinked mention: see Notes here" },
+        { content: "False substring: check Footnotes appendix" },
+        { content: "Archived mention of [[Notes]]" },
+        { content: "Feline sleeping atop a textile mat" },
+        { content: "Quarterly tax filing deadline" },
+      ],
+    });
+    assert(!refsPage.isError, "refsPage create ok");
+    const [
+      blPageLinkId,
+      blBlockRefId,
+      unlinkedHitId,
+      falseSubstrId,
+      archivedBlId,
+      paraphraseId,
+      unrelatedId,
+    ] = refsPage.json.root_block_ids;
+
+    await tool("archive_block", { block_id: archivedBlId, archived: true });
+
+    // Run search(group_by_page=true) & find_related BEFORE seeding vectors (verifies BM25 fallback & populates search.db)
+    const groupedSearch = await tool("search", {
+      query: "Notes",
+      group_by_page: true,
+      include_parent: true,
+    });
+    assert(
+      !groupedSearch.isError &&
+        Array.isArray(groupedSearch.json.grouped_by_page) &&
+        groupedSearch.json.grouped_by_page.length >= 1,
+      `search group_by_page failed: ${groupedSearch.text}`
+    );
+
+    const relFallback = await tool("find_related", {
+      block_id: seedBlockId,
+      include_semantic: true,
+      include_unlinked_mentions: true,
+      group_by_page: true,
+    });
+    assert(!relFallback.isError, `find_related failed: ${relFallback.text}`);
+    assert(
+      relFallback.json.semantic_mode_used === "keyword-fallback" &&
+        typeof relFallback.json.semantic_fallback_reason === "string" &&
+        relFallback.json.semantic_fallback_reason.length > 0,
+      `expected keyword-fallback with reason before vector seed, got ${relFallback.text}`
+    );
+
+    // Check explicit_backlinks link_kind ("page_link" and "block_ref"), archived filter, and word-boundary unlinked_mentions
+    const blById = new Map(relFallback.json.explicit_backlinks.map((h) => [h.block_id, h]));
+    assert(
+      blById.get(blPageLinkId)?.link_kind === "page_link" &&
+        blById.get(blBlockRefId)?.link_kind === "block_ref" &&
+        !blById.has(archivedBlId),
+      `explicit_backlinks link_kind / archived filter mismatch: ${JSON.stringify(relFallback.json.explicit_backlinks)}`
+    );
+    const unlinkedIds = relFallback.json.unlinked_mentions.map((h) => h.block_id);
+    assert(
+      unlinkedIds.includes(unlinkedHitId) && !unlinkedIds.includes(falseSubstrId),
+      `word-boundary unlinked_mentions failed (Notes should match 'see Notes here' and NOT 'Footnotes'): ${JSON.stringify(unlinkedIds)}`
+    );
+    assert(
+      Array.isArray(relFallback.json.grouped_by_page) &&
+        relFallback.json.grouped_by_page.length >= 1,
+      "find_related returns grouped_by_page"
+    );
+
+    // Stop daemon to test:
+    // (a) orderly restart idempotency replay
+    // (b) crash-window "pending" -> idempotency_in_doubt
+    // (c) deterministic Float32 semantic vector retrieval via search.db!
+    await daemon.stop();
+
+    // (b) Inject a simulated mid-crash "pending" record cloned from key-alpha-1 for fresh key "key-crashed"
+    const idemStore = JSON.parse(fs.readFileSync(idemPath, "utf8"));
+    const alphaRec = idemStore.records.find((r) => r.scopeKey.endsWith("\u0000key-alpha-1"));
+    assert(alphaRec && alphaRec.status === "completed", "completed alpha record persisted");
+    idemStore.records.unshift({
+      ...alphaRec,
+      scopeKey: alphaRec.scopeKey.replace(/\u0000key-alpha-1$/, "\u0000key-crashed"),
+      status: "pending",
+      receipt: null,
+    });
+    fs.writeFileSync(idemPath, JSON.stringify(idemStore, null, 2), { mode: 0o600 });
+
+    // (c) Seed deterministic unit embeddings into search.db block_vecs
+    const db = new DatabaseSync(path.join(tmpDir, "search.db"));
+    const getHash = db.prepare("SELECT content_hash FROM block_meta WHERE block_id = ?");
+    const upsertVec = db.prepare(
+      "INSERT OR REPLACE INTO block_vecs (block_id, model, content_hash, dims, vec) VALUES (?, ?, ?, ?, ?)"
+    );
+    const modelName = "Xenova/bge-small-en-v1.5";
+    const seedVec = (bid, arr) => {
+      const row = getHash.get(bid);
+      assert(row && row.content_hash, `block_meta missing for ${bid}`);
+      const f32 = new Float32Array(arr);
+      upsertVec.run(bid, modelName, row.content_hash, f32.length, Buffer.from(f32.buffer));
+    };
+    seedVec(seedBlockId, [1.0, 0.0, 0.0, 0.0]);
+    seedVec(paraphraseId, [0.98, 0.199, 0.0, 0.0]); // dot = 0.98, zero lexical overlap!
+    seedVec(unrelatedId, [0.0, 0.0, 1.0, 0.0]); // dot = 0.0
+    db.close();
+
+    // Restart daemon on same tmpDir
+    daemon = startDaemon({ dataDir: tmpDir, port, authToken: tok });
+    await waitDaemonReady(baseUrl);
+
+    // Verify orderly restart replay for key-alpha-1
+    const afterRestartReplay = await tool("create_blocks", idemPayload);
+    assert(
+      !afterRestartReplay.isError &&
+        afterRestartReplay.json.idempotent_replay === true &&
+        afterRestartReplay.json.root_block_ids[0] === firstWrite.json.root_block_ids[0],
+      `restart replay failed: ${afterRestartReplay.text}`
+    );
+
+    // Verify simulated crash-window "pending" record returns idempotency_in_doubt without duplicating!
+    const idemLabBefore = await tool("get_page", { page: "Idempotency Lab", format: "flat" });
+    const inDoubt = await tool("create_blocks", {
+      ...idemPayload,
+      idempotency_key: "key-crashed",
+    });
+    assert(
+      inDoubt.isError && inDoubt.json.error === "idempotency_in_doubt",
+      `expected idempotency_in_doubt on stale pending record, got ${inDoubt.text}`
+    );
+    const idemLabAfter = await tool("get_page", { page: "Idempotency Lab", format: "flat" });
+    assert(
+      idemLabAfter.json.blocks.length === idemLabBefore.json.blocks.length,
+      "idempotency_in_doubt must not create duplicate blocks"
+    );
+
+    // Verify deterministic semantic retrieval ranks zero-lexical-overlap paraphrase via cosine similarity!
+    const relSemantic = await tool("find_related", {
+      block_id: seedBlockId,
+      include_semantic: true,
+      limit: 10,
+    });
+    assert(!relSemantic.isError, `semantic find_related failed: ${relSemantic.text}`);
+    assert(
+      relSemantic.json.semantic_mode_used === "semantic" &&
+        relSemantic.json.semantic_fallback_reason === null,
+      `expected semantic_mode_used=semantic with null fallbackReason, got ${relSemantic.text}`
+    );
+    const semHits = relSemantic.json.semantic_matches;
+    assert(
+      semHits.length === 1 &&
+        semHits[0].block_id === paraphraseId &&
+        semHits[0].match_type === "semantic" &&
+        semHits[0].score >= 0.95,
+      `expected zero-lexical-overlap paraphrase ranked with score >= 0.95, got ${JSON.stringify(semHits)}`
+    );
+
+    console.log(
+      "[PASS] PR #15: apply_edits + safe conflict/rescue undo, two-phase crash-safe idempotency, find_related + deterministic semantic retrieval"
+    );
+  } finally {
+    await daemon.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   await testMultiWriterAndTiming();
   await testReadsOverviewRevisionsAndLinks();
   await testMarkdownImportExport();
+  await testAtomicEditsIdempotencyAndRelated();
   console.log("ALL MCP DAEMON REGRESSION TESTS PASSED!");
   process.exit(0);
 }

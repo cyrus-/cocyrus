@@ -1535,6 +1535,31 @@ let check_expected_children_revision (doc : Doc.t) (args : Yojson.Safe.t)
                  ("current_children", `List (List.map (fun s -> `String s) kids));
                ]))
 
+let is_word_char c =
+  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+  || c = '_'
+
+let contains_word_ci ~needle haystack =
+  let needle = String.trim needle in
+  let nlen = String.length needle in
+  let hlen = String.length haystack in
+  if nlen = 0 || nlen > hlen then false
+  else
+    let nl = String.lowercase_ascii needle in
+    let hl = String.lowercase_ascii haystack in
+    let limit = hlen - nlen in
+    let rec loop i =
+      if i > limit then false
+      else if String.sub hl i nlen = nl then
+        let left_ok = i = 0 || not (is_word_char hl.[i - 1]) in
+        let right_ok =
+          i + nlen = hlen || not (is_word_char hl.[i + nlen])
+        in
+        if left_ok && right_ok then true else loop (i + 1)
+      else loop (i + 1)
+    in
+    loop 0
+
 let is_ancestor_block (doc : Doc.t) ~(ancestor : Doc.block_id)
     ~(descendant : Doc.block_id) : bool =
   ancestor = descendant
@@ -1924,7 +1949,7 @@ and call_tool_inner ~(tm : timing) ?public_origin (ctx : ctx) ~(name : string)
           let limit =
             max 1 (min 50 (Option.value (get_int_opt args "limit") ~default:15))
           in
-          let make_hit ~match_type ?score (blk : Doc.block) =
+          let make_hit ~match_type ?link_kind ?score (blk : Doc.block) =
             let pid, ptitle, crumb = breadcrumb_of_block doc blk.id in
             `Assoc
               ([
@@ -1942,18 +1967,21 @@ and call_tool_inner ~(tm : timing) ?public_origin (ctx : ctx) ~(name : string)
                      (child_previews_of_block doc ~include_archived
                         ~limit:ctx_children blk.id) );
                ]
+              @ (match link_kind with
+                | Some lk -> [ ("link_kind", `String lk) ]
+                | None -> [])
               @
               match score with
               | Some s -> [ ("score", `Float s) ]
               | None -> [])
           in
-          (* 1. Explicit backlinks: ((block_id)) refs + [[Page Title]] backlinks *)
+          (* 1. Explicit backlinks: ((block_id)) refs (block_ref) + [[Page Title]] backlinks (page_link) *)
           let backlink_ids = Hashtbl.create 32 in
           let explicit_backlinks =
             if not include_backlinks then []
             else
               let acc = ref [] in
-              let add_bl (blk : Doc.block) =
+              let add_bl ~link_kind (blk : Doc.block) =
                 if
                   (include_archived || not blk.archived)
                   && (match seed_blk_opt with
@@ -1964,20 +1992,23 @@ and call_tool_inner ~(tm : timing) ?public_origin (ctx : ctx) ~(name : string)
                   let pid, _, _ = breadcrumb_of_block doc blk.id in
                   if (not exclude_same_page) || pid <> seed_pid then (
                     Hashtbl.replace backlink_ids blk.id ();
-                    acc := make_hit ~match_type:"explicit_backlink" blk :: !acc)
+                    acc :=
+                      make_hit ~match_type:"explicit_backlink" ~link_kind blk
+                      :: !acc)
               in
               (match seed_blk_opt with
               | Some sb ->
                   Doc.blocks_with_link doc ("ref:" ^ sb.id)
                   |> Doc.StringSet.iter (fun rid ->
                          match Doc.get_block doc rid with
-                         | Some rb -> add_bl rb
+                         | Some rb -> add_bl ~link_kind:"block_ref" rb
                          | None -> ())
               | None -> ());
               (match seed_page_opt with
               | Some sp ->
                   List.iter
-                    (fun (bl : Doc.backlink) -> add_bl bl.block)
+                    (fun (bl : Doc.backlink) ->
+                      add_bl ~link_kind:"page_link" bl.block)
                     (Doc.backlinks_for_page doc sp.id)
               | None -> ());
               take_list limit (List.rev !acc)
@@ -2029,7 +2060,7 @@ and call_tool_inner ~(tm : timing) ?public_origin (ctx : ctx) ~(name : string)
                         && (include_archived || not blk.archived)
                         && (not (Hashtbl.mem backlink_ids blk.id))
                         && List.exists
-                             (fun needle -> Doc.contains_ci ~needle blk.content)
+                             (fun needle -> contains_word_ci ~needle blk.content)
                              needles
                       then
                         let pid, _, _ = breadcrumb_of_block doc blk.id in
@@ -3264,6 +3295,10 @@ and call_tool_inner ~(tm : timing) ?public_origin (ctx : ctx) ~(name : string)
                                         | _ -> d2
                                       in
                                       if d3 != cur_doc then (
+                                        let updated_b =
+                                          Option.value (Doc.get_block d3 bid)
+                                            ~default:orig
+                                        in
                                         undo_rev :=
                                           Agent_log.Undo_restore_block
                                             {
@@ -3271,6 +3306,10 @@ and call_tool_inner ~(tm : timing) ?public_origin (ctx : ctx) ~(name : string)
                                               content = orig.content;
                                               archived = orig.archived;
                                               snoozed_until = orig.snoozed_until;
+                                              after_content =
+                                                Some updated_b.content;
+                                              after_archived =
+                                                Some updated_b.archived;
                                             }
                                           :: !undo_rev;
                                         touched_ids_rev := bid :: !touched_ids_rev);
@@ -3369,6 +3408,8 @@ and call_tool_inner ~(tm : timing) ?public_origin (ctx : ctx) ~(name : string)
                                           content = orig.content;
                                           archived = orig.archived;
                                           snoozed_until = orig.snoozed_until;
+                                          after_content = Some orig.content;
+                                          after_archived = Some true;
                                         }
                                       :: !undo_rev;
                                     touched_ids_rev := bid :: !touched_ids_rev;
@@ -3457,13 +3498,66 @@ and call_tool_inner ~(tm : timing) ?public_origin (ctx : ctx) ~(name : string)
 
 (* ---------- Revert an agent edit (used by UI /api/agent-edits/revert) ---------- *)
 
-let apply_undo_op ~now (doc : Doc.t) (op : Agent_log.undo_op) : Doc.t =
+let rescue_and_delete_blocks ~now (doc : Doc.t) ~(created_set : Doc.StringSet.t)
+    (ids : Doc.block_id list) : Doc.t * int =
+  let rescued = ref 0 in
+  (* Before deleting any agent-created container, reparent any children NOT in
+     created_set (e.g. human-added blocks) to the container's parent so human
+     work is never lost! *)
+  let d_rescued =
+    List.fold_left
+      (fun acc_doc bid ->
+        match Doc.get_block acc_doc bid with
+        | None -> acc_doc
+        | Some blk ->
+            let external_kids =
+              List.filter
+                (fun cid ->
+                  (not (Doc.StringSet.mem cid created_set))
+                  && Option.is_some (Doc.get_block acc_doc cid))
+                blk.children
+            in
+            if external_kids = [] then acc_doc
+            else
+              match Doc.find_parent acc_doc bid with
+              | None -> acc_doc
+              | Some parent_ref ->
+                  let p_kids = Ops.get_children acc_doc parent_ref in
+                  let idx =
+                    Option.value (Ops.list_index_of bid p_kids)
+                      ~default:(List.length p_kids)
+                  in
+                  (* Detach external_kids from container, insert into parent right after container *)
+                  let remaining =
+                    List.filter
+                      (fun cid -> not (List.mem cid external_kids))
+                      blk.children
+                  in
+                  let d1 = Ops.put_block acc_doc { blk with children = remaining } in
+                  let p_kids' =
+                    let rec insert_at i acc = function
+                      | [] -> List.rev acc @ external_kids
+                      | x :: xs when i <= 0 ->
+                          List.rev acc @ external_kids @ (x :: xs)
+                      | x :: xs -> insert_at (i - 1) (x :: acc) xs
+                    in
+                    insert_at (idx + 1) [] p_kids
+                  in
+                  rescued := !rescued + List.length external_kids;
+                  Ops.list_replace_children d1 parent_ref p_kids')
+      doc ids
+  in
+  (Ops.delete_blocks ~now d_rescued ids, !rescued)
+
+let apply_undo_op ~now ~(created_set : Doc.StringSet.t) (doc : Doc.t)
+    (op : Agent_log.undo_op) : Doc.t * int =
   match op with
-  | Agent_log.Undo_delete_blocks ids -> Ops.delete_blocks ~now doc ids
-  | Agent_log.Undo_restore_block { block_id; content; archived; snoozed_until }
-    -> (
+  | Agent_log.Undo_delete_blocks ids ->
+      rescue_and_delete_blocks ~now doc ~created_set ids
+  | Agent_log.Undo_restore_block
+      { block_id; content; archived; snoozed_until; _ } -> (
       match Doc.get_block doc block_id with
-      | None -> doc
+      | None -> (doc, 0)
       | Some cur ->
           let d1 =
             if cur.content <> content then
@@ -3475,13 +3569,16 @@ let apply_undo_op ~now (doc : Doc.t) (op : Agent_log.undo_op) : Doc.t =
               Ops.set_archived ~now ~archived d1 [ block_id ]
             else d1
           in
-          if cur.snoozed_until <> snoozed_until then
-            Ops.set_snoozed ~now ~until:snoozed_until d2 [ block_id ]
-          else d2)
+          let d3 =
+            if cur.snoozed_until <> snoozed_until then
+              Ops.set_snoozed ~now ~until:snoozed_until d2 [ block_id ]
+            else d2
+          in
+          (d3, 0))
   | Agent_log.Undo_restore_position { block_id; parent_kind; parent_id; index }
     -> (
       match Doc.get_block doc block_id with
-      | None -> doc
+      | None -> (doc, 0)
       | Some _ ->
           let dest_parent_opt =
             if parent_kind = "page" then
@@ -3496,7 +3593,7 @@ let apply_undo_op ~now (doc : Doc.t) (op : Agent_log.undo_op) : Doc.t =
             else None
           in
           match dest_parent_opt with
-          | None -> doc
+          | None -> (doc, 0)
           | Some dest_parent ->
               let d1 =
                 match Doc.find_parent doc block_id with
@@ -3510,56 +3607,169 @@ let apply_undo_op ~now (doc : Doc.t) (op : Agent_log.undo_op) : Doc.t =
                 Ops.list_remove block_id (Ops.get_children d1 dest_parent)
               in
               let clamped = max 0 (min index (List.length dest_kids)) in
-              Ops.list_replace_children d1 dest_parent
-                (Ops.list_insert_at clamped block_id dest_kids))
+              ( Ops.list_replace_children d1 dest_parent
+                  (Ops.list_insert_at clamped block_id dest_kids),
+                0 ))
 
-let revert_edit (ctx : ctx) (edit_id : string) : (string, string) result =
+let synthesize_undo_ops (e : Agent_log.entry) : Agent_log.undo_op list =
+  if e.undo_ops <> [] then e.undo_ops
+  else if
+    (e.tool = "create_blocks" || e.tool = "import_markdown")
+    && e.created_block_ids <> []
+  then [ Agent_log.Undo_delete_blocks e.created_block_ids ]
+  else if
+    e.tool = "update_block"
+    || (e.tool = "archive_block" && e.after_archived = Some true)
+  then
+    match (e.before_content, e.before_archived) with
+    | None, None -> []
+    | bc, ba ->
+        [
+          Agent_log.Undo_restore_block
+            {
+              block_id = e.block_id;
+              content = Option.value bc ~default:(Option.value e.after_content ~default:"");
+              archived = Option.value ba ~default:false;
+              snoozed_until = None;
+              after_content = e.after_content;
+              after_archived = e.after_archived;
+            };
+        ]
+  else []
+
+let revert_edit ?(force = false) (ctx : ctx) (edit_id : string) :
+    (string, [ `Conflict of Yojson.Safe.t | `Msg of string ]) result =
   match Agent_log.find ctx.agent_log edit_id with
-  | None -> Error ("Edit not found: " ^ edit_id)
-  | Some e when e.reverted -> Error "Edit was already reverted"
-  | Some e ->
-      let now = now_ms () in
-      let doc = ctx.get_doc () in
-      if e.undo_ops <> [] then (
-        let next_doc, dirty =
-          Doc.track_mutations (fun () ->
-              List.fold_left
-                (fun acc op -> apply_undo_op ~now acc op)
-                doc (List.rev e.undo_ops))
-        in
-        ctx.commit_doc ~dirty ~prev:doc ~next:next_doc ();
-        Agent_log.mark_reverted ctx.agent_log edit_id;
-        Ok "Reverted AI edit")
-      else if (e.tool = "create_blocks" || e.tool = "import_markdown") && e.created_block_ids <> [] then (
-        let next_doc, dirty =
-          Doc.track_mutations (fun () ->
-              Ops.delete_blocks ~now doc e.created_block_ids)
-        in
-        ctx.commit_doc ~dirty ~prev:doc ~next:next_doc ();
-        Agent_log.mark_reverted ctx.agent_log edit_id;
-        Ok "Removed created block(s)")
-      else if e.tool = "update_block" || (e.tool = "archive_block" && e.after_archived = Some true)
-      then
-        match Doc.get_block doc e.block_id with
-        | None -> Error "Block no longer exists"
-        | Some _ ->
-            let d2, dirty =
-              Doc.track_mutations (fun () ->
-                  let d1 =
-                    match e.before_content with
-                    | Some prev_c -> Ops.update_block_content ~now doc e.block_id prev_c
-                    | None -> doc
-                  in
-                  match e.before_archived with
-                  | Some prev_a -> Ops.set_archived ~now ~archived:prev_a d1 [ e.block_id ]
-                  | None -> d1)
-            in
-            ctx.commit_doc ~dirty ~prev:doc ~next:d2 ();
-            Agent_log.mark_reverted ctx.agent_log edit_id;
-            Ok "Restored previous block state"
-      else
+  | None -> Error (`Msg ("Edit not found: " ^ edit_id))
+  | Some e when e.reverted -> Error (`Msg "Edit was already reverted")
+  | Some e -> (
+      let ops = synthesize_undo_ops e in
+      if ops = [] then
         Error
-          "This edit type cannot be auto-reverted in place (use git backup history in ~/cocyrus-data if needed)"
+          (`Msg
+            "This edit type cannot be auto-reverted in place (use git backup history in ~/cocyrus-data if needed)")
+      else
+        let now = now_ms () in
+        let doc = ctx.get_doc () in
+        let rev_ops = List.rev ops in
+        let created_set =
+          List.fold_left
+            (fun acc op ->
+              match op with
+              | Agent_log.Undo_delete_blocks ids ->
+                  List.fold_left (fun s id -> Doc.StringSet.add id s) acc ids
+              | _ -> acc)
+            Doc.StringSet.empty rev_ops
+        in
+        (* Pre-flight conflict detection: never silently overwrite later human
+           edits or silently delete human-added children inside created containers! *)
+        let conflicts = ref [] in
+        if not force then (
+          (* 1. Check blocks modified by the agent for later human edits *)
+          let checked_blocks = Hashtbl.create 16 in
+          List.iter
+            (function
+              | Agent_log.Undo_restore_block
+                  { block_id; content; after_content; after_archived; _ }
+                when not (Hashtbl.mem checked_blocks block_id) -> (
+                  Hashtbl.replace checked_blocks block_id ();
+                  match Doc.get_block doc block_id with
+                  | None -> ()
+                  | Some cur ->
+                      let content_changed =
+                        match after_content with
+                        | Some ac -> cur.content <> ac
+                        | None -> false
+                      in
+                      let arch_changed =
+                        match after_archived with
+                        | Some aa -> cur.archived <> aa
+                        | None -> false
+                      in
+                      if content_changed || arch_changed then
+                        conflicts :=
+                          `Assoc
+                            [
+                              ("kind", `String "modified_after_edit");
+                              ("block_id", `String block_id);
+                              ( "agent_after_content",
+                                match after_content with
+                                | Some s -> `String s
+                                | None -> `Null );
+                              ("current_content", `String cur.content);
+                              ("revert_target_content", `String content);
+                            ]
+                          :: !conflicts)
+              | _ -> ())
+            rev_ops;
+          (* 2. Simulate Undo_restore_position first so moved tasks leave created
+                containers, then check if any human-added children remain inside! *)
+          let sim_after_moves =
+            List.fold_left
+              (fun acc op ->
+                match op with
+                | Agent_log.Undo_restore_position _ ->
+                    fst (apply_undo_op ~now ~created_set acc op)
+                | _ -> acc)
+              doc rev_ops
+          in
+          Doc.StringSet.iter
+            (fun cid ->
+              match Doc.get_block sim_after_moves cid with
+              | None -> ()
+              | Some blk ->
+                  let external_kids =
+                    List.filter
+                      (fun kid ->
+                        (not (Doc.StringSet.mem kid created_set))
+                        && Option.is_some (Doc.get_block sim_after_moves kid))
+                      blk.children
+                  in
+                  if external_kids <> [] then
+                    conflicts :=
+                      `Assoc
+                        [
+                          ("kind", `String "untracked_children");
+                          ("container_block_id", `String cid);
+                          ("container_content", `String blk.content);
+                          ("child_count", `Int (List.length external_kids));
+                          ( "child_block_ids",
+                            `List (List.map (fun s -> `String s) external_kids) );
+                        ]
+                      :: !conflicts)
+            created_set);
+        if !conflicts <> [] && not force then
+          let conflict_list = List.rev !conflicts in
+          Error
+            (`Conflict
+              (`Assoc
+                [
+                  ("ok", `Bool false);
+                  ("error", `String "revert_conflict");
+                  ( "message",
+                    `String
+                      "Revert paused to preserve later edits or human-added children. Review conflicts or retry with force=true (which rescues human-added children to the parent before removing created containers)."
+                  );
+                  ("edit_id", `String edit_id);
+                  ("conflicts", `List conflict_list);
+                ]))
+        else
+          let (next_doc, total_rescued), dirty =
+            Doc.track_mutations (fun () ->
+                List.fold_left
+                  (fun (acc_doc, rescued_n) op ->
+                    let d', r = apply_undo_op ~now ~created_set acc_doc op in
+                    (d', rescued_n + r))
+                  (doc, 0) rev_ops)
+          in
+          ctx.commit_doc ~dirty ~prev:doc ~next:next_doc ();
+          Agent_log.mark_reverted ctx.agent_log edit_id;
+          if total_rescued > 0 then
+            Ok
+              (Printf.sprintf
+                 "Reverted AI edit (rescued %d human-added child block(s) to parent)"
+                 total_rescued)
+          else Ok "Reverted AI edit")
 
 (* ---------- JSON-RPC 2.0 MCP message handler ---------- *)
 

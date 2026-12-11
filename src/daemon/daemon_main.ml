@@ -897,16 +897,21 @@ let main () =
               if not (is_authorized req) then send_unauth res
               else
                 Http.read_body req (fun body ->
-                    let id =
-                      try Mcp.get_str (Yojson.Safe.from_string body) "id" ""
-                      with _ -> ""
+                    let parsed =
+                      try Yojson.Safe.from_string body
+                      with _ -> `Assoc []
+                    in
+                    let id = Mcp.get_str parsed "id" "" in
+                    let force =
+                      Option.value (Mcp.get_bool_opt parsed "force")
+                        ~default:false
                     in
                     if id = "" then
                       Http.send_json res 400
                         (`Assoc
                           [ ("ok", `Bool false); ("error", `String "Missing id") ])
                     else
-                      match Mcp.revert_edit mcp_ctx id with
+                      match Mcp.revert_edit ~force mcp_ctx id with
                       | Ok msg ->
                           Http.send_json res 200
                             (`Assoc
@@ -915,7 +920,8 @@ let main () =
                                 ("message", `String msg);
                                 ("edits", Agent_log.list_json agent_log ());
                               ])
-                      | Error err ->
+                      | Error (`Conflict json) -> Http.send_json res 409 json
+                      | Error (`Msg err) ->
                           Http.send_json res 400
                             (`Assoc
                               [ ("ok", `Bool false); ("error", `String err) ]))

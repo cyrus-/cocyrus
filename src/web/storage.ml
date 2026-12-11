@@ -1028,9 +1028,12 @@ let revert_agent_edit ~id
               try
                 match Yojson.Safe.from_string body with
                 | `Assoc fields -> (
-                    match List.assoc_opt "error" fields with
-                    | Some (`String s) -> s
-                    | _ -> "Failed to revert edit")
+                    match List.assoc_opt "message" fields with
+                    | Some (`String s) when String.trim s <> "" -> s
+                    | _ -> (
+                        match List.assoc_opt "error" fields with
+                        | Some (`String s) -> s
+                        | _ -> "Failed to revert edit"))
                 | _ -> "Failed to revert edit"
               with _ -> "Failed to revert edit"
             in
