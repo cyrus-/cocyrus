@@ -786,8 +786,33 @@ let main () =
                   let hdr = String.trim (Http.header req "x-trace-id") in
                   if hdr <> "" then Some hdr else None
                 in
+                let public_origin =
+                  let env_origin =
+                    String.trim (env_default "COCYRUS_PUBLIC_URL" "")
+                  in
+                  let strip_slash s =
+                    let len = String.length s in
+                    if len > 0 && s.[len - 1] = '/' then String.sub s 0 (len - 1)
+                    else s
+                  in
+                  if env_origin <> "" then Some (strip_slash env_origin)
+                  else
+                    let xfh = String.trim (Http.header req "x-forwarded-host") in
+                    let host_hdr = String.trim (Http.header req "host") in
+                    let is_local h =
+                      let low = String.lowercase_ascii h in
+                      low = ""
+                      || (String.length low >= 9 && String.sub low 0 9 = "127.0.0.1")
+                      || (String.length low >= 9 && String.sub low 0 9 = "localhost")
+                      || (String.length low >= 5 && String.sub low 0 5 = "[::1]")
+                    in
+                    if (xfh <> "" && Http.is_loopback req) || not (is_local host_hdr)
+                    then Some (strip_slash (Mcp_oauth.public_base_url req))
+                    else None
+                in
                 Http.read_body req (fun body ->
-                    Mcp.handle_http_post ?trace_id:req_trace_id mcp_ctx body
+                    Mcp.handle_http_post ?trace_id:req_trace_id ?public_origin
+                      mcp_ctx body
                       (fun (status, resp_opt, extra_hdrs) ->
                         let hdrs = extra_hdrs @ Mcp_oauth.cors_headers in
                         match resp_opt with

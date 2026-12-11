@@ -199,6 +199,135 @@ let ensure_target_page ~now (doc : Doc.t) (spec : string) :
               let doc', p = Ops.ensure_page ~now doc raw in
               Ok (doc', p))
 
+let parent_id_of_block (doc : Doc.t) (bid : Doc.block_id) : string option =
+  match Doc.find_parent doc bid with
+  | Some (Doc.Block_parent pbid) -> Some pbid
+  | Some (Doc.Page_root _) | None -> None
+
+let parent_key_of_block (doc : Doc.t) (bid : Doc.block_id) : string =
+  match Doc.find_parent doc bid with
+  | Some (Doc.Block_parent pbid) -> "b:" ^ pbid
+  | Some (Doc.Page_root pid) -> "p:" ^ pid
+  | None -> "none"
+
+(* Deterministic revision hash for optimistic concurrency (#10).
+   Covers: content, archived, snoozed_until, and parent_id. *)
+let block_revision (doc : Doc.t) (blk : Doc.block) : string =
+  let snooze_s =
+    match blk.snoozed_until with
+    | Some f -> Printf.sprintf "%.0f" f
+    | None -> ""
+  in
+  let payload =
+    Printf.sprintf "%s\000%s\000%b\000%s"
+      (parent_key_of_block doc blk.id)
+      blk.content blk.archived snooze_s
+  in
+  let hex = Digest.to_hex (Digest.string payload) in
+  "rev_" ^ String.sub hex 0 12
+
+let url_encode_component (s : string) : string =
+  let buf = Buffer.create (String.length s * 3 / 2) in
+  String.iter
+    (fun c ->
+      match c with
+      | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '-' | '_' | '.' | '~' ->
+          Buffer.add_char buf c
+      | _ -> Buffer.add_string buf (Printf.sprintf "%%%02X" (Char.code c)))
+    s;
+  Buffer.contents buf
+
+let make_page_url (origin_opt : string option) (page_id : string) : Yojson.Safe.t =
+  match origin_opt with
+  | Some base when base <> "" && page_id <> "" ->
+      `String (base ^ "/?page=" ^ url_encode_component page_id)
+  | _ -> `Null
+
+let make_block_url (origin_opt : string option) ~(page_id : string)
+    ~(block_id : string) : Yojson.Safe.t =
+  match origin_opt with
+  | Some base when base <> "" && block_id <> "" ->
+      let qs =
+        if page_id <> "" then
+          "page=" ^ url_encode_component page_id ^ "&block="
+          ^ url_encode_component block_id
+        else "block=" ^ url_encode_component block_id
+      in
+      `String (base ^ "/?" ^ qs)
+  | _ -> `Null
+
+let make_edits_url (origin_opt : string option) : Yojson.Safe.t =
+  match origin_opt with
+  | Some base when base <> "" -> `String (base ^ "/?panel=ai-edits")
+  | _ -> `Null
+
+let receipt_url_fields ~(public_origin : string option) ~(page_id : string)
+    ?(block_id : string option) ?(root_ids : string list option) () :
+    (string * Yojson.Safe.t) list =
+  let configured =
+    match public_origin with Some s when s <> "" -> true | _ -> false
+  in
+  let base_fields =
+    [
+      ("urls_configured", `Bool configured);
+      ("page_url", make_page_url public_origin page_id);
+      ("edits_url", make_edits_url public_origin);
+    ]
+  in
+  let with_block =
+    match block_id with
+    | Some bid ->
+        base_fields
+        @ [ ("block_url", make_block_url public_origin ~page_id ~block_id:bid) ]
+    | None -> base_fields
+  in
+  match root_ids with
+  | None -> with_block
+  | Some rids ->
+      let root_urls =
+        List.map
+          (fun rid ->
+            `Assoc
+              [
+                ("block_id", `String rid);
+                ("url", make_block_url public_origin ~page_id ~block_id:rid);
+              ])
+          rids
+      in
+      with_block
+      @ [
+          ("root_block_ids", `List (List.map (fun s -> `String s) rids));
+          ("root_urls", `List root_urls);
+        ]
+
+let base64url_encode (s : string) : string =
+  let open Js_of_ocaml in
+  let buf_ctor = Js.Unsafe.get Js.Unsafe.global (Js.string "Buffer") in
+  let b =
+    Js.Unsafe.meth_call buf_ctor "from"
+      [| Js.Unsafe.inject (Js.string s); Js.Unsafe.inject (Js.string "utf8") |]
+  in
+  Js.to_string
+    (Js.Unsafe.meth_call b "toString" [| Js.Unsafe.inject (Js.string "base64url") |])
+
+let base64url_decode (s : string) : string option =
+  let open Js_of_ocaml in
+  try
+    let buf_ctor = Js.Unsafe.get Js.Unsafe.global (Js.string "Buffer") in
+    let b =
+      Js.Unsafe.meth_call buf_ctor "from"
+        [|
+          Js.Unsafe.inject (Js.string s);
+          Js.Unsafe.inject (Js.string "base64url");
+        |]
+    in
+    let decoded =
+      Js.to_string
+        (Js.Unsafe.meth_call b "toString" [| Js.Unsafe.inject (Js.string "utf8") |])
+    in
+    if decoded = "" then None else Some decoded
+  with _ -> None
+
 (* Collect H1/H2 (up to max_level) outline headings on a page with block_ids and
    counts of open todos beneath each heading. *)
 let rec count_open_todos_in_subtree ~now (doc : Doc.t) bid =
@@ -244,6 +373,7 @@ let collect_headings_json ~now ?(max_level = 2) (doc : Doc.t) (page : Doc.page)
                     ("path", `String (String.concat " > " (List.rev (label :: path))));
                     ("open_todos", `Int open_todos);
                     ("child_count", `Int (List.length blk.children));
+                    ("revision", `String (block_revision doc blk));
                   ]
                 :: !acc;
               label :: path)
@@ -254,52 +384,402 @@ let collect_headings_json ~now ?(max_level = 2) (doc : Doc.t) (page : Doc.page)
   List.iter (walk 0 []) page.children;
   List.rev !acc
 
-let render_outline_tree ~now (doc : Doc.t) ~(include_archived : bool)
-    ~(max_depth : int) ~(max_blocks : int) (root_ids : Doc.block_id list) :
-    string * int * bool =
-  let buf = Buffer.create 1024 in
+(* Depth-limited structural container overview (#5): includes H1/H2/H3 headings,
+   ordinary non-heading parent blocks, and TODO containers with children while
+   allowing leaf non-heading tasks/notes to be suppressed. *)
+let collect_containers_json ~now ~(max_depth : int) ~(suppress_leaves : bool)
+    ~(max_nodes : int) (doc : Doc.t) (page : Doc.page) :
+    Yojson.Safe.t list * bool =
+  let acc = ref [] in
   let count = ref 0 in
   let truncated = ref false in
-  let rec walk depth bid =
-    if !count >= max_blocks then truncated := true
+  let visible_children (blk : Doc.block) =
+    List.filter
+      (fun cid ->
+        match Doc.get_block doc cid with
+        | Some cb -> not cb.archived
+        | None -> false)
+      blk.children
+  in
+  let rec walk depth path parent_id bid =
+    if !count >= max_nodes then truncated := true
     else
       match Doc.get_block doc bid with
       | None -> ()
       | Some blk ->
-          if blk.archived && not include_archived then ()
-          else (
-            incr count;
-            for _ = 1 to depth do
-              Buffer.add_string buf "  "
-            done;
-            Buffer.add_string buf "- [";
-            Buffer.add_string buf blk.id;
-            Buffer.add_string buf "] ";
-            Buffer.add_string buf blk.content;
-            let flags = ref [] in
-            if blk.archived then flags := "archived" :: !flags;
-            if Doc.is_block_snoozed ~now_ms:now blk then
-              flags := "snoozed" :: !flags;
-            if blk.pomo_done > 0 then
-              flags :=
-                Printf.sprintf "pomo_done:%d" blk.pomo_done :: !flags;
-            if !flags <> [] then (
-              Buffer.add_string buf "  {";
-              Buffer.add_string buf (String.concat ", " (List.rev !flags));
-              Buffer.add_char buf '}');
-            Buffer.add_char buf '\n';
-            if depth < max_depth then
-              List.iter (walk (depth + 1)) blk.children
-            else if blk.children <> [] then (
-              for _ = 1 to depth + 1 do
-                Buffer.add_string buf "  "
-              done;
-              Buffer.add_string buf
-                (Printf.sprintf "... (%d nested child blocks)\n"
-                   (List.length blk.children))))
+          if blk.archived then ()
+          else
+            let meta = Syntax.parse_block_meta blk.content in
+            let vis_kids = visible_children blk in
+            let child_count = List.length vis_kids in
+            let has_children = child_count > 0 in
+            let is_heading = meta.heading >= 1 && meta.heading <= 3 in
+            let is_todo = Option.is_some meta.todo in
+            let include_node =
+              is_heading || has_children || not suppress_leaves
+            in
+            let label = String.trim (Syntax.plain_label blk.content) in
+            let next_path = if label <> "" then label :: path else path in
+            if include_node then (
+              incr count;
+              let kind =
+                if meta.heading = 1 then "h1"
+                else if meta.heading = 2 then "h2"
+                else if meta.heading = 3 then "h3"
+                else if is_todo && has_children then "todo_container"
+                else if has_children then "parent"
+                else "leaf"
+              in
+              let open_todos =
+                List.fold_left
+                  (fun n cid -> n + count_open_todos_in_subtree ~now doc cid)
+                  0 blk.children
+              in
+              let full_path =
+                String.concat " > " (List.rev next_path)
+              in
+              acc :=
+                `Assoc
+                  [
+                    ("block_id", `String blk.id);
+                    ("kind", `String kind);
+                    ("level", `Int meta.heading);
+                    ("depth", `Int depth);
+                    ( "parent_id",
+                      match parent_id with
+                      | Some p -> `String p
+                      | None -> `Null );
+                    ("label", `String label);
+                    ("content", `String blk.content);
+                    ("path", `String full_path);
+                    ("child_count", `Int child_count);
+                    ("open_todos", `Int open_todos);
+                    ("revision", `String (block_revision doc blk));
+                  ]
+                :: !acc);
+            if depth < max_depth && has_children then
+              List.iter (walk (depth + 1) next_path (Some blk.id)) vis_kids
   in
-  List.iter (walk 0) root_ids;
-  (Buffer.contents buf, !count, !truncated)
+  List.iter (walk 0 [] None) page.children;
+  (List.rev !acc, !truncated)
+
+(* Unified pre-order traversal, cursor pagination (#2), and structured
+   outline/tree/flat formatting (#3) for get_page and get_block. *)
+type trav_node = {
+  t_block : Doc.block;
+  t_parent_id : string option;
+  t_position : int;
+  t_depth : int;
+  t_visible_child_ids : Doc.block_id list;
+  t_depth_omitted : bool;
+}
+
+let collect_preorder_nodes (doc : Doc.t) ~(include_archived : bool)
+    ~(max_depth : int) ~(root_parent_id : string option)
+    (root_ids : Doc.block_id list) : trav_node array =
+  let acc = ref [] in
+  let seen = Hashtbl.create 64 in
+  let visible_children ids =
+    List.filter
+      (fun cid ->
+        match Doc.get_block doc cid with
+        | Some b -> include_archived || not b.archived
+        | None -> false)
+      ids
+  in
+  let rec walk depth parent_id siblings =
+    List.iteri
+      (fun pos bid ->
+        if not (Hashtbl.mem seen bid) then
+          match Doc.get_block doc bid with
+          | None -> ()
+          | Some blk ->
+              if blk.archived && not include_archived then ()
+              else (
+                Hashtbl.add seen bid ();
+                let vis_kids = visible_children blk.children in
+                let depth_omitted = depth >= max_depth && vis_kids <> [] in
+                acc :=
+                  {
+                    t_block = blk;
+                    t_parent_id = parent_id;
+                    t_position = pos;
+                    t_depth = depth;
+                    t_visible_child_ids = vis_kids;
+                    t_depth_omitted = depth_omitted;
+                  }
+                  :: !acc;
+                if depth < max_depth then
+                  walk (depth + 1) (Some blk.id) vis_kids))
+      siblings
+  in
+  walk 0 root_parent_id (visible_children root_ids);
+  Array.of_list (List.rev !acc)
+
+let scope_signature (nodes : trav_node array) : string =
+  let buf = Buffer.create (Array.length nodes * 12) in
+  Array.iter
+    (fun n ->
+      Buffer.add_string buf n.t_block.id;
+      Buffer.add_char buf ',')
+    nodes;
+  String.sub (Digest.to_hex (Digest.string (Buffer.contents buf))) 0 10
+
+let encode_cursor ~scope_key ~max_depth ~include_archived ~last_bid ~offset
+    ~sig_ : string =
+  let raw =
+    Printf.sprintf "v1|%s|%d|%d|%s|%d|%s" scope_key max_depth
+      (if include_archived then 1 else 0)
+      last_bid offset sig_
+  in
+  base64url_encode raw
+
+type decoded_cursor = {
+  c_scope : string;
+  c_max_depth : int;
+  c_include_archived : bool;
+  c_last_bid : string;
+  c_offset : int;
+  c_sig : string;
+}
+
+let decode_cursor (tok : string) : decoded_cursor option =
+  match base64url_decode (String.trim tok) with
+  | None -> None
+  | Some raw -> (
+      match String.split_on_char '|' raw with
+      | [ "v1"; c_scope; d_s; a_s; c_last_bid; off_s; c_sig ] -> (
+          try
+            Some
+              {
+                c_scope;
+                c_max_depth = int_of_string d_s;
+                c_include_archived = a_s = "1";
+                c_last_bid;
+                c_offset = int_of_string off_s;
+                c_sig;
+              }
+          with _ -> None)
+      | _ -> None)
+
+type paginated_slice = {
+  slice : trav_node list;
+  returned_count : int;
+  total_in_scope : int;
+  truncated : bool;
+  depth_limited : bool;
+  next_cursor : string option;
+  doc_changed_since_cursor : bool;
+}
+
+let paginate_nodes ~(scope_key : string) ~(max_depth : int)
+    ~(include_archived : bool) ~(max_blocks : int) ~(cursor : string option)
+    (nodes : trav_node array) : (paginated_slice, string * string) result =
+  let total = Array.length nodes in
+  let cur_sig = scope_signature nodes in
+  let start_res =
+    match cursor with
+    | None -> Ok (0, false)
+    | Some c_raw when String.trim c_raw = "" -> Ok (0, false)
+    | Some c_raw -> (
+        match decode_cursor c_raw with
+        | None ->
+            Error ("invalid_cursor", "Malformed continuation cursor; restart without cursor.")
+        | Some c ->
+            if
+              c.c_scope <> scope_key || c.c_max_depth <> max_depth
+              || c.c_include_archived <> include_archived
+            then
+              Error
+                ( "invalid_cursor",
+                  "Cursor does not match this request's scope, max_depth, or include_archived parameters."
+                )
+            else if
+              c.c_sig = cur_sig && c.c_offset > 0 && c.c_offset <= total
+              && nodes.(c.c_offset - 1).t_block.id = c.c_last_bid
+            then Ok (c.c_offset, false)
+            else
+              (* Document changed between reads: find anchor block in current scope *)
+              let found = ref None in
+              for i = 0 to total - 1 do
+                if !found = None && nodes.(i).t_block.id = c.c_last_bid then
+                  found := Some i
+              done;
+              match !found with
+              | Some idx -> Ok (idx + 1, true)
+              | None ->
+                  Error
+                    ( "stale_cursor",
+                      Printf.sprintf
+                        "Cursor anchor block %s is no longer present in this scope (deleted or moved). Restart without cursor."
+                        c.c_last_bid ))
+  in
+  match start_res with
+  | Error e -> Error e
+  | Ok (start_idx, doc_changed) ->
+      let start_idx = max 0 (min total start_idx) in
+      let stop_idx = min total (start_idx + max_blocks) in
+      let slice_rev = ref [] in
+      for i = start_idx to stop_idx - 1 do
+        slice_rev := nodes.(i) :: !slice_rev
+      done;
+      let slice = List.rev !slice_rev in
+      let returned_count = List.length slice in
+      let truncated = stop_idx < total in
+      let depth_limited = List.exists (fun n -> n.t_depth_omitted) slice in
+      let next_cursor =
+        if truncated && returned_count > 0 then
+          let last_node = nodes.(stop_idx - 1) in
+          Some
+            (encode_cursor ~scope_key ~max_depth ~include_archived
+               ~last_bid:last_node.t_block.id ~offset:stop_idx ~sig_:cur_sig)
+        else None
+      in
+      Ok
+        {
+          slice;
+          returned_count;
+          total_in_scope = total;
+          truncated;
+          depth_limited;
+          next_cursor;
+          doc_changed_since_cursor = doc_changed;
+        }
+
+let render_slice_outline ~now (doc : Doc.t) (slice : trav_node list) : string =
+  let buf = Buffer.create 1024 in
+  List.iter
+    (fun n ->
+      let blk = n.t_block in
+      for _ = 1 to n.t_depth do
+        Buffer.add_string buf "  "
+      done;
+      Buffer.add_string buf "- [";
+      Buffer.add_string buf blk.id;
+      Buffer.add_string buf "] ";
+      Buffer.add_string buf blk.content;
+      let flags = ref [] in
+      if blk.archived then flags := "archived" :: !flags;
+      if Doc.is_block_snoozed ~now_ms:now blk then flags := "snoozed" :: !flags;
+      if blk.pomo_done > 0 then
+        flags := Printf.sprintf "pomo_done:%d" blk.pomo_done :: !flags;
+      if !flags <> [] then (
+        Buffer.add_string buf "  {";
+        Buffer.add_string buf (String.concat ", " (List.rev !flags));
+        Buffer.add_char buf '}');
+      Buffer.add_char buf '\n';
+      if n.t_depth_omitted then (
+        for _ = 1 to n.t_depth + 1 do
+          Buffer.add_string buf "  "
+        done;
+        Buffer.add_string buf
+          (Printf.sprintf "... (%d nested child blocks omitted by max_depth)\n"
+             (List.length n.t_visible_child_ids))))
+    slice;
+  ignore doc;
+  Buffer.contents buf
+
+let render_slice_flat ~now (doc : Doc.t) (slice : trav_node list) :
+    Yojson.Safe.t =
+  let in_slice = Hashtbl.create (max 16 (List.length slice)) in
+  List.iter (fun n -> Hashtbl.replace in_slice n.t_block.id ()) slice;
+  `List
+    (List.map
+       (fun n ->
+         let blk = n.t_block in
+         let child_count = List.length n.t_visible_child_ids in
+         let children_truncated =
+           (not n.t_depth_omitted)
+           && List.exists
+                (fun cid -> not (Hashtbl.mem in_slice cid))
+                n.t_visible_child_ids
+         in
+         `Assoc
+           [
+             ("block_id", `String blk.id);
+             ( "parent_id",
+               match n.t_parent_id with Some p -> `String p | None -> `Null );
+             ("position", `Int n.t_position);
+             ("depth", `Int n.t_depth);
+             ("content", `String blk.content);
+             ( "todo_status",
+               match todo_status_of_content blk.content with
+               | Some s -> `String s
+               | None -> `Null );
+             ("archived", `Bool blk.archived);
+             ("snoozed", `Bool (Doc.is_block_snoozed ~now_ms:now blk));
+             ("pomo_done", `Int blk.pomo_done);
+             ("revision", `String (block_revision doc blk));
+             ("child_count", `Int child_count);
+             ("children_omitted", `Bool n.t_depth_omitted);
+             ("children_truncated", `Bool children_truncated);
+           ])
+       slice)
+
+let render_slice_tree ~now (doc : Doc.t) (slice : trav_node list) :
+    Yojson.Safe.t =
+  let in_slice = Hashtbl.create (max 16 (List.length slice)) in
+  let by_parent : (string, trav_node list) Hashtbl.t = Hashtbl.create 32 in
+  List.iter (fun n -> Hashtbl.replace in_slice n.t_block.id ()) slice;
+  let roots = ref [] in
+  List.iter
+    (fun n ->
+      match n.t_parent_id with
+      | Some pid when Hashtbl.mem in_slice pid ->
+          let prev = Option.value (Hashtbl.find_opt by_parent pid) ~default:[] in
+          Hashtbl.replace by_parent pid (n :: prev)
+      | _ -> roots := n :: !roots)
+    slice;
+  let rec build_node n =
+    let blk = n.t_block in
+    let child_count = List.length n.t_visible_child_ids in
+    let kids =
+      Option.value (Hashtbl.find_opt by_parent blk.id) ~default:[] |> List.rev
+    in
+    let children_truncated =
+      (not n.t_depth_omitted)
+      && List.exists
+           (fun cid -> not (Hashtbl.mem in_slice cid))
+           n.t_visible_child_ids
+    in
+    `Assoc
+      [
+        ("block_id", `String blk.id);
+        ( "parent_id",
+          match n.t_parent_id with Some p -> `String p | None -> `Null );
+        ("position", `Int n.t_position);
+        ("depth", `Int n.t_depth);
+        ("content", `String blk.content);
+        ( "todo_status",
+          match todo_status_of_content blk.content with
+          | Some s -> `String s
+          | None -> `Null );
+        ("archived", `Bool blk.archived);
+        ("snoozed", `Bool (Doc.is_block_snoozed ~now_ms:now blk));
+        ("pomo_done", `Int blk.pomo_done);
+        ("revision", `String (block_revision doc blk));
+        ("child_count", `Int child_count);
+        ("children_omitted", `Bool n.t_depth_omitted);
+        ("children_truncated", `Bool children_truncated);
+        ("children", `List (List.map build_node kids));
+      ]
+  in
+  `List (List.map build_node (List.rev !roots))
+
+let render_outline_tree ~now (doc : Doc.t) ~(include_archived : bool)
+    ~(max_depth : int) ~(max_blocks : int) (root_ids : Doc.block_id list) :
+    string * int * bool =
+  let nodes =
+    collect_preorder_nodes doc ~include_archived ~max_depth
+      ~root_parent_id:None root_ids
+  in
+  match
+    paginate_nodes ~scope_key:"inline" ~max_depth ~include_archived ~max_blocks
+      ~cursor:None nodes
+  with
+  | Ok p ->
+      (render_slice_outline ~now doc p.slice, p.returned_count, p.truncated)
+  | Error _ -> ("", 0, false)
 
 (* ---------- Dynamic live guide resource ---------- *)
 
@@ -379,8 +859,31 @@ let tools_list_json : Yojson.Safe.t =
     [
       tool_def ~name:"get_workspace_overview"
         ~description:
-          "Start here when orienting yourself or deciding where to place a new todo. Returns today's date, the full H1/H2 category hierarchy (with block_ids and open todo counts) of Long-Term Todos, pinned pages, recent daily pages, and search index status."
-        ~properties:[] ();
+          "Start here when orienting yourself or deciding where to place a new todo. Returns today's date, Long-Term Todos H1/H2 categories, pinned pages, recent daily pages, and search index status. Set include_containers=true for a depth-limited structural overview including H3s, non-heading parents, and project TODO containers with children."
+        ~properties:
+          [
+            ( "include_containers",
+              prop_bool
+                "If true, include a depth-limited containers list covering H1/H2/H3 headings, non-heading parents, and TODO containers with children (default: false)."
+            );
+            ( "page",
+              prop_str
+                "Optional page for containers overview (default: \"long-term-todos\")."
+            );
+            ( "max_depth",
+              prop_int
+                "Max container traversal depth when include_containers=true (1-8, default: 3)."
+            );
+            ( "suppress_leaves",
+              prop_bool
+                "When include_containers=true, omit non-heading leaf blocks with no children (default: true)."
+            );
+            ( "max_nodes",
+              prop_int
+                "Max container nodes to return when include_containers=true (1-500, default: 200)."
+            );
+          ]
+        ();
       tool_def ~name:"search"
         ~description:
           "Hybrid semantic (local vector embeddings) + keyword (BM25) search across all blocks in cocyrus. Each block is indexed with its page title and ancestor breadcrumb context. Use this for conceptual lookups, finding related todos/notes, or checking for duplicates before adding a task."
@@ -435,7 +938,7 @@ let tools_list_json : Yojson.Safe.t =
         ();
       tool_def ~name:"get_page"
         ~description:
-          "Read a page as an indented outline with block_ids. Accepts page_id, exact/unique title, \"today\", \"yesterday\", \"long-term-todos\", or \"YYYY-MM-DD\". Set headings_only=true to quickly inspect H1/H2 sections."
+          "Read a page as a compact indented outline (default), structured JSON tree (format=\"tree\"), or pre-order flat array (format=\"flat\"). Supports pagination via max_blocks + cursor; resumes cleanly after anchor block (returns stale_cursor if anchor is removed). Set headings_only=true to inspect H1-H3 headings."
         ~properties:
           [
             ( "page",
@@ -446,21 +949,37 @@ let tools_list_json : Yojson.Safe.t =
               prop_bool
                 "If true, return only H1/H2/H3 headings with block_ids and open todo counts (default: false)."
             );
+            ( "format",
+              prop_enum [ "outline"; "tree"; "flat" ]
+                "Output format: \"outline\" (compact indented text, default), \"tree\" (nested JSON objects), or \"flat\" (pre-order JSON array with parent_id & position)."
+            );
             ( "include_archived",
               prop_bool "Include archived blocks (default: false)." );
             ("max_depth", prop_int "Max nesting depth (default: 8).");
-            ("max_blocks", prop_int "Max blocks to include (default: 250).");
+            ("max_blocks", prop_int "Max blocks per page (1-1000, default: 250).");
+            ( "cursor",
+              prop_str
+                "Continuation cursor returned as next_cursor from a previous truncated call."
+            );
           ]
         ~required:[ "page" ] ();
       tool_def ~name:"get_block"
         ~description:
-          "Read a specific block's full subtree, ancestor breadcrumb path, metadata (timestamps, pomo count, archived/snoozed), and references/backlinks."
+          "Read a specific block's subtree, revision hash, breadcrumb path, metadata, and references. Supports format=\"outline\"|\"tree\"|\"flat\" and pagination via max_blocks + cursor."
         ~properties:
           [
             ("block_id", prop_str "Target block ID.");
+            ( "format",
+              prop_enum [ "outline"; "tree"; "flat" ]
+                "Output format: \"outline\" (default), \"tree\", or \"flat\"." );
             ( "include_archived",
               prop_bool "Include archived child blocks (default: false)." );
             ("max_depth", prop_int "Max child depth (default: 6).");
+            ("max_blocks", prop_int "Max blocks per page (1-1000, default: 200).");
+            ( "cursor",
+              prop_str
+                "Continuation cursor returned as next_cursor from a previous truncated call."
+            );
           ]
         ~required:[ "block_id" ] ();
       tool_def ~name:"create_blocks"
@@ -505,10 +1024,14 @@ let tools_list_json : Yojson.Safe.t =
         ();
       tool_def ~name:"update_block"
         ~description:
-          "Update an existing block's content, task status, tags, Pomodoro minutes, snooze date, or archived state. Prefer structured fields (todo_status, add_tags, remove_tags, archived) to preserve existing links/tags/pomos."
+          "Update an existing block's content, task status, tags, Pomodoro minutes, snooze date, or archived state. Pass expected_revision (from reads; covers content, archived, snoozed_until, parent_id) to fail safely with revision_conflict if the user edited the block mid-task."
         ~properties:
           [
             ("block_id", prop_str "Target block ID.");
+            ( "expected_revision",
+              prop_str
+                "Optional optimistic-concurrency revision hash from a prior read (covers content, archived, snoozed_until, parent_id)."
+            );
             ("content", prop_str "Optional full replacement text for the block.");
             ( "todo_status",
               prop_enum [ "TODO"; "DOING"; "DONE"; "none" ]
@@ -535,7 +1058,7 @@ let tools_list_json : Yojson.Safe.t =
         ~required:[ "block_id" ] ();
       tool_def ~name:"move_block"
         ~description:
-          "Move a block (and its entire subtree) to a new location (inside, before, or after target_block_id — works across pages)."
+          "Move a block (and its entire subtree) to a new location (inside, before, or after target_block_id — works across pages). Supports optional expected_revision."
         ~properties:
           [
             ("source_block_id", prop_str "Block ID to move.");
@@ -543,6 +1066,10 @@ let tools_list_json : Yojson.Safe.t =
             ( "placement",
               prop_enum [ "inside"; "before"; "after" ]
                 "Where relative to target_block_id (default: \"inside\")." );
+            ( "expected_revision",
+              prop_str
+                "Optional optimistic-concurrency revision hash for source_block_id."
+            );
             ( "reason",
               prop_str
                 "Short human-readable explanation shown in the user's Recent AI Edits panel."
@@ -551,10 +1078,14 @@ let tools_list_json : Yojson.Safe.t =
         ~required:[ "source_block_id"; "target_block_id" ] ();
       tool_def ~name:"archive_block"
         ~description:
-          "Archive a block (default, non-destructive — moves it into the collapsed Archived drawer). Set permanent=true ONLY if the user explicitly asked to permanently delete it."
+          "Archive a block (default, non-destructive — moves it into the collapsed Archived drawer). Set permanent=true ONLY if the user explicitly asked to permanently delete it. Supports optional expected_revision."
         ~properties:
           [
             ("block_id", prop_str "Block ID to archive or delete.");
+            ( "expected_revision",
+              prop_str
+                "Optional optimistic-concurrency revision hash for block_id."
+            );
             ( "permanent",
               prop_bool
                 "If true, permanently delete the block and its subtree (default: false — archives instead)."
@@ -766,8 +1297,55 @@ let tool_err (msg : string) : Yojson.Safe.t =
       ("isError", `Bool true);
     ]
 
-let call_tool ?(tm = make_timing ()) (ctx : ctx) ~(name : string)
-    ~(args : Yojson.Safe.t) (cb : Yojson.Safe.t -> unit) : unit =
+let tool_err_json (json : Yojson.Safe.t) : Yojson.Safe.t =
+  `Assoc
+    [
+      ( "content",
+        `List
+          [
+            `Assoc
+              [
+                ("type", `String "text");
+                ("text", `String (Yojson.Safe.to_string json));
+              ];
+          ] );
+      ("isError", `Bool true);
+    ]
+
+let check_expected_revision (doc : Doc.t) (args : Yojson.Safe.t) (blk : Doc.block)
+    : (unit, Yojson.Safe.t) result =
+  match get_str_opt args "expected_revision" with
+  | None -> Ok ()
+  | Some raw when String.trim raw = "" -> Ok ()
+  | Some expected ->
+      let expected = String.trim expected in
+      let current = block_revision doc blk in
+      if expected = current then Ok ()
+      else
+        Error
+          (tool_err_json
+             (`Assoc
+               [
+                 ("ok", `Bool false);
+                 ("error", `String "revision_conflict");
+                 ( "message",
+                   `String
+                     "Block changed since expected_revision was read. Inspect current state and retry."
+                 );
+                 ("block_id", `String blk.id);
+                 ("expected_revision", `String expected);
+                 ("current_revision", `String current);
+                 ("current_content", `String blk.content);
+                 ("current_archived", `Bool blk.archived);
+                 ( "current_parent_id",
+                   match parent_id_of_block doc blk.id with
+                   | Some p -> `String p
+                   | None -> `Null );
+               ]))
+
+let call_tool ?(tm = make_timing ()) ?public_origin
+    (ctx : ctx) ~(name : string) ~(args : Yojson.Safe.t)
+    (cb : Yojson.Safe.t -> unit) : unit =
   tm.tool_name <- name;
   (match get_bool_opt args "include_timing" with
   | Some b -> tm.include_timing <- b
@@ -842,19 +1420,50 @@ let call_tool ?(tm = make_timing ()) (ctx : ctx) ~(name : string)
             List.length
               (Query.eval ~now_ms:now doc ~context_date:today ~self_block_id:"" q)
       in
+      let include_containers =
+        Option.value (get_bool_opt args "include_containers") ~default:false
+      in
+      let containers_fields =
+        if not include_containers then []
+        else
+          let target_spec = get_str args "page" "long-term-todos" in
+          let max_depth =
+            max 1 (min 8 (Option.value (get_int_opt args "max_depth") ~default:3))
+          in
+          let suppress_leaves =
+            Option.value (get_bool_opt args "suppress_leaves") ~default:true
+          in
+          let max_nodes =
+            max 1 (min 500 (Option.value (get_int_opt args "max_nodes") ~default:200))
+          in
+          match resolve_page doc target_spec with
+          | None -> [ ("containers", `Null); ("containers_truncated", `Bool false) ]
+          | Some p ->
+              let nodes, trunc =
+                collect_containers_json ~now ~max_depth ~suppress_leaves
+                  ~max_nodes doc p
+              in
+              [
+                ("containers_page_id", `String p.id);
+                ("containers_page_title", `String p.title);
+                ("containers_truncated", `Bool trunc);
+                ("containers", `List nodes);
+              ]
+      in
       cb
         (tool_ok
            (`Assoc
-             [
-               ("today", `String today_iso);
-               ("today_open_tasks_count", `Int today_tasks_count);
-               ("total_pages", `Int (Doc.StringMap.cardinal doc.pages));
-               ("total_blocks", `Int (Doc.StringMap.cardinal doc.blocks));
-               ("long_term_todos", backlog_json);
-               ("pinned_pages", `List pinned_json);
-               ("recent_daily_pages", `List recent_daily);
-               ("search_index", Search_index.status_json ctx.search_index);
-             ]))
+             ([
+                ("today", `String today_iso);
+                ("today_open_tasks_count", `Int today_tasks_count);
+                ("total_pages", `Int (Doc.StringMap.cardinal doc.pages));
+                ("total_blocks", `Int (Doc.StringMap.cardinal doc.blocks));
+                ("long_term_todos", backlog_json);
+                ("pinned_pages", `List pinned_json);
+                ("recent_daily_pages", `List recent_daily);
+                ("search_index", Search_index.status_json ctx.search_index);
+              ]
+             @ containers_fields)))
   | "search" ->
       let query = String.trim (get_str args "query" "") in
       if query = "" then cb (tool_err "Missing required parameter: query")
@@ -910,10 +1519,21 @@ let call_tool ?(tm = make_timing ()) (ctx : ctx) ~(name : string)
                                   in
                                   take 5 [] cs
                             in
+                            let rev_opt =
+                              match Doc.get_block doc bid with
+                              | Some b -> Some (block_revision doc b)
+                              | None -> None
+                            in
                             match item with
                             | `Assoc fs ->
+                                let rev_field =
+                                  match rev_opt with
+                                  | Some r -> [ ("revision", `String r) ]
+                                  | None -> []
+                                in
                                 `Assoc
                                   (fs
+                                  @ rev_field
                                   @ [ ("childPreviews", `List child_previews) ])
                             | other -> other)
                           xs
@@ -966,6 +1586,7 @@ let call_tool ?(tm = make_timing ()) (ctx : ctx) ~(name : string)
                         | None -> `Null );
                       ("pomo_done", `Int r.block.pomo_done);
                       ("child_count", `Int (List.length r.block.children));
+                      ("revision", `String (block_revision doc r.block));
                     ])
                 slice
             in
@@ -1055,22 +1676,57 @@ let call_tool ?(tm = make_timing ()) (ctx : ctx) ~(name : string)
               let max_blocks =
                 max 1 (min 1000 (Option.value (get_int_opt args "max_blocks") ~default:250))
               in
-              let outline, shown, truncated =
-                render_outline_tree ~now doc ~include_archived ~max_depth
-                  ~max_blocks page.children
+              let format = get_str args "format" "outline" in
+              let cursor = get_str_opt args "cursor" in
+              let nodes =
+                collect_preorder_nodes doc ~include_archived ~max_depth
+                  ~root_parent_id:None page.children
               in
-              cb
-                (tool_ok
-                   (`Assoc
-                     [
-                       ("page_id", `String page.id);
-                       ("title", `String page.title);
-                       ("kind", `String (page_kind_str page.kind));
-                       ("pinned", `Bool page.pinned);
-                       ("blocks_shown", `Int shown);
-                       ("truncated", `Bool truncated);
-                       ("outline", `String outline);
-                     ])))
+              match
+                paginate_nodes ~scope_key:("page:" ^ page.id) ~max_depth
+                  ~include_archived ~max_blocks ~cursor nodes
+              with
+              | Error (code, msg) ->
+                  cb
+                    (tool_err_json
+                       (`Assoc
+                         [
+                           ("ok", `Bool false);
+                           ("error", `String code);
+                           ("message", `String msg);
+                         ]))
+              | Ok pg ->
+                  let payload_field =
+                    match format with
+                    | "tree" -> ("tree", render_slice_tree ~now doc pg.slice)
+                    | "flat" -> ("blocks", render_slice_flat ~now doc pg.slice)
+                    | _ ->
+                        ("outline", `String (render_slice_outline ~now doc pg.slice))
+                  in
+                  cb
+                    (tool_ok
+                       (`Assoc
+                         ([
+                            ("page_id", `String page.id);
+                            ("title", `String page.title);
+                            ("kind", `String (page_kind_str page.kind));
+                            ("pinned", `Bool page.pinned);
+                            ("page_url", make_page_url public_origin page.id);
+                            ("format", `String format);
+                            ("blocks_shown", `Int pg.returned_count);
+                            ("returned_count", `Int pg.returned_count);
+                            ("total_in_scope", `Int pg.total_in_scope);
+                            ("truncated", `Bool pg.truncated);
+                            ("depth_limited", `Bool pg.depth_limited);
+                            ( "next_cursor",
+                              match pg.next_cursor with
+                              | Some c -> `String c
+                              | None -> `Null );
+                          ]
+                         @ (if pg.doc_changed_since_cursor then
+                              [ ("document_changed_since_cursor", `Bool true) ]
+                            else [])
+                         @ [ payload_field ]))))
   | "get_block" -> (
       let bid = String.trim (get_str args "block_id" "") in
       if bid = "" then cb (tool_err "Missing required parameter: block_id")
@@ -1085,50 +1741,95 @@ let call_tool ?(tm = make_timing ()) (ctx : ctx) ~(name : string)
             let max_depth =
               max 0 (min 20 (Option.value (get_int_opt args "max_depth") ~default:6))
             in
-            let subtree, shown, truncated =
-              render_outline_tree ~now doc ~include_archived ~max_depth
-                ~max_blocks:200 [ bid ]
+            let max_blocks =
+              max 1 (min 1000 (Option.value (get_int_opt args "max_blocks") ~default:200))
             in
-            (* Find blocks referencing ((bid)) *)
-            let refs =
-              Doc.blocks_with_link doc ("ref:" ^ bid)
-              |> Doc.StringSet.elements
-              |> List.filter_map (fun rid ->
-                     match Doc.get_block doc rid with
-                     | None -> None
-                     | Some rb ->
-                         let rpid, rptitle, rcrumb =
-                           breadcrumb_of_block doc rid
-                         in
-                         Some
-                           (`Assoc
-                             [
-                               ("block_id", `String rid);
-                               ("page_id", `String rpid);
-                               ("page_title", `String rptitle);
-                               ("breadcrumb", `String rcrumb);
-                               ("content", `String rb.content);
-                             ]))
+            let format = get_str args "format" "outline" in
+            let cursor = get_str_opt args "cursor" in
+            let nodes =
+              collect_preorder_nodes doc ~include_archived ~max_depth
+                ~root_parent_id:(parent_id_of_block doc bid) [ bid ]
             in
-            cb
-              (tool_ok
-                 (`Assoc
-                   [
-                     ("block_id", `String blk.id);
-                     ("page_id", `String pid);
-                     ("page_title", `String ptitle);
-                     ("breadcrumb", `String crumb);
-                     ("content", `String blk.content);
-                     ("archived", `Bool blk.archived);
-                     ("snoozed", `Bool (Doc.is_block_snoozed ~now_ms:now blk));
-                     ("pomo_done", `Int blk.pomo_done);
-                     ("created_at", `Float blk.created_at);
-                     ("updated_at", `Float blk.updated_at);
-                     ("blocks_shown", `Int shown);
-                     ("truncated", `Bool truncated);
-                     ("subtree", `String subtree);
-                     ("references", `List refs);
-                   ])))
+            match
+              paginate_nodes ~scope_key:("block:" ^ bid) ~max_depth
+                ~include_archived ~max_blocks ~cursor nodes
+            with
+            | Error (code, msg) ->
+                cb
+                  (tool_err_json
+                     (`Assoc
+                       [
+                         ("ok", `Bool false);
+                         ("error", `String code);
+                         ("message", `String msg);
+                       ]))
+            | Ok pg ->
+                (* Find blocks referencing ((bid)) *)
+                let refs =
+                  Doc.blocks_with_link doc ("ref:" ^ bid)
+                  |> Doc.StringSet.elements
+                  |> List.filter_map (fun rid ->
+                         match Doc.get_block doc rid with
+                         | None -> None
+                         | Some rb ->
+                             let rpid, rptitle, rcrumb =
+                               breadcrumb_of_block doc rid
+                             in
+                             Some
+                               (`Assoc
+                                 [
+                                   ("block_id", `String rid);
+                                   ("page_id", `String rpid);
+                                   ("page_title", `String rptitle);
+                                   ("breadcrumb", `String rcrumb);
+                                   ("content", `String rb.content);
+                                   ("revision", `String (block_revision doc rb));
+                                 ]))
+                in
+                let payload_field =
+                  match format with
+                  | "tree" -> ("tree", render_slice_tree ~now doc pg.slice)
+                  | "flat" -> ("blocks", render_slice_flat ~now doc pg.slice)
+                  | _ ->
+                      ("subtree", `String (render_slice_outline ~now doc pg.slice))
+                in
+                cb
+                  (tool_ok
+                     (`Assoc
+                       ([
+                          ("block_id", `String blk.id);
+                          ("page_id", `String pid);
+                          ("page_title", `String ptitle);
+                          ("breadcrumb", `String crumb);
+                          ( "parent_id",
+                            match parent_id_of_block doc bid with
+                            | Some p -> `String p
+                            | None -> `Null );
+                          ("content", `String blk.content);
+                          ("revision", `String (block_revision doc blk));
+                          ( "block_url",
+                            make_block_url public_origin ~page_id:pid
+                              ~block_id:blk.id );
+                          ("archived", `Bool blk.archived);
+                          ("snoozed", `Bool (Doc.is_block_snoozed ~now_ms:now blk));
+                          ("pomo_done", `Int blk.pomo_done);
+                          ("created_at", `Float blk.created_at);
+                          ("updated_at", `Float blk.updated_at);
+                          ("format", `String format);
+                          ("blocks_shown", `Int pg.returned_count);
+                          ("returned_count", `Int pg.returned_count);
+                          ("total_in_scope", `Int pg.total_in_scope);
+                          ("truncated", `Bool pg.truncated);
+                          ("depth_limited", `Bool pg.depth_limited);
+                          ( "next_cursor",
+                            match pg.next_cursor with
+                            | Some c -> `String c
+                            | None -> `Null );
+                        ]
+                       @ (if pg.doc_changed_since_cursor then
+                            [ ("document_changed_since_cursor", `Bool true) ]
+                          else [])
+                       @ [ payload_field; ("references", `List refs) ]))))
   | "create_blocks" -> (
       let specs =
         match assoc_opt "blocks" args with
@@ -1245,18 +1946,27 @@ let call_tool ?(tm = make_timing ()) (ctx : ctx) ~(name : string)
                 ~breadcrumb:crumb ~after_content:first_content
                 ~created_block_ids:all_ids ()
             in
+            let first_rev =
+              match Doc.get_block doc4 first_id with
+              | Some b -> block_revision doc4 b
+              | None -> ""
+            in
             cb
               (tool_ok
                  (`Assoc
-                   [
-                     ("ok", `Bool true);
-                     ("edit_id", `String entry.id);
-                     ("page_id", `String pid);
-                     ("page_title", `String ptitle);
-                     ("breadcrumb", `String crumb);
-                     ( "created_block_ids",
-                       `List (List.map (fun s -> `String s) all_ids) );
-                   ])))
+                   ([
+                      ("ok", `Bool true);
+                      ("edit_id", `String entry.id);
+                      ("page_id", `String pid);
+                      ("page_title", `String ptitle);
+                      ("breadcrumb", `String crumb);
+                      ("block_id", `String first_id);
+                      ("revision", `String first_rev);
+                      ( "created_block_ids",
+                        `List (List.map (fun s -> `String s) all_ids) );
+                    ]
+                   @ receipt_url_fields ~public_origin ~page_id:pid
+                       ~block_id:first_id ~root_ids ()))))
   | "update_block" -> (
       let bid = String.trim (get_str args "block_id" "") in
       if bid = "" then cb (tool_err "Missing required parameter: block_id")
@@ -1264,6 +1974,9 @@ let call_tool ?(tm = make_timing ()) (ctx : ctx) ~(name : string)
         match Doc.get_block doc bid with
         | None -> cb (tool_err ("Block not found: " ^ bid))
         | Some orig -> (
+            match check_expected_revision doc args orig with
+            | Error err_json -> cb err_json
+            | Ok () -> (
             let snooze_res =
               match get_str_opt args "snoozed_until" with
               | None -> Ok None
@@ -1324,15 +2037,19 @@ let call_tool ?(tm = make_timing ()) (ctx : ctx) ~(name : string)
                 in
                 tm.mutation_ms <- tm.mutation_ms +. (perf_now_ms () -. t_mut0);
                 if doc3 == doc then
+                  let pid, _, _ = breadcrumb_of_block doc bid in
                   cb
                     (tool_ok
                        (`Assoc
-                         [
-                           ("ok", `Bool true);
-                           ("changed", `Bool false);
-                           ("block_id", `String bid);
-                           ("content", `String orig.content);
-                         ]))
+                         ([
+                            ("ok", `Bool true);
+                            ("changed", `Bool false);
+                            ("block_id", `String bid);
+                            ("content", `String orig.content);
+                            ("revision", `String (block_revision doc orig));
+                          ]
+                         @ receipt_url_fields ~public_origin ~page_id:pid
+                             ~block_id:bid ())))
                 else (
                   commit_tracked ~prev:doc ~next:doc3 ~dirty;
                   let updated =
@@ -1365,17 +2082,20 @@ let call_tool ?(tm = make_timing ()) (ctx : ctx) ~(name : string)
                   cb
                     (tool_ok
                        (`Assoc
-                         [
-                           ("ok", `Bool true);
-                           ("changed", `Bool true);
-                           ("edit_id", `String entry.id);
-                           ("block_id", `String bid);
-                           ("page_id", `String pid);
-                           ("page_title", `String ptitle);
-                           ("breadcrumb", `String crumb);
-                           ("content", `String updated.content);
-                           ("archived", `Bool updated.archived);
-                         ])))))
+                         ([
+                            ("ok", `Bool true);
+                            ("changed", `Bool true);
+                            ("edit_id", `String entry.id);
+                            ("block_id", `String bid);
+                            ("page_id", `String pid);
+                            ("page_title", `String ptitle);
+                            ("breadcrumb", `String crumb);
+                            ("content", `String updated.content);
+                            ("archived", `Bool updated.archived);
+                            ("revision", `String (block_revision doc3 updated));
+                          ]
+                         @ receipt_url_fields ~public_origin ~page_id:pid
+                             ~block_id:bid ())))))))
   | "move_block" -> (
       let src_id = String.trim (get_str args "source_block_id" "") in
       let tgt_id = String.trim (get_str args "target_block_id" "") in
@@ -1385,7 +2105,10 @@ let call_tool ?(tm = make_timing ()) (ctx : ctx) ~(name : string)
         match (Doc.get_block doc src_id, Doc.get_block doc tgt_id) with
         | None, _ -> cb (tool_err ("source_block_id not found: " ^ src_id))
         | _, None -> cb (tool_err ("target_block_id not found: " ^ tgt_id))
-        | Some src_blk, Some _ ->
+        | Some src_blk, Some _ -> (
+            match check_expected_revision doc args src_blk with
+            | Error err_json -> cb err_json
+            | Ok () ->
             let placement =
               match get_str args "placement" "inside" with
               | "before" -> Ops.Before
@@ -1407,6 +2130,9 @@ let call_tool ?(tm = make_timing ()) (ctx : ctx) ~(name : string)
             else (
               commit_tracked ~prev:doc ~next:next_doc ~dirty;
               let pid, ptitle, new_crumb = breadcrumb_of_block next_doc src_id in
+              let moved_blk =
+                Option.value (Doc.get_block next_doc src_id) ~default:src_blk
+              in
               let summary =
                 match get_str_opt args "reason" with
                 | Some r when String.trim r <> "" -> String.trim r
@@ -1425,14 +2151,17 @@ let call_tool ?(tm = make_timing ()) (ctx : ctx) ~(name : string)
               cb
                 (tool_ok
                    (`Assoc
-                     [
-                       ("ok", `Bool true);
-                       ("edit_id", `String entry.id);
-                       ("block_id", `String src_id);
-                       ("page_id", `String pid);
-                       ("page_title", `String ptitle);
-                       ("breadcrumb", `String new_crumb);
-                     ]))))
+                     ([
+                        ("ok", `Bool true);
+                        ("edit_id", `String entry.id);
+                        ("block_id", `String src_id);
+                        ("page_id", `String pid);
+                        ("page_title", `String ptitle);
+                        ("breadcrumb", `String new_crumb);
+                        ("revision", `String (block_revision next_doc moved_blk));
+                      ]
+                     @ receipt_url_fields ~public_origin ~page_id:pid
+                         ~block_id:src_id ()))))))
   | "archive_block" -> (
       let bid = String.trim (get_str args "block_id" "") in
       let permanent =
@@ -1442,7 +2171,10 @@ let call_tool ?(tm = make_timing ()) (ctx : ctx) ~(name : string)
       else
         match Doc.get_block doc bid with
         | None -> cb (tool_err ("Block not found: " ^ bid))
-        | Some orig ->
+        | Some orig -> (
+            match check_expected_revision doc args orig with
+            | Error err_json -> cb err_json
+            | Ok () ->
             let pid, ptitle, crumb = breadcrumb_of_block doc bid in
             if permanent then (
               let t_mut0 = perf_now_ms () in
@@ -1465,12 +2197,14 @@ let call_tool ?(tm = make_timing ()) (ctx : ctx) ~(name : string)
               cb
                 (tool_ok
                    (`Assoc
-                     [
-                       ("ok", `Bool true);
-                       ("deleted", `Bool true);
-                       ("edit_id", `String entry.id);
-                       ("block_id", `String bid);
-                     ])))
+                     ([
+                        ("ok", `Bool true);
+                        ("deleted", `Bool true);
+                        ("edit_id", `String entry.id);
+                        ("block_id", `String bid);
+                        ("page_id", `String pid);
+                      ]
+                     @ receipt_url_fields ~public_origin ~page_id:pid ()))))
             else (
               let t_mut0 = perf_now_ms () in
               let next_doc, dirty =
@@ -1479,6 +2213,9 @@ let call_tool ?(tm = make_timing ()) (ctx : ctx) ~(name : string)
               in
               tm.mutation_ms <- tm.mutation_ms +. (perf_now_ms () -. t_mut0);
               commit_tracked ~prev:doc ~next:next_doc ~dirty;
+              let updated =
+                Option.value (Doc.get_block next_doc bid) ~default:orig
+              in
               let summary =
                 match get_str_opt args "reason" with
                 | Some r when String.trim r <> "" -> String.trim r
@@ -1494,12 +2231,16 @@ let call_tool ?(tm = make_timing ()) (ctx : ctx) ~(name : string)
               cb
                 (tool_ok
                    (`Assoc
-                     [
-                       ("ok", `Bool true);
-                       ("archived", `Bool true);
-                       ("edit_id", `String entry.id);
-                       ("block_id", `String bid);
-                     ]))))
+                     ([
+                        ("ok", `Bool true);
+                        ("archived", `Bool true);
+                        ("edit_id", `String entry.id);
+                        ("block_id", `String bid);
+                        ("page_id", `String pid);
+                        ("revision", `String (block_revision next_doc updated));
+                      ]
+                     @ receipt_url_fields ~public_origin ~page_id:pid
+                         ~block_id:bid ()))))))
   | other -> cb (tool_err ("Unknown tool: " ^ other))
 
 (* ---------- Revert an agent edit (used by UI /api/agent-edits/revert) ---------- *)
@@ -1555,8 +2296,8 @@ let rpc_error id code message =
       ("error", `Assoc [ ("code", `Int code); ("message", `String message) ]);
     ]
 
-let handle_rpc_message ?(tm = make_timing ()) (ctx : ctx) (msg : Yojson.Safe.t)
-    (cb : Yojson.Safe.t option -> unit) : unit =
+let handle_rpc_message ?(tm = make_timing ()) ?public_origin (ctx : ctx)
+    (msg : Yojson.Safe.t) (cb : Yojson.Safe.t option -> unit) : unit =
   let id_opt = assoc_opt "id" msg in
   let method_ = get_str msg "method" "" in
   tm.rpc_method <- method_;
@@ -1615,8 +2356,8 @@ let handle_rpc_message ?(tm = make_timing ()) (ctx : ctx) (msg : Yojson.Safe.t)
           let tool_args =
             Option.value (assoc_opt "arguments" params) ~default:(`Assoc [])
           in
-          call_tool ~tm ctx ~name:tool_name ~args:tool_args (fun res ->
-              cb (Some (rpc_result id res)))
+          call_tool ~tm ?public_origin ctx ~name:tool_name ~args:tool_args
+            (fun res -> cb (Some (rpc_result id res)))
       | "resources/list" ->
           cb
             (Some
@@ -1667,7 +2408,7 @@ let handle_rpc_message ?(tm = make_timing ()) (ctx : ctx) (msg : Yojson.Safe.t)
       | other ->
           cb (Some (rpc_error id (-32601) ("Method not found: " ^ other))))
 
-let handle_http_post ?trace_id (ctx : ctx) (body : string)
+let handle_http_post ?trace_id ?public_origin (ctx : ctx) (body : string)
     (cb : int * Yojson.Safe.t option * (string * string) list -> unit) : unit =
   let tm = make_timing ?trace_id () in
   let finish status resp_opt =
@@ -1699,7 +2440,7 @@ let handle_http_post ?trace_id (ctx : ctx) (body : string)
         let remaining = ref total in
         List.iteri
           (fun i m ->
-            handle_rpc_message ~tm ctx m (fun resp ->
+            handle_rpc_message ~tm ?public_origin ctx m (fun resp ->
                 results.(i) <- resp;
                 decr remaining;
                 if !remaining = 0 then
@@ -1710,6 +2451,6 @@ let handle_http_post ?trace_id (ctx : ctx) (body : string)
                   else finish 200 (Some (`List out))))
           msgs
   | Ok msg ->
-      handle_rpc_message ~tm ctx msg (function
+      handle_rpc_message ~tm ?public_origin ctx msg (function
         | None -> finish 202 None
         | Some resp -> finish 200 (Some resp))
