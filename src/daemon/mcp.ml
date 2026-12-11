@@ -1112,6 +1112,56 @@ let tools_list_json : Yojson.Safe.t =
             );
           ]
         ~required:[ "block_id" ] ();
+      tool_def ~name:"import_markdown"
+        ~description:
+          "Import a Markdown document into a page or under parent_block_id as structured outline blocks (headings, paragraphs, nested lists, fenced code kept intact, checkboxes -> TODO/DONE, zero empty blocks). Tables are preserved verbatim as Markdown blocks by default (table_mode=\"markdown\") or expanded into nested lists (table_mode=\"list\"); use mode=\"raw\" to store the entire Markdown verbatim in one block. Revertible as a single AI edit."
+        ~properties:
+          [
+            ("markdown", prop_str "Markdown text to import.");
+            ( "page",
+              prop_str
+                "Target page (page_id, title, \"today\", \"long-term-todos\", or \"YYYY-MM-DD\"). Required if parent_block_id is omitted; creates the page if needed."
+            );
+            ( "parent_block_id",
+              prop_str "Optional parent block ID to import under." );
+            ( "position",
+              prop_enum [ "bottom"; "top"; "after" ]
+                "Where to insert under the parent (default: \"bottom\")." );
+            ( "after_block_id",
+              prop_str "Sibling block_id when position=\"after\"." );
+            ( "mode",
+              prop_enum [ "outline"; "raw" ]
+                "\"outline\" (default, parses into nested cocyrus blocks) or \"raw\" (stores original Markdown verbatim in one block)." );
+            ( "table_mode",
+              prop_enum [ "markdown"; "list" ]
+                "How to import pipe tables in outline mode: \"markdown\" (default, preserves pipe table verbatim in one block) or \"list\" (converts rows to nested key-value items)." );
+            ( "reason",
+              prop_str
+                "Short human-readable explanation shown in the user's Recent AI Edits panel."
+            );
+          ]
+        ~required:[ "markdown" ] ();
+      tool_def ~name:"export_markdown"
+        ~description:
+          "Export a page or block subtree as Markdown. Supports format=\"document\" (clean standard Markdown with headings, paragraphs, lists, code fences, tables) or format=\"outline\" (cocyrus indented bullet Markdown)."
+        ~properties:
+          [
+            ( "page",
+              prop_str
+                "Page identifier to export (provide either page or block_id)."
+            );
+            ( "block_id",
+              prop_str
+                "Subtree root block_id to export (provide either page or block_id)."
+            );
+            ( "format",
+              prop_enum [ "document"; "outline" ]
+                "Export style: \"document\" (default) or \"outline\"." );
+            ( "include_archived",
+              prop_bool "Include archived blocks (default: false)." );
+            ("max_depth", prop_int "Max nesting depth (default: 12).");
+          ]
+        ();
     ]
 
 (* ---------- Tool execution ---------- *)
@@ -2312,6 +2362,203 @@ let call_tool ?(tm = make_timing ()) ?public_origin
                       ]
                      @ receipt_url_fields ~public_origin ~page_id:pid
                          ~block_id:bid ()))))))
+  | "import_markdown" -> (
+      let raw_md = get_str args "markdown" "" in
+      if String.trim raw_md = "" then
+        cb (tool_err "Missing required parameter: markdown")
+      else
+        let mode = get_str args "mode" "outline" in
+        let table_mode =
+          if get_str args "table_mode" "markdown" = "list" then
+            Markdown.Table_list
+          else Markdown.Table_markdown
+        in
+        let rec spec_of_node (n : Markdown.parsed_node) : block_spec =
+          {
+            spec_content = n.text;
+            spec_children = List.map spec_of_node n.children;
+          }
+        in
+        let specs =
+          if mode = "raw" then
+            [ { spec_content = String.trim raw_md; spec_children = [] } ]
+          else
+            Markdown.parse_document_md ~table_mode raw_md
+            |> List.map spec_of_node
+        in
+        if specs = [] then
+          cb (tool_err "Markdown contained no non-empty blocks to import.")
+        else
+          let position = get_str args "position" "bottom" in
+          let after_id = get_str_opt args "after_block_id" in
+          let t_mut0 = perf_now_ms () in
+          let target_res_and_doc, dirty =
+            Doc.track_mutations (fun () ->
+                let target_res =
+                  match get_str_opt args "parent_block_id" with
+                  | Some pbid when String.trim pbid <> "" -> (
+                      match Doc.get_block doc pbid with
+                      | None -> Error ("parent_block_id not found: " ^ pbid)
+                      | Some _ -> Ok (doc, Doc.Block_parent pbid))
+                  | _ -> (
+                      match get_str_opt args "page" with
+                      | Some pspec when String.trim pspec <> "" -> (
+                          match ensure_target_page ~now doc pspec with
+                          | Error e -> Error e
+                          | Ok (doc', page) -> Ok (doc', Doc.Page_root page.id))
+                      | _ ->
+                          Error
+                            "Specify either parent_block_id or page for import_markdown.")
+                in
+                match target_res with
+                | Error msg -> Error msg
+                | Ok (doc1, parent_ref) ->
+                    let doc2, root_ids_rev, all_ids_rev =
+                      List.fold_left
+                        (fun (d, rids, aids) sp ->
+                          let d', rid, sub = insert_spec_tree ~now d sp in
+                          (d', rid :: rids, List.rev_append sub aids))
+                        (doc1, [], []) specs
+                    in
+                    let root_ids = List.rev root_ids_rev in
+                    let all_ids = List.rev all_ids_rev in
+                    let existing = Ops.get_children doc2 parent_ref in
+                    let new_children =
+                      match position with
+                      | "top" -> root_ids @ existing
+                      | "after" -> (
+                          match after_id with
+                          | Some aid -> (
+                              match Ops.list_index_of aid existing with
+                              | Some idx ->
+                                  let rec insert_after i acc = function
+                                    | [] -> List.rev acc @ root_ids
+                                    | x :: xs when i = 0 ->
+                                        List.rev (x :: acc) @ root_ids @ xs
+                                    | x :: xs ->
+                                        insert_after (i - 1) (x :: acc) xs
+                                  in
+                                  insert_after idx [] existing
+                              | None -> existing @ root_ids)
+                          | None -> existing @ root_ids)
+                      | _ -> existing @ root_ids
+                    in
+                    let doc3 =
+                      Ops.list_replace_children doc2 parent_ref new_children
+                    in
+                    let doc4 =
+                      match parent_ref with
+                      | Doc.Block_parent pbid -> (
+                          match Doc.get_block doc3 pbid with
+                          | Some pb when pb.collapsed ->
+                              Ops.put_block doc3 { pb with collapsed = false }
+                          | _ -> doc3)
+                      | Doc.Page_root _ -> doc3
+                    in
+                    Ok (doc4, root_ids, all_ids))
+          in
+          tm.mutation_ms <- tm.mutation_ms +. (perf_now_ms () -. t_mut0);
+          match target_res_and_doc with
+          | Error msg -> cb (tool_err msg)
+          | Ok (doc4, root_ids, all_ids) ->
+              commit_tracked ~prev:doc ~next:doc4 ~dirty;
+              let first_id = List.hd root_ids in
+              let pid, ptitle, crumb = breadcrumb_of_block doc4 first_id in
+              let first_content = (List.hd specs).spec_content in
+              let summary =
+                match get_str_opt args "reason" with
+                | Some r when String.trim r <> "" -> String.trim r
+                | _ ->
+                    Printf.sprintf "Imported Markdown (%d blocks): %s"
+                      (List.length all_ids) first_content
+              in
+              let action =
+                Printf.sprintf "Imported %d blocks" (List.length all_ids)
+              in
+              let entry =
+                Agent_log.record ctx.agent_log ~tool:"import_markdown" ~action
+                  ~summary ~page_id:pid ~page_title:ptitle ~block_id:first_id
+                  ~breadcrumb:crumb ~after_content:first_content
+                  ~created_block_ids:all_ids ()
+              in
+              let first_rev =
+                match Doc.get_block doc4 first_id with
+                | Some b -> block_revision doc4 b
+                | None -> ""
+              in
+              cb
+                (tool_ok
+                   (`Assoc
+                     ([
+                        ("ok", `Bool true);
+                        ("edit_id", `String entry.id);
+                        ("mode", `String mode);
+                        ("page_id", `String pid);
+                        ("page_title", `String ptitle);
+                        ("breadcrumb", `String crumb);
+                        ("block_id", `String first_id);
+                        ("revision", `String first_rev);
+                        ("blocks_created", `Int (List.length all_ids));
+                        ( "created_block_ids",
+                          `List (List.map (fun s -> `String s) all_ids) );
+                      ]
+                     @ receipt_url_fields ~public_origin ~page_id:pid
+                         ~block_id:first_id ~root_ids ()))))
+  | "export_markdown" -> (
+      let fmt_str = get_str args "format" "document" in
+      let format =
+        if fmt_str = "outline" then Markdown.Export_outline
+        else Markdown.Export_document
+      in
+      let include_archived =
+        Option.value (get_bool_opt args "include_archived") ~default:false
+      in
+      let max_depth =
+        max 0 (min 20 (Option.value (get_int_opt args "max_depth") ~default:12))
+      in
+      match get_str_opt args "block_id" with
+      | Some bid when String.trim bid <> "" -> (
+          let bid = String.trim bid in
+          match Doc.get_block doc bid with
+          | None -> cb (tool_err ("Block not found: " ^ bid))
+          | Some _ ->
+              let pid, ptitle, crumb = breadcrumb_of_block doc bid in
+              let md =
+                Markdown.export_subtree_md ~format ~include_archived ~max_depth
+                  doc [ bid ]
+              in
+              cb
+                (tool_ok
+                   (`Assoc
+                     [
+                       ("page_id", `String pid);
+                       ("page_title", `String ptitle);
+                       ("block_id", `String bid);
+                       ("breadcrumb", `String crumb);
+                       ("format", `String fmt_str);
+                       ("markdown", `String md);
+                     ])))
+      | _ -> (
+          let spec = String.trim (get_str args "page" "") in
+          if spec = "" then
+            cb (tool_err "Provide either \"page\" or \"block_id\" to export_markdown.")
+          else
+            match resolve_page doc spec with
+            | None -> cb (tool_err ("Page not found: " ^ spec))
+            | Some page ->
+                let md =
+                  Markdown.export_subtree_md ~format ~include_archived
+                    ~max_depth doc page.children
+                in
+                cb
+                  (tool_ok
+                     (`Assoc
+                       [
+                         ("page_id", `String page.id);
+                         ("title", `String page.title);
+                         ("format", `String fmt_str);
+                         ("markdown", `String md);
+                       ]))))
   | other -> cb (tool_err ("Unknown tool: " ^ other))
 
 (* ---------- Revert an agent edit (used by UI /api/agent-edits/revert) ---------- *)
@@ -2323,7 +2570,7 @@ let revert_edit (ctx : ctx) (edit_id : string) : (string, string) result =
   | Some e ->
       let now = now_ms () in
       let doc = ctx.get_doc () in
-      if e.tool = "create_blocks" && e.created_block_ids <> [] then (
+      if (e.tool = "create_blocks" || e.tool = "import_markdown") && e.created_block_ids <> [] then (
         let next_doc, dirty =
           Doc.track_mutations (fun () ->
               Ops.delete_blocks ~now doc e.created_block_ids)

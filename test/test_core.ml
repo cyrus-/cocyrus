@@ -1065,6 +1065,117 @@ let test_outline_paste () =
   Alcotest.(check string) "leave hashtag inside bold untouched" "**#tag only**"
     (Syntax.hoist_leading_block_prefix "**#tag only**")
 
+let test_markdown_document_import_export () =
+  Id.set_deterministic_seed 99;
+  let now = 1700000000000.0 in
+  let sample =
+    {|# Survey Title
+
+Intro paragraph referencing [[Related Page]] and [link](https://example.com).
+
+## Findings
+
+- First finding
+  - Nested detail A
+  - Nested detail B
+- [ ] Follow-up task #today
+- [x] Finished task
+
+```python
+# Not a heading inside code!
+
+def solve(x):
+    return x * 2
+```
+
+| System | Latency |
+| --- | --- |
+| Old | 22s |
+| New | 6ms |
+
+### Deep Dive
+
+TODO Verify benchmarks
+|}
+  in
+  let nodes = Markdown.parse_document_md ~table_mode:Markdown.Table_markdown sample in
+  Alcotest.(check int) "single H1 root" 1 (List.length nodes);
+  let h1 = List.hd nodes in
+  Alcotest.(check string) "H1 preserved" "# Survey Title" h1.text;
+  (* Children of H1: intro paragraph + ## Findings *)
+  Alcotest.(check int) "H1 has 2 children (intro + H2)" 2 (List.length h1.children);
+  let h2 = List.nth h1.children 1 in
+  Alcotest.(check string) "H2 preserved" "## Findings" h2.text;
+  (* H2 children: First finding (with 2 sub), TODO, DONE, code fence, table, ### Deep Dive *)
+  Alcotest.(check int) "H2 has 6 children" 6 (List.length h2.children);
+  let list_parent = List.nth h2.children 0 in
+  Alcotest.(check int) "nested list preserved" 2 (List.length list_parent.children);
+  let todo_item = List.nth h2.children 1 in
+  Alcotest.(check string) "checkbox normalized to TODO" "TODO Follow-up task #today"
+    todo_item.text;
+  let done_item = List.nth h2.children 2 in
+  Alcotest.(check string) "checked box normalized to DONE" "DONE Finished task"
+    done_item.text;
+  let code_blk = List.nth h2.children 3 in
+  Alcotest.(check bool) "fenced code kept intact with # comment and blank line" true
+    (Doc.contains_ci ~needle:"# Not a heading inside code!" code_blk.text
+    && Doc.contains_ci ~needle:"def solve(x):" code_blk.text);
+  let tbl_blk = List.nth h2.children 4 in
+  Alcotest.(check bool) "pipe table preserved verbatim in Table_markdown mode" true
+    (Doc.contains_ci ~needle:"| System | Latency |" tbl_blk.text
+    && Doc.contains_ci ~needle:"| New | 6ms |" tbl_blk.text);
+  let h3 = List.nth h2.children 5 in
+  Alcotest.(check string) "H3 nested under H2" "### Deep Dive" h3.text;
+  Alcotest.(check int) "H3 has 1 TODO child" 1 (List.length h3.children);
+
+  (* Verify zero empty blocks anywhere in tree *)
+  let rec has_empty (n : Markdown.parsed_node) =
+    String.trim n.text = "" || List.exists has_empty n.children
+  in
+  Alcotest.(check bool) "no empty blocks from blank lines" false
+    (List.exists has_empty nodes);
+
+  (* Table_list mode converts rows into structured parent/child items *)
+  let list_nodes = Markdown.parse_document_md ~table_mode:Markdown.Table_list sample in
+  let h2_list = List.nth (List.hd list_nodes).children 1 in
+  let row1 = List.nth h2_list.children 4 in
+  Alcotest.(check string) "table row 1 parent" "Old" row1.text;
+  Alcotest.(check int) "table row 1 has 1 detail child" 1 (List.length row1.children);
+  Alcotest.(check string) "table row 1 detail" "**Latency**: 22s"
+    (List.hd row1.children).text;
+
+  (* Round-trip: insert into Doc.t -> export_subtree_md (Document) -> re-parse *)
+  let doc, page = Ops.ensure_page ~now Doc.empty "Survey" in
+  let rec insert_node d (n : Markdown.parsed_node) =
+    let d', cids_rev =
+      List.fold_left
+        (fun (acc_d, acc_ids) ch ->
+          let d2, cid = insert_node acc_d ch in
+          (d2, cid :: acc_ids))
+        (d, []) n.children
+    in
+    let blk = Ops.make_block ~now ~children:(List.rev cids_rev) n.text in
+    (Ops.put_block d' blk, blk.id)
+  in
+  let doc, root_id = insert_node doc h1 in
+  let doc = Ops.list_replace_children doc (Doc.Page_root page.id) [ root_id ] in
+  let exported =
+    Markdown.export_subtree_md ~format:Markdown.Export_document
+      ~include_archived:false ~max_depth:12 doc [ root_id ]
+  in
+  let reparsed = Markdown.parse_document_md ~table_mode:Markdown.Table_markdown exported in
+  Alcotest.(check int) "roundtrip preserves single H1 root" 1 (List.length reparsed);
+  let rh1 = List.hd reparsed in
+  Alcotest.(check string) "roundtrip H1 text" h1.text rh1.text;
+  let rh2 = List.nth rh1.children 1 in
+  Alcotest.(check string) "roundtrip H2 text" h2.text rh2.text;
+  Alcotest.(check int) "roundtrip preserves all 6 H2 children" 6
+    (List.length rh2.children);
+  Alcotest.(check string) "roundtrip preserves fenced code"
+    code_blk.text (List.nth rh2.children 3).text;
+  Alcotest.(check string) "roundtrip preserves pipe table"
+    tbl_blk.text (List.nth rh2.children 4).text
+
 let () =
   Alcotest.run "cocyrus_core"
     [
@@ -1074,6 +1185,11 @@ let () =
       ("queries", [ Alcotest.test_case "general live query embeds" `Quick test_queries ]);
       ("codec", [ Alcotest.test_case "json roundtrip" `Quick test_codec_roundtrip ]);
       ("markdown", [ Alcotest.test_case "bidirectional markdown sync" `Quick test_markdown_sync ]);
+      ( "markdown_doc",
+        [
+          Alcotest.test_case "markdown document import/export roundtrip" `Quick
+            test_markdown_document_import_export;
+        ] );
       ("roam", [ Alcotest.test_case "roam json importer" `Quick test_roam_import ]);
       ("snooze", [ Alcotest.test_case "snooze hide, wake & roundtrip" `Quick test_snooze ]);
       ("recurrence", [ Alcotest.test_case "recurrence annotations & next dates" `Quick test_recurrence ]);

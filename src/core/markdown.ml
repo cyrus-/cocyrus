@@ -550,3 +550,522 @@ let reconcile_page_md ~now (doc : Doc.t) ~(rel_path : string) ~(md : string) :
       in
       let doc = { doc with blocks = final_blocks } in
       put_page doc updated_page
+
+(* ---------- Rich Markdown document import & export (#4) ---------- *)
+
+type table_mode =
+  | Table_markdown
+  | Table_list
+
+type export_format =
+  | Export_document
+  | Export_outline
+
+let parse_atx_heading (trimmed : string) : (int * string) option =
+  let len = String.length trimmed in
+  let i = ref 0 in
+  while !i < len && !i < 6 && trimmed.[!i] = '#' do
+    incr i
+  done;
+  if !i >= 1 && !i < len && (trimmed.[!i] = ' ' || trimmed.[!i] = '\t') then
+    let text = String.trim (String.sub trimmed (!i + 1) (len - !i - 1)) in
+    if text = "" then None
+    else Some (!i, String.make !i '#' ^ " " ^ text)
+  else None
+
+let parse_fence_open (trimmed : string) : (char * int) option =
+  let len = String.length trimmed in
+  if len >= 3 && (trimmed.[0] = '`' || trimmed.[0] = '~') then (
+    let ch = trimmed.[0] in
+    let i = ref 0 in
+    while !i < len && trimmed.[!i] = ch do
+      incr i
+    done;
+    if !i >= 3 then
+      (* Backtick info strings cannot contain backticks per CommonMark *)
+      let rest = String.sub trimmed !i (len - !i) in
+      if ch = '`' && String.contains rest '`' then None
+      else Some (ch, !i)
+    else None)
+  else None
+
+let is_fence_close (ch : char) (min_len : int) (trimmed : string) : bool =
+  let len = String.length trimmed in
+  if len < min_len then false
+  else
+    let i = ref 0 in
+    while !i < len && trimmed.[!i] = ch do
+      incr i
+    done;
+    !i >= min_len && String.trim (String.sub trimmed !i (len - !i)) = ""
+
+let is_hr_line (trimmed : string) : bool =
+  let no_sp =
+    let buf = Buffer.create (String.length trimmed) in
+    String.iter (fun c -> if c <> ' ' && c <> '\t' then Buffer.add_char buf c) trimmed;
+    Buffer.contents buf
+  in
+  let len = String.length no_sp in
+  len >= 3
+  && (no_sp.[0] = '-' || no_sp.[0] = '*' || no_sp.[0] = '_')
+  &&
+  let c0 = no_sp.[0] in
+  let ok = ref true in
+  for i = 1 to len - 1 do
+    if no_sp.[i] <> c0 then ok := false
+  done;
+  !ok
+
+let split_table_cells (line : string) : string list =
+  let s = String.trim line in
+  let s =
+    if String.length s > 0 && s.[0] = '|' then
+      String.sub s 1 (String.length s - 1)
+    else s
+  in
+  let s =
+    let len = String.length s in
+    if len > 0 && s.[len - 1] = '|' then String.sub s 0 (len - 1) else s
+  in
+  String.split_on_char '|' s |> List.map String.trim
+
+let is_table_sep_line (line : string) : bool =
+  if not (String.contains line '|') then false
+  else
+    let cells = split_table_cells line in
+    cells <> []
+    && List.for_all
+         (fun c ->
+           let s = String.trim c in
+           let len = String.length s in
+           if len < 2 then false
+           else
+             let start_i = if s.[0] = ':' then 1 else 0 in
+             let end_i = if s.[len - 1] = ':' then len - 1 else len in
+             if end_i - start_i < 2 then false
+             else
+               let ok = ref true in
+               for i = start_i to end_i - 1 do
+                 if s.[i] <> '-' then ok := false
+               done;
+               !ok)
+         cells
+
+let normalize_checkbox_item (txt : string) : string =
+  let len = String.length txt in
+  if len >= 4 && txt.[0] = '[' && txt.[2] = ']' && (txt.[3] = ' ' || txt.[3] = '\t')
+  then
+    let rest = String.trim (String.sub txt 4 (len - 4)) in
+    match txt.[1] with
+    | ' ' -> "TODO " ^ rest
+    | 'x' | 'X' -> "DONE " ^ rest
+    | '-' | '/' -> "DOING " ^ rest
+    | _ -> txt
+  else txt
+
+let parse_ordered_item (rest : string) : string option =
+  let len = String.length rest in
+  let i = ref 0 in
+  while !i < len && rest.[!i] >= '0' && rest.[!i] <= '9' do
+    incr i
+  done;
+  if !i >= 1 && !i + 1 < len
+     && (rest.[!i] = '.' || rest.[!i] = ')')
+     && (rest.[!i + 1] = ' ' || rest.[!i + 1] = '\t')
+  then
+    let body = String.sub rest (!i + 2) (len - !i - 2) in
+    Some (normalize_checkbox_item body)
+  else None
+
+let parse_list_item (rest : string) : string option =
+  match parse_bullet rest with
+  | Some txt -> Some (normalize_checkbox_item txt)
+  | None -> parse_ordered_item rest
+
+let has_task_prefix (s : string) : bool =
+  starts_with ~prefix:"TODO " s
+  || starts_with ~prefix:"DOING " s
+  || starts_with ~prefix:"DONE " s
+
+let parse_document_md ?(table_mode = Table_markdown) (raw : string) :
+    parsed_node list =
+  let lines = String.split_on_char '\n' raw |> List.map strip_cr in
+  let lines =
+    match lines with
+    | first :: rest when String.trim first = "---" ->
+        let rec drop_fm = function
+          | [] -> []
+          | l :: tl -> if String.trim l = "---" then tl else drop_fm tl
+        in
+        drop_fm rest
+    | _ -> lines
+  in
+  let arr = Array.of_list lines in
+  let nlines = Array.length arr in
+  let roots : mut_node list ref = ref [] in
+  let heading_stack : (int * mut_node) list ref = ref [] in
+  let list_stack : (int * mut_node) list ref = ref [] in
+  let para_buf : string list ref = ref [] in
+
+  let attach_to_container (node : mut_node) =
+    match !heading_stack with
+    | (_, h) :: _ -> h.m_rev_children <- node :: h.m_rev_children
+    | [] -> roots := node :: !roots
+  in
+
+  let flush_para () =
+    match !para_buf with
+    | [] -> ()
+    | rev_ls ->
+        let text = String.concat "\n" (List.rev rev_ls) in
+        para_buf := [];
+        if String.trim text <> "" then (
+          let node = { m_indent = 0; m_text = text; m_rev_children = [] } in
+          attach_to_container node)
+  in
+
+  let i = ref 0 in
+  while !i < nlines do
+    let line = arr.(!i) in
+    let idx, cols = measure_indent line in
+    let rest = String.sub line idx (String.length line - idx) in
+    let trimmed = String.trim rest in
+    if trimmed = "" then (
+      flush_para ();
+      incr i)
+    else if starts_with ~prefix:"<!--" trimmed && ends_with_ci ~suffix:"-->" trimmed
+    then incr i
+    else
+      match parse_fence_open trimmed with
+      | Some (fch, flen) ->
+          flush_para ();
+          let code_lines = ref [ rest ] in
+          incr i;
+          let closed = ref false in
+          while !i < nlines && not !closed do
+            let cl = arr.(!i) in
+            (* Strip up to opening fence's indent so nested code preserves inner indentation *)
+            let cidx, ccols = measure_indent cl in
+            let stripped =
+              if ccols >= cols then
+                let rec drop_cols p rem =
+                  if rem <= 0 || p >= String.length cl then p
+                  else if cl.[p] = ' ' then drop_cols (p + 1) (rem - 1)
+                  else if cl.[p] = '\t' then drop_cols (p + 1) (rem - 2)
+                  else p
+                in
+                let cut = drop_cols 0 cols in
+                String.sub cl cut (String.length cl - cut)
+              else String.sub cl cidx (String.length cl - cidx)
+            in
+            code_lines := stripped :: !code_lines;
+            if is_fence_close fch flen (String.trim stripped) then
+              closed := true;
+            incr i
+          done;
+          if not !closed then
+            code_lines := String.make flen fch :: !code_lines;
+          let block_txt = String.concat "\n" (List.rev !code_lines) in
+          let node = { m_indent = cols; m_text = block_txt; m_rev_children = [] } in
+          (match !list_stack with
+          | (lcol, lnode) :: _ when cols > lcol ->
+              lnode.m_rev_children <- node :: lnode.m_rev_children
+          | _ ->
+              list_stack := [];
+              attach_to_container node)
+      | None -> (
+          match parse_atx_heading trimmed with
+          | Some (lvl, heading_txt) ->
+              flush_para ();
+              list_stack := [];
+              while
+                match !heading_stack with
+                | (top_lvl, _) :: _ when top_lvl >= lvl -> true
+                | _ -> false
+              do
+                heading_stack := List.tl !heading_stack
+              done;
+              let node =
+                { m_indent = 0; m_text = heading_txt; m_rev_children = [] }
+              in
+              attach_to_container node;
+              heading_stack := (lvl, node) :: !heading_stack;
+              incr i
+          | None ->
+              if is_hr_line trimmed then (
+                flush_para ();
+                list_stack := [];
+                let node = { m_indent = 0; m_text = "---"; m_rev_children = [] } in
+                attach_to_container node;
+                incr i)
+              else if
+                String.contains trimmed '|'
+                && !i + 1 < nlines
+                && is_table_sep_line arr.(!i + 1)
+              then (
+                flush_para ();
+                let header_line = trimmed in
+                let sep_line = String.trim arr.(!i + 1) in
+                let rows = ref [] in
+                i := !i + 2;
+                while
+                  !i < nlines
+                  &&
+                  let rl = String.trim arr.(!i) in
+                  rl <> "" && String.contains rl '|'
+                do
+                  rows := String.trim arr.(!i) :: !rows;
+                  incr i
+                done;
+                let data_rows = List.rev !rows in
+                let attach_table_node node =
+                  match !list_stack with
+                  | (lcol, lnode) :: _ when cols > lcol ->
+                      lnode.m_rev_children <- node :: lnode.m_rev_children
+                  | _ ->
+                      list_stack := [];
+                      attach_to_container node
+                in
+                match table_mode with
+                | Table_markdown ->
+                    let txt =
+                      String.concat "\n" (header_line :: sep_line :: data_rows)
+                    in
+                    attach_table_node
+                      { m_indent = cols; m_text = txt; m_rev_children = [] }
+                | Table_list ->
+                    let headers = split_table_cells header_line in
+                    List.iter
+                      (fun rline ->
+                        let cells = split_table_cells rline in
+                        match cells with
+                        | [] -> ()
+                        | first_cell :: rest_cells ->
+                            let children =
+                              List.mapi
+                                (fun idx cell ->
+                                  let h =
+                                    match List.nth_opt headers (idx + 1) with
+                                    | Some name when name <> "" -> name
+                                    | _ -> Printf.sprintf "Col %d" (idx + 2)
+                                  in
+                                  {
+                                    m_indent = cols + 2;
+                                    m_text = Printf.sprintf "**%s**: %s" h cell;
+                                    m_rev_children = [];
+                                  })
+                                rest_cells
+                            in
+                            let title_txt =
+                              match headers with
+                              | h0 :: _ when h0 <> "" && rest_cells = [] ->
+                                  Printf.sprintf "**%s**: %s" h0 first_cell
+                              | _ -> first_cell
+                            in
+                            attach_table_node
+                              {
+                                m_indent = cols;
+                                m_text = title_txt;
+                                m_rev_children = List.rev children;
+                              })
+                      data_rows)
+              else
+                match parse_list_item rest with
+                | Some item_txt ->
+                    flush_para ();
+                    while
+                      match !list_stack with
+                      | (lcol, _) :: _ when lcol >= cols -> true
+                      | _ -> false
+                    do
+                      list_stack := List.tl !list_stack
+                    done;
+                    let node =
+                      { m_indent = cols; m_text = item_txt; m_rev_children = [] }
+                    in
+                    (match !list_stack with
+                    | (_, parent) :: _ ->
+                        parent.m_rev_children <- node :: parent.m_rev_children
+                    | [] -> attach_to_container node);
+                    list_stack := (cols, node) :: !list_stack;
+                    incr i
+                | None -> (
+                    match !list_stack with
+                    | (lcol, lnode) :: _ when cols > lcol ->
+                        lnode.m_text <-
+                          if lnode.m_text = "" then rest
+                          else lnode.m_text ^ "\n" ^ rest;
+                        incr i
+                    | _ ->
+                        list_stack := [];
+                        if has_task_prefix trimmed then (
+                          flush_para ();
+                          let node =
+                            {
+                              m_indent = 0;
+                              m_text = trimmed;
+                              m_rev_children = [];
+                            }
+                          in
+                          attach_to_container node;
+                          incr i)
+                        else (
+                          para_buf := trimmed :: !para_buf;
+                          incr i)))
+  done;
+  flush_para ();
+  let rec freeze n =
+    {
+      text = n.m_text;
+      children = List.rev_map freeze n.m_rev_children;
+    }
+  in
+  List.rev_map freeze !roots
+
+let is_fenced_code_block (s : string) : bool =
+  match String.split_on_char '\n' (String.trim s) with
+  | first :: _ -> Option.is_some (parse_fence_open (String.trim first))
+  | [] -> false
+
+let is_pipe_table_block (s : string) : bool =
+  match String.split_on_char '\n' (String.trim s) with
+  | l1 :: l2 :: _ -> String.contains l1 '|' && is_table_sep_line l2
+  | _ -> false
+
+let export_subtree_md ~(format : export_format) ~(include_archived : bool)
+    ~(max_depth : int) (doc : Doc.t) (root_ids : block_id list) : string =
+  let buf = Buffer.create 1024 in
+  match format with
+  | Export_outline ->
+      let rec emit visited depth ids =
+        if depth > max_depth then ()
+        else
+          List.iter
+            (fun bid ->
+              if not (StringSet.mem bid visited) then
+                let visited = StringSet.add bid visited in
+                match get_block doc bid with
+                | None -> ()
+                | Some blk ->
+                    if blk.archived && not include_archived then ()
+                    else (
+                      let indent = String.make (depth * 2) ' ' in
+                      let lines = String.split_on_char '\n' blk.content in
+                      (match lines with
+                      | [] ->
+                          Buffer.add_string buf indent;
+                          Buffer.add_string buf "-\n"
+                      | first :: rest ->
+                          Buffer.add_string buf indent;
+                          if first = "" then Buffer.add_string buf "-\n"
+                          else (
+                            Buffer.add_string buf "- ";
+                            Buffer.add_string buf first;
+                            Buffer.add_char buf '\n');
+                          List.iter
+                            (fun l ->
+                              Buffer.add_string buf indent;
+                              Buffer.add_string buf "  ";
+                              Buffer.add_string buf l;
+                              Buffer.add_char buf '\n')
+                            rest);
+                      emit visited (depth + 1) blk.children))
+            ids
+      in
+      emit StringSet.empty 0 root_ids;
+      Buffer.contents buf
+  | Export_document ->
+      let ensure_blank_line () =
+        let len = Buffer.length buf in
+        if len > 0 then
+          let last = Buffer.nth buf (len - 1) in
+          if last <> '\n' then Buffer.add_string buf "\n\n"
+          else if len >= 2 && Buffer.nth buf (len - 2) <> '\n' then
+            Buffer.add_char buf '\n'
+      in
+      let visible_kids ids =
+        List.filter
+          (fun cid ->
+            match get_block doc cid with
+            | Some b -> include_archived || not b.archived
+            | None -> false)
+          ids
+      in
+      let rec emit_list visited depth list_depth ids =
+        if depth > max_depth then ()
+        else
+          List.iter
+            (fun bid ->
+              if not (StringSet.mem bid visited) then
+                let visited = StringSet.add bid visited in
+                match get_block doc bid with
+                | None -> ()
+                | Some blk ->
+                    if blk.archived && not include_archived then ()
+                    else
+                      let content = String.trim blk.content in
+                      let kids = visible_kids blk.children in
+                      if content = "" && kids = [] then ()
+                      else
+                        let indent = String.make (list_depth * 2) ' ' in
+                        let lines = String.split_on_char '\n' blk.content in
+                        (match lines with
+                        | [] -> ()
+                        | first :: rest ->
+                            Buffer.add_string buf indent;
+                            Buffer.add_string buf "- ";
+                            Buffer.add_string buf first;
+                            Buffer.add_char buf '\n';
+                            List.iter
+                              (fun l ->
+                                Buffer.add_string buf indent;
+                                Buffer.add_string buf "  ";
+                                Buffer.add_string buf l;
+                                Buffer.add_char buf '\n')
+                              rest);
+                        if depth < max_depth && kids <> [] then
+                          emit_list visited (depth + 1) (list_depth + 1) kids)
+            ids
+      in
+      let rec emit_doc visited depth ids =
+        if depth > max_depth then ()
+        else
+          List.iter
+            (fun bid ->
+              if not (StringSet.mem bid visited) then
+                let visited_next = StringSet.add bid visited in
+                match get_block doc bid with
+                | None -> ()
+                | Some blk ->
+                    if blk.archived && not include_archived then ()
+                    else
+                      let trimmed = String.trim blk.content in
+                      let kids = visible_kids blk.children in
+                      if trimmed = "" && kids = [] then ()
+                      else if Option.is_some (parse_atx_heading trimmed) then (
+                        ensure_blank_line ();
+                        Buffer.add_string buf trimmed;
+                        Buffer.add_string buf "\n\n";
+                        if depth < max_depth && kids <> [] then
+                          emit_doc visited_next (depth + 1) kids)
+                      else if
+                        is_fenced_code_block trimmed
+                        || is_pipe_table_block trimmed
+                        || is_hr_line trimmed
+                      then (
+                        ensure_blank_line ();
+                        Buffer.add_string buf blk.content;
+                        Buffer.add_string buf "\n\n";
+                        if depth < max_depth && kids <> [] then
+                          emit_list visited_next (depth + 1) 0 kids)
+                      else if kids = [] && not (has_task_prefix trimmed) then (
+                        ensure_blank_line ();
+                        Buffer.add_string buf blk.content;
+                        Buffer.add_string buf "\n\n")
+                      else (
+                        emit_list visited depth 0 [ bid ];
+                        ensure_blank_line ()))
+            ids
+      in
+      emit_doc StringSet.empty 0 root_ids;
+      String.trim (Buffer.contents buf) ^ "\n"
