@@ -293,6 +293,9 @@ let main () =
 
   (* Runtime telemetry & loop-suppression state *)
   let last_doc : Doc.t ref = ref Doc.empty in
+  let last_flushed_doc : Doc.t ref = ref Doc.empty in
+  let doc_dirty = ref false in
+  let self_committing = ref false in
   let last_written_md : (string, string) Hashtbl.t = Hashtbl.create 32 in
   let suppress_watch_until : (string, float) Hashtbl.t = Hashtbl.create 32 in
   let dirty_for_git = ref false in
@@ -320,59 +323,69 @@ let main () =
       | None -> ())
   in
 
+  let refresh_live_doc (h : Automerge_ffi.doc_handle) : Doc.t =
+    if !doc_dirty || Doc.StringMap.is_empty !last_doc.pages then (
+      (match Automerge_ffi.doc_of_handle h with
+      | Some d -> last_doc := d
+      | None -> ());
+      doc_dirty := false);
+    !last_doc
+  in
+
   let flush_to_disk (h : Automerge_ffi.doc_handle) ~force_backup =
-    match Automerge_ffi.doc_of_handle h with
-    | None -> ()
-    | Some doc ->
-        let prev = !last_doc in
-        let content_unchanged =
-          (not force_backup)
-          && (not (Doc.StringMap.is_empty prev.pages))
-          && prev.pages = doc.pages
-          && prev.blocks = doc.blocks
-          && prev.settings = doc.settings
-          && exists_sync snapshot_path
-        in
-        last_doc := doc;
-        last_sync_at := now_ms ();
-        if not content_unchanged then (
-          (* Atomic snapshot.json *)
-          write_file_atomic_utf8 snapshot_path (Codec.to_pretty_string doc ^ "\n");
-          (* Export clean Markdown mirror, writing only changed pages *)
-          let exported = Markdown.export_all_pages doc in
-          let current_rels = Hashtbl.create 32 in
-          let now = now_ms () in
-          List.iter
-            (fun (rel, md) ->
-              Hashtbl.replace current_rels rel ();
-              let full = path_join [ pages_dir; rel ] in
-              let changed =
-                match Hashtbl.find_opt last_written_md rel with
-                | Some prev_md -> prev_md <> md || not (exists_sync full)
-                | None -> (
-                    match read_file_utf8 full with
-                    | Some disk -> disk <> md
-                    | None -> true)
-              in
-              if changed then (
-                Hashtbl.replace last_written_md rel md;
-                Hashtbl.replace suppress_watch_until rel (now +. 1200.0);
-                write_file_atomic_utf8 full md)
-              else Hashtbl.replace last_written_md rel md)
-            exported;
-          (* Remove stale mirrored files for deleted pages *)
-          let to_remove = ref [] in
-          Hashtbl.iter
-            (fun rel _ ->
-              if not (Hashtbl.mem current_rels rel) then to_remove := rel :: !to_remove)
-            last_written_md;
-          List.iter
-            (fun rel ->
-              Hashtbl.remove last_written_md rel;
-              unlink_if_exists (path_join [ pages_dir; rel ]))
-            !to_remove;
-          write_daily_backup h doc ~force:force_backup;
-          dirty_for_git := true)
+    let doc = refresh_live_doc h in
+    if Doc.StringMap.is_empty doc.pages then ()
+    else
+      let prev = !last_flushed_doc in
+      let content_unchanged =
+        (not force_backup)
+        && exists_sync snapshot_path
+        && (prev == doc
+           || ((not (Doc.StringMap.is_empty prev.pages))
+              && prev.pages == doc.pages
+              && prev.blocks == doc.blocks
+              && prev.settings == doc.settings))
+      in
+      last_sync_at := now_ms ();
+      if not content_unchanged then (
+        last_flushed_doc := doc;
+        (* Atomic snapshot.json — compact JSON avoids multi-second pretty-print on 20k+ blocks *)
+        write_file_atomic_utf8 snapshot_path (Codec.to_string doc ^ "\n");
+        (* Export clean Markdown mirror, writing only changed pages *)
+        let exported = Markdown.export_all_pages doc in
+        let current_rels = Hashtbl.create 32 in
+        let now = now_ms () in
+        List.iter
+          (fun (rel, md) ->
+            Hashtbl.replace current_rels rel ();
+            let full = path_join [ pages_dir; rel ] in
+            let changed =
+              match Hashtbl.find_opt last_written_md rel with
+              | Some prev_md -> prev_md <> md || not (exists_sync full)
+              | None -> (
+                  match read_file_utf8 full with
+                  | Some disk -> disk <> md
+                  | None -> true)
+            in
+            if changed then (
+              Hashtbl.replace last_written_md rel md;
+              Hashtbl.replace suppress_watch_until rel (now +. 1200.0);
+              write_file_atomic_utf8 full md)
+            else Hashtbl.replace last_written_md rel md)
+          exported;
+        (* Remove stale mirrored files for deleted pages *)
+        let to_remove = ref [] in
+        Hashtbl.iter
+          (fun rel _ ->
+            if not (Hashtbl.mem current_rels rel) then to_remove := rel :: !to_remove)
+          last_written_md;
+        List.iter
+          (fun rel ->
+            Hashtbl.remove last_written_md rel;
+            unlink_if_exists (path_join [ pages_dir; rel ]))
+          !to_remove;
+        write_daily_backup h doc ~force:force_backup;
+        dirty_for_git := true)
   in
 
   let schedule_flush (h : Automerge_ffi.doc_handle) =
@@ -381,7 +394,7 @@ let main () =
     | None -> ());
     flush_timer :=
       Some
-        (set_timeout 180 (fun () ->
+        (set_timeout 500 (fun () ->
              flush_timer := None;
              flush_to_disk h ~force_backup:false))
   in
@@ -523,20 +536,32 @@ let main () =
 
     flush_to_disk h ~force_backup:false;
 
-    let get_live_doc () =
-      Option.value (Automerge_ffi.doc_of_handle h) ~default:!last_doc
-    in
+    let get_live_doc () = refresh_live_doc h in
     Search_index.schedule_sync search_index ~delay_ms:50 ~get_doc:get_live_doc ();
+
+    let commit_live_doc ?dirty ~prev ~next () =
+      if prev == next then ()
+      else (
+        self_committing := true;
+        Fun.protect
+          ~finally:(fun () -> self_committing := false)
+          (fun () ->
+            match dirty with
+            | Some (d : Doc.dirty_set) when not d.dirty_overflow ->
+                Automerge_ffi.commit_targeted_diff ~prev ~next
+                  ~page_ids:d.dirty_pages ~block_ids:d.dirty_blocks h
+            | _ -> Automerge_ffi.commit_doc_diff ~prev ~next h);
+        last_doc := next;
+        doc_dirty := false;
+        schedule_flush h;
+        Search_index.schedule_sync search_index ~delay_ms:150
+          ~get_doc:get_live_doc ())
+    in
 
     let mcp_ctx : Mcp.ctx =
       {
         get_doc = get_live_doc;
-        commit_doc =
-          (fun ~prev ~next ->
-            Automerge_ffi.commit_doc_diff ~prev ~next h;
-            last_doc := next;
-            Search_index.schedule_sync search_index ~delay_ms:150
-              ~get_doc:get_live_doc ());
+        commit_doc = commit_live_doc;
         search_index;
         agent_log;
       }
@@ -544,9 +569,11 @@ let main () =
 
     (* Listen for Automerge changes (from browser tabs or other peers) *)
     Automerge_ffi.on_handle_change h (fun () ->
-        schedule_flush h;
-        Search_index.schedule_sync search_index ~delay_ms:600
-          ~get_doc:get_live_doc ());
+        if not !self_committing then (
+          doc_dirty := true;
+          schedule_flush h;
+          Search_index.schedule_sync search_index ~delay_ms:600
+            ~get_doc:get_live_doc ()));
 
     (* Watch pages/**/*.md for external edits by AI agents or text editors *)
     ignore
@@ -574,17 +601,14 @@ let main () =
                        | None -> false
                      in
                      if not unchanged then (
-                       let cur =
-                         Option.value (Automerge_ffi.doc_of_handle h)
-                           ~default:!last_doc
-                       in
+                       let cur = get_live_doc () in
                        let next =
                          Markdown.reconcile_page_md ~now cur ~rel_path:rel ~md
                        in
                        if next <> cur then (
                          Hashtbl.replace last_written_md rel md;
                          Hashtbl.replace suppress_watch_until rel (now +. 1200.0);
-                         Automerge_ffi.commit_doc_diff ~prev:cur ~next h;
+                         commit_live_doc ~prev:cur ~next ();
                          log_info
                            (Printf.sprintf
                               "Synced external Markdown edit (%s) -> Automerge"
@@ -758,15 +782,20 @@ let main () =
               if not (is_mcp_authorized req) then
                 Mcp_oauth.send_mcp_unauthorized req res
               else
+                let req_trace_id =
+                  let hdr = String.trim (Http.header req "x-trace-id") in
+                  if hdr <> "" then Some hdr else None
+                in
                 Http.read_body req (fun body ->
-                    Mcp.handle_http_post mcp_ctx body (fun (status, resp_opt) ->
+                    Mcp.handle_http_post ?trace_id:req_trace_id mcp_ctx body
+                      (fun (status, resp_opt, extra_hdrs) ->
+                        let hdrs = extra_hdrs @ Mcp_oauth.cors_headers in
                         match resp_opt with
                         | None ->
-                            Http.write_head res status Mcp_oauth.cors_headers;
+                            Http.write_head res status hdrs;
                             ignore (Js.Unsafe.meth_call res "end" [||])
                         | Some json ->
-                            Http.send_json ~extra_headers:Mcp_oauth.cors_headers
-                              res status json))
+                            Http.send_json ~extra_headers:hdrs res status json))
           | ("GET" | "DELETE"), "/mcp" ->
               if not (is_mcp_authorized req) then
                 Mcp_oauth.send_mcp_unauthorized req res

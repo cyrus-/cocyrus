@@ -11,3 +11,9 @@ let today_date () : Cocyrus_core.Date.t =
   let d = new%js Js.date_now in
   Cocyrus_core.Date.make ~year:d##getFullYear ~month:(d##getMonth + 1)
     ~day:d##getDate
+
+let perf_now_ms () : float =
+  try
+    let perf = Js.Unsafe.get Js.Unsafe.global (Js.string "performance") in
+    Js.float_of_number (Js.Unsafe.meth_call perf "now" [||])
+  with _ -> now_ms ()
