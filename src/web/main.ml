@@ -2468,6 +2468,7 @@ let boot () =
           Pomo_bar.update_live_tick_dom st)
         else (
           render_all ();
+          if was_loading then apply_url_deep_link ();
           if not pomo_only_change then
             Storage.fetch_agent_edits (function
               | Some res -> dispatch (State.Agent_edits_loaded res)
@@ -2523,7 +2524,8 @@ let boot () =
                 st.right_tabs <- [ todos_id ];
                 st.right_active_tab <- todos_id;
                 st.is_loading <- false;
-                render_all ()
+                render_all ();
+                apply_url_deep_link ()
               in
               Storage.load_dev_snapshot_if_needed (function
                 | Some snap -> finish_dev_boot snap
@@ -2856,6 +2858,70 @@ let boot () =
             save_and_render ();
             show_toast "Image added")
     | State.Show_toast msg -> show_toast msg
+
+  and apply_url_deep_link () =
+    try
+      let loc = win##.location in
+      let search = Js.to_string loc##.search in
+      let hash = Js.to_string loc##.hash in
+      let qs_raw =
+        if String.length search > 1 then search
+        else if String.length hash > 1 && hash.[0] = '#' then
+          let h = String.sub hash 1 (String.length hash - 1) in
+          if String.length h > 0 && h.[0] = '?' then h else "?" ^ h
+        else ""
+      in
+      if qs_raw <> "" then (
+        let ctor = Js.Unsafe.get Js.Unsafe.global (Js.string "URLSearchParams") in
+        let params =
+          Js.Unsafe.new_obj ctor [| Js.Unsafe.inject (Js.string qs_raw) |]
+        in
+        let get_param k =
+          let v : Js.js_string Js.t Js.opt =
+            Js.Unsafe.meth_call params "get" [| Js.Unsafe.inject (Js.string k) |]
+          in
+          match Js.Opt.to_option v with
+          | Some s ->
+              let t = String.trim (Js.to_string s) in
+              if t = "" then None else Some t
+          | None -> None
+        in
+        let block_param = get_param "block" in
+        let page_param = get_param "page" in
+        let panel_param = get_param "panel" in
+        (match block_param with
+        | Some bid -> (
+            (* Resolve page by live block lineage first so links survive page renames & moves *)
+            let resolved_pid =
+              match Doc.find_lineage st.doc bid with
+              | Some (pid, _) -> Some pid
+              | None -> (
+                  match page_param with
+                  | Some pid when Option.is_some (Doc.get_page st.doc pid) ->
+                      Some pid
+                  | _ -> None)
+            in
+            match resolved_pid with
+            | Some pid ->
+                dispatch (State.Jump_to_agent_edit { page_id = pid; block_id = bid })
+            | None -> ())
+        | None -> (
+            match page_param with
+            | Some spec -> (
+                match Doc.get_page st.doc spec with
+                | Some p ->
+                    dispatch (State.Open_page { page_id = p.id; zoom = None })
+                | None -> (
+                    match Doc.find_page_by_title st.doc spec with
+                    | Some p ->
+                        dispatch (State.Open_page { page_id = p.id; zoom = None })
+                    | None -> ()))
+            | None -> ()));
+        match panel_param with
+        | Some ("ai-edits" | "edits") ->
+            dispatch (State.Select_ai_tab State.Ai_edits)
+        | _ -> ())
+    with _ -> ()
   in
 
   (* Install Roam-style drag-across-blocks multi-selection listeners *)
@@ -3169,6 +3235,19 @@ let boot () =
               tick_pomo ();
               check_expired_snoozes ();
               dispatch State.Refresh_agent_edits);
+            Js._true))
+       Js._false);
+
+  ignore
+    (Dom_html.addEventListener win (Dom.Event.make "hashchange")
+       (Dom_html.handler (fun _ ->
+            if not st.is_loading then apply_url_deep_link ();
+            Js._true))
+       Js._false);
+  ignore
+    (Dom_html.addEventListener win (Dom.Event.make "popstate")
+       (Dom_html.handler (fun _ ->
+            if not st.is_loading then apply_url_deep_link ();
             Js._true))
        Js._false);
 
