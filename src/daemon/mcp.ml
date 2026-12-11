@@ -226,6 +226,14 @@ let block_revision (doc : Doc.t) (blk : Doc.block) : string =
   let hex = Digest.to_hex (Digest.string payload) in
   "rev_" ^ String.sub hex 0 12
 
+(* Ordered child-list revision hash for position-sensitive sibling ordering
+   checks (#13 review). Ordinary block text edits use block_revision and do not
+   conflict when siblings are reordered; position-sensitive moves/inserts can
+   pass expected_children_revision on the destination parent. *)
+let children_revision (child_ids : Doc.block_id list) : string =
+  let hex = Digest.to_hex (Digest.string (String.concat "," child_ids)) in
+  "crev_" ^ String.sub hex 0 12
+
 let url_encode_component (s : string) : string =
   let buf = Buffer.create (String.length s * 3 / 2) in
   String.iter
@@ -938,7 +946,7 @@ let tools_list_json : Yojson.Safe.t =
         ();
       tool_def ~name:"get_page"
         ~description:
-          "Read a page as a compact indented outline (default), structured JSON tree (format=\"tree\"), or pre-order flat array (format=\"flat\"). Supports pagination via max_blocks + cursor; resumes cleanly after anchor block (returns stale_cursor if anchor is removed). Set headings_only=true to inspect H1-H3 headings."
+          "Read a page as a compact indented outline (default), structured JSON tree (format=\"tree\"), or pre-order flat array (format=\"flat\"). Supports pagination via max_blocks + cursor; resumes cleanly after anchor block (returns stale_cursor if anchor is removed). Tip: for multi-page programmatic reassembly, format=\"flat\" is simplest (every node carries parent_id and position); with format=\"tree\", any continuation node whose parent appeared on an earlier page is emitted at top level with its parent_id preserved so you can attach it to that parent's children. Set headings_only=true to inspect H1-H3 headings."
         ~properties:
           [
             ( "page",
@@ -965,7 +973,7 @@ let tools_list_json : Yojson.Safe.t =
         ~required:[ "page" ] ();
       tool_def ~name:"get_block"
         ~description:
-          "Read a specific block's subtree, revision hash, breadcrumb path, metadata, and references. Supports format=\"outline\"|\"tree\"|\"flat\" and pagination via max_blocks + cursor."
+          "Read a specific block's subtree, revision hash, children_revision (ordered child-list hash for position-sensitive edits), breadcrumb path, metadata, and references. Supports format=\"outline\"|\"tree\"|\"flat\" and pagination via max_blocks + cursor (prefer format=\"flat\" when stitching multiple pages; for format=\"tree\", attach continuation top-level nodes by parent_id)."
         ~properties:
           [
             ("block_id", prop_str "Target block ID.");
@@ -1016,6 +1024,10 @@ let tools_list_json : Yojson.Safe.t =
             ( "after_block_id",
               prop_str "Sibling block_id to insert immediately after when position=\"after\"."
             );
+            ( "expected_children_revision",
+              prop_str
+                "Optional children_revision hash of the target parent/page to detect concurrent sibling reorders before inserting."
+            );
             ( "reason",
               prop_str
                 "Short human-readable explanation shown in the user's Recent AI Edits panel."
@@ -1058,7 +1070,7 @@ let tools_list_json : Yojson.Safe.t =
         ~required:[ "block_id" ] ();
       tool_def ~name:"move_block"
         ~description:
-          "Move a block (and its entire subtree) to a new location (inside, before, or after target_block_id — works across pages). Supports optional expected_revision."
+          "Move a block (and its entire subtree) to a new location (inside, before, or after target_block_id — works across pages). Supports expected_revision (source block content/archived/snoozed_until/parent_id) and expected_children_revision (destination parent's ordered children hash, to detect same-parent sibling reorders)."
         ~properties:
           [
             ("source_block_id", prop_str "Block ID to move.");
@@ -1068,7 +1080,11 @@ let tools_list_json : Yojson.Safe.t =
                 "Where relative to target_block_id (default: \"inside\")." );
             ( "expected_revision",
               prop_str
-                "Optional optimistic-concurrency revision hash for source_block_id."
+                "Optional optimistic-concurrency revision hash for source_block_id (covers content, archived, snoozed_until, parent_id; ignores sibling index)."
+            );
+            ( "expected_children_revision",
+              prop_str
+                "Optional children_revision hash of the destination parent (target_block_id for inside, or target's parent for before/after) to fail with children_revision_conflict if siblings were reordered."
             );
             ( "reason",
               prop_str
@@ -1341,6 +1357,38 @@ let check_expected_revision (doc : Doc.t) (args : Yojson.Safe.t) (blk : Doc.bloc
                    match parent_id_of_block doc blk.id with
                    | Some p -> `String p
                    | None -> `Null );
+               ]))
+
+let check_expected_children_revision (doc : Doc.t) (args : Yojson.Safe.t)
+    (parent_ref : Doc.parent_ref) : (unit, Yojson.Safe.t) result =
+  match get_str_opt args "expected_children_revision" with
+  | None -> Ok ()
+  | Some raw when String.trim raw = "" -> Ok ()
+  | Some expected ->
+      let expected = String.trim expected in
+      let kids = Ops.get_children doc parent_ref in
+      let current = children_revision kids in
+      if expected = current then Ok ()
+      else
+        let parent_id =
+          match parent_ref with
+          | Doc.Page_root pid -> pid
+          | Doc.Block_parent bid -> bid
+        in
+        Error
+          (tool_err_json
+             (`Assoc
+               [
+                 ("ok", `Bool false);
+                 ("error", `String "children_revision_conflict");
+                 ( "message",
+                   `String
+                     "Destination parent's child order changed since expected_children_revision was read. Re-read parent and retry."
+                 );
+                 ("parent_id", `String parent_id);
+                 ("expected_children_revision", `String expected);
+                 ("current_children_revision", `String current);
+                 ("current_children", `List (List.map (fun s -> `String s) kids));
                ]))
 
 let call_tool ?(tm = make_timing ()) ?public_origin
@@ -1711,6 +1759,7 @@ let call_tool ?(tm = make_timing ()) ?public_origin
                             ("title", `String page.title);
                             ("kind", `String (page_kind_str page.kind));
                             ("pinned", `Bool page.pinned);
+                            ("children_revision", `String (children_revision page.children));
                             ("page_url", make_page_url public_origin page.id);
                             ("format", `String format);
                             ("blocks_shown", `Int pg.returned_count);
@@ -1807,6 +1856,7 @@ let call_tool ?(tm = make_timing ()) ?public_origin
                             | None -> `Null );
                           ("content", `String blk.content);
                           ("revision", `String (block_revision doc blk));
+                          ("children_revision", `String (children_revision blk.children));
                           ( "block_url",
                             make_block_url public_origin ~page_id:pid
                               ~block_id:blk.id );
@@ -1866,8 +1916,11 @@ let call_tool ?(tm = make_timing ()) ?public_origin
                           "Specify either parent_block_id (recommended for categorized todos) or page.")
               in
               match target_res with
-              | Error msg -> Error msg
-              | Ok (doc1, parent_ref) ->
+              | Error msg -> Error (`Msg msg)
+              | Ok (doc1, parent_ref) -> (
+                  match check_expected_children_revision doc1 args parent_ref with
+                  | Error err_json -> Error (`Json err_json)
+                  | Ok () ->
                   let doc2, root_ids_rev, all_ids_rev =
                     List.fold_left
                       (fun (d, rids, aids) sp ->
@@ -1910,13 +1963,17 @@ let call_tool ?(tm = make_timing ()) ?public_origin
                         | _ -> doc3)
                     | Doc.Page_root _ -> doc3
                   in
-                  Ok (doc4, root_ids, all_ids))
+                  Ok (doc4, parent_ref, root_ids, all_ids)))
         in
         tm.mutation_ms <- tm.mutation_ms +. (perf_now_ms () -. t_mut0);
         match target_res_and_doc with
-        | Error msg -> cb (tool_err msg)
-        | Ok (doc4, root_ids, all_ids) ->
+        | Error (`Msg msg) -> cb (tool_err msg)
+        | Error (`Json err_json) -> cb err_json
+        | Ok (doc4, parent_ref, root_ids, all_ids) ->
             commit_tracked ~prev:doc ~next:doc4 ~dirty;
+            let parent_crev =
+              children_revision (Ops.get_children doc4 parent_ref)
+            in
             let first_id = List.hd root_ids in
             let pid, ptitle, crumb = breadcrumb_of_block doc4 first_id in
             let first_content = (List.hd specs).spec_content in
@@ -1962,6 +2019,7 @@ let call_tool ?(tm = make_timing ()) ?public_origin
                       ("breadcrumb", `String crumb);
                       ("block_id", `String first_id);
                       ("revision", `String first_rev);
+                      ("parent_children_revision", `String parent_crev);
                       ( "created_block_ids",
                         `List (List.map (fun s -> `String s) all_ids) );
                     ]
@@ -2115,6 +2173,19 @@ let call_tool ?(tm = make_timing ()) ?public_origin
               | "after" -> Ops.After
               | _ -> Ops.Inside
             in
+            let dest_parent_opt =
+              match placement with
+              | Ops.Inside -> Some (Doc.Block_parent tgt_id)
+              | Ops.Before | Ops.After -> Doc.find_parent doc tgt_id
+            in
+            let crev_check =
+              match dest_parent_opt with
+              | Some dp -> check_expected_children_revision doc args dp
+              | None -> Ok ()
+            in
+            match crev_check with
+            | Error err_json -> cb err_json
+            | Ok () ->
             let _, _, old_crumb = breadcrumb_of_block doc src_id in
             let t_mut0 = perf_now_ms () in
             let next_doc, dirty =

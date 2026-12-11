@@ -274,8 +274,244 @@ async function testMultiWriterAndTiming() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// PR #13 tests: Pagination, tree reassembly, containers, revisions, links
+// ---------------------------------------------------------------------------
+async function testReadsOverviewRevisionsAndLinks() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cocyrus-test-pr13-"));
+  const port = 4313;
+  const tok = "pr13-token";
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const fwd = {
+    "X-Forwarded-Proto": "https",
+    "X-Forwarded-Prefix": "/cocyrus",
+    "X-Forwarded-Host": "purkinje.eecs.umich.edu",
+  };
+  const daemon = startDaemon({ dataDir: tmpDir, port, authToken: tok });
+  const { tool } = makeClient(baseUrl, tok);
+
+  try {
+    await waitDaemonReady(baseUrl);
+
+    // 1. Clickable URLs (#6): unconfigured vs forwarded public origin + Unicode title
+    const unconf = await tool("create_blocks", {
+      page: "Local Only",
+      content: "Secret note content",
+    });
+    assert(
+      !unconf.isError &&
+        unconf.json.urls_configured === false &&
+        unconf.json.page_url === null &&
+        unconf.json.block_url === null,
+      "unconfigured origin returns explicit nulls"
+    );
+
+    const kids326 = [];
+    for (let g = 1; g <= 27; g++) {
+      const sub = [];
+      for (let i = 1; i <= 11; i++) sub.push({ content: `Leaf ${g}.${i}` });
+      kids326.push({ content: `Group ${g}`, children: sub });
+    }
+    kids326.push({ content: "Tail A" }, { content: "Tail B" });
+    const c327 = await tool(
+      "create_blocks",
+      {
+        page: "Café Research Notes — 2026",
+        blocks: [{ content: "# Root 327 Section", children: kids326 }],
+        reason: "Seed 327 blocks",
+      },
+      { extraHeaders: fwd }
+    );
+    assert(c327.json.created_block_ids.length === 327, "327 blocks created");
+    assert(c327.json.root_block_ids.length === 1, "1 root block separated");
+    assert(
+      c327.json.urls_configured === true &&
+        c327.json.block_url.includes(`&block=${c327.json.root_block_ids[0]}`) &&
+        c327.json.edits_url === "https://purkinje.eecs.umich.edu/cocyrus/?panel=ai-edits",
+      "public stable-ID URLs returned"
+    );
+
+    const rootId = c327.json.root_block_ids[0];
+
+    // 2. Paginated format="tree" reassembly across nested boundaries vs unpaginated tree (#2, #3)
+    const unpaginated = await tool("get_block", {
+      block_id: rootId,
+      format: "tree",
+      max_blocks: 500,
+      max_depth: 10,
+    });
+    assert(!unpaginated.json.truncated, "unpaginated read complete");
+
+    const byId = new Map();
+    const stitchedRoots = [];
+    let cursor = null;
+    let pageCount = 0;
+    const stripMeta = (nodes) =>
+      nodes.map((n) => ({
+        block_id: n.block_id,
+        content: n.content,
+        children: stripMeta(n.children || []),
+      }));
+    const indexNodes = (nodes) => {
+      for (const n of nodes) {
+        const clone = { block_id: n.block_id, content: n.content, children: [] };
+        byId.set(n.block_id, clone);
+        if (n.parent_id && byId.has(n.parent_id)) {
+          byId.get(n.parent_id).children.push(clone);
+        } else {
+          stitchedRoots.push(clone);
+        }
+        if (n.children && n.children.length > 0) indexNodes(n.children);
+      }
+    };
+    while (true) {
+      const args = { block_id: rootId, format: "tree", max_blocks: 40, max_depth: 10 };
+      if (cursor) args.cursor = cursor;
+      const r = await tool("get_block", args);
+      assert(!r.isError, `tree page ${pageCount} failed: ${r.text}`);
+      pageCount++;
+      indexNodes(r.json.tree);
+      if (!r.json.truncated) break;
+      cursor = r.json.next_cursor;
+    }
+    assert(pageCount === 9, `expected 9 pages of 40 for 327 blocks, got ${pageCount}`);
+    assert(
+      JSON.stringify(stitchedRoots) === JSON.stringify(stripMeta(unpaginated.json.tree)),
+      "reassembled paginated tree matches unpaginated tree identically (structure & sibling order)"
+    );
+
+    // Depth-limited vs truncated + stale cursor
+    const depthLim = await tool("get_block", {
+      block_id: rootId,
+      format: "tree",
+      max_depth: 1,
+      max_blocks: 200,
+    });
+    assert(depthLim.json.depth_limited === true && depthLim.json.truncated === false, "depth_limited != truncated");
+
+    const p1 = await tool("get_block", { block_id: rootId, format: "flat", max_blocks: 5 });
+    await tool("archive_block", { block_id: p1.json.blocks[4].block_id, permanent: true });
+    const stale = await tool("get_block", {
+      block_id: rootId,
+      format: "flat",
+      max_blocks: 5,
+      cursor: p1.json.next_cursor,
+    });
+    assert(stale.isError && stale.json.error === "stale_cursor", "stale_cursor on deleted anchor");
+
+    // 3. Container overview (#5)
+    await tool("create_blocks", {
+      page: "Container Overview Test",
+      blocks: [
+        {
+          content: "# Top H1",
+          children: [
+            {
+              content: "## Mid H2",
+              children: [
+                { content: "### Deep H3", children: [{ content: "TODO Leaf" }] },
+                { content: "Ordinary Parent", children: [{ content: "TODO Sub" }] },
+                { content: "TODO Project Container", children: [{ content: "TODO Step" }] },
+                { content: "TODO Bare Leaf" },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    const ovCont = await tool("get_workspace_overview", {
+      include_containers: true,
+      page: "Container Overview Test",
+      max_depth: 4,
+      suppress_leaves: true,
+    });
+    const kinds = Object.fromEntries(ovCont.json.containers.map((c) => [c.label, c.kind]));
+    assert(
+      kinds["Top H1"] === "h1" &&
+        kinds["Mid H2"] === "h2" &&
+        kinds["Deep H3"] === "h3" &&
+        kinds["Ordinary Parent"] === "parent" &&
+        kinds["Project Container"] === "todo_container" &&
+        !("Bare Leaf" in kinds),
+      "container overview includes H1/H2/H3/parent/todo_container and suppresses leaves"
+    );
+
+    // 4. Optimistic concurrency + same-parent sibling reorder (#10 + PR #13 review)
+    const ordSetup = await tool("create_blocks", {
+      page: "Reorder Guard Page",
+      blocks: [
+        {
+          content: "## Parent List",
+          children: [
+            { content: "TODO Sibling A" },
+            { content: "TODO Sibling B" },
+            { content: "TODO Sibling C" },
+          ],
+        },
+      ],
+    });
+    const parentId = ordSetup.json.root_block_ids[0];
+    const parentRead = await tool("get_block", { block_id: parentId, format: "flat" });
+    const crev1 = parentRead.json.children_revision;
+    const [sibA, sibB, sibC] = parentRead.json.blocks.slice(1);
+    assert(crev1 && crev1.startsWith("crev_"), "children_revision returned on parent");
+
+    // User reorders Sibling C before Sibling A within the SAME parent
+    const reorder = await tool("move_block", {
+      source_block_id: sibC.block_id,
+      target_block_id: sibA.block_id,
+      placement: "before",
+    });
+    assert(!reorder.isError, "same-parent reorder succeeded");
+
+    // Ordinary text edit on Sibling B with its original expected_revision STILL succeeds!
+    const textEditAfterReorder = await tool("update_block", {
+      block_id: sibB.block_id,
+      expected_revision: sibB.revision,
+      content: "TODO Sibling B edited cleanly",
+    });
+    assert(
+      !textEditAfterReorder.isError,
+      "ordinary text edit does not spuriously conflict when a sibling reorders"
+    );
+
+    // Position-sensitive move guarded by stale expected_children_revision FAILS cleanly!
+    const staleMove = await tool("move_block", {
+      source_block_id: sibA.block_id,
+      target_block_id: sibB.block_id,
+      placement: "after",
+      expected_children_revision: crev1,
+    });
+    assert(
+      staleMove.isError && staleMove.json.error === "children_revision_conflict",
+      `expected children_revision_conflict, got ${staleMove.text}`
+    );
+
+    // Text edit with stale expected_revision fails with revision_conflict leaving user edit intact
+    const staleText = await tool("update_block", {
+      block_id: sibB.block_id,
+      expected_revision: sibB.revision,
+      content: "Should not overwrite",
+    });
+    assert(
+      staleText.isError &&
+        staleText.json.error === "revision_conflict" &&
+        staleText.json.current_content === "TODO Sibling B edited cleanly",
+      "stale text edit returns revision_conflict with current state"
+    );
+
+    console.log(
+      "[PASS] PR #13: paginated tree reassembly, containers, clickable URLs, revision & children_revision guards"
+    );
+  } finally {
+    await daemon.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   await testMultiWriterAndTiming();
+  await testReadsOverviewRevisionsAndLinks();
   console.log("ALL MCP DAEMON REGRESSION TESTS PASSED!");
   process.exit(0);
 }
