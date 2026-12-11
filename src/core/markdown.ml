@@ -1009,20 +1009,34 @@ let export_subtree_md ~(format : export_format) ~(include_archived : bool)
                       else
                         let indent = String.make (list_depth * 2) ' ' in
                         let lines = String.split_on_char '\n' blk.content in
-                        (match lines with
-                        | [] -> ()
-                        | first :: rest ->
-                            Buffer.add_string buf indent;
-                            Buffer.add_string buf "- ";
-                            Buffer.add_string buf first;
-                            Buffer.add_char buf '\n';
-                            List.iter
-                              (fun l ->
+                        if
+                          list_depth > 0
+                          && (is_fenced_code_block content
+                             || is_pipe_table_block content)
+                        then
+                          List.iter
+                            (fun l ->
+                              if l = "" then Buffer.add_char buf '\n'
+                              else (
                                 Buffer.add_string buf indent;
-                                Buffer.add_string buf "  ";
                                 Buffer.add_string buf l;
-                                Buffer.add_char buf '\n')
-                              rest);
+                                Buffer.add_char buf '\n'))
+                            lines
+                        else
+                          (match lines with
+                          | [] -> ()
+                          | first :: rest ->
+                              Buffer.add_string buf indent;
+                              Buffer.add_string buf "- ";
+                              Buffer.add_string buf first;
+                              Buffer.add_char buf '\n';
+                              List.iter
+                                (fun l ->
+                                  Buffer.add_string buf indent;
+                                  Buffer.add_string buf "  ";
+                                  Buffer.add_string buf l;
+                                  Buffer.add_char buf '\n')
+                                rest);
                         if depth < max_depth && kids <> [] then
                           emit_list visited (depth + 1) (list_depth + 1) kids)
             ids

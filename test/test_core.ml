@@ -1174,7 +1174,26 @@ TODO Verify benchmarks
   Alcotest.(check string) "roundtrip preserves fenced code"
     code_blk.text (List.nth rh2.children 3).text;
   Alcotest.(check string) "roundtrip preserves pipe table"
-    tbl_blk.text (List.nth rh2.children 4).text
+    tbl_blk.text (List.nth rh2.children 4).text;
+
+  (* Fenced code block nested inside a bullet list item also round-trips cleanly *)
+  let nested_md =
+    "- Parent bullet\n  ```sh\n  # comment\n\n  echo hi\n  ```\n"
+  in
+  let nested_nodes = Markdown.parse_document_md nested_md in
+  Alcotest.(check int) "nested bullet has 1 code child" 1
+    (List.length (List.hd nested_nodes).children);
+  let doc2, page2 = Ops.ensure_page ~now Doc.empty "NestedCode" in
+  let doc2, nroot = insert_node doc2 (List.hd nested_nodes) in
+  let doc2 = Ops.list_replace_children doc2 (Doc.Page_root page2.id) [ nroot ] in
+  let exp_nested =
+    Markdown.export_subtree_md ~format:Markdown.Export_document
+      ~include_archived:false ~max_depth:8 doc2 [ nroot ]
+  in
+  let reparsed_nested = Markdown.parse_document_md exp_nested in
+  Alcotest.(check string) "nested fenced code roundtrips verbatim"
+    (List.hd (List.hd nested_nodes).children).text
+    (List.hd (List.hd reparsed_nested).children).text
 
 let () =
   Alcotest.run "cocyrus_core"

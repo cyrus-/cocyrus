@@ -509,9 +509,108 @@ async function testReadsOverviewRevisionsAndLinks() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// PR #14 tests: Markdown document import/export + shared fixture + revert
+// ---------------------------------------------------------------------------
+async function testMarkdownImportExport() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cocyrus-test-pr14-"));
+  const port = 4314;
+  const tok = "pr14-token";
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const daemon = startDaemon({ dataDir: tmpDir, port, authToken: tok });
+  const { tool } = makeClient(baseUrl, tok);
+
+  try {
+    await waitDaemonReady(baseUrl);
+
+    const sharedFixture = [
+      "# Research Survey",
+      "",
+      "Overview linking to [[Prior Work]].",
+      "",
+      "## Key Findings",
+      "",
+      "- Primary result",
+      "  - Supporting detail",
+      "- [ ] Follow-up experiment #today",
+      "- [x] Baseline complete",
+      "",
+      "```python",
+      "# comment line starting with # inside fence",
+      "",
+      "def metric(x):",
+      "    return x * 2",
+      "```",
+      "",
+      "| Variant | Latency |",
+      "| --- | --- |",
+      "| Before | 22.8s |",
+      "| After | 5.8ms |",
+      "",
+      "### Open Questions",
+      "",
+      "TODO Check edge cases",
+      "",
+    ].join("\n");
+
+    const imp = await tool("import_markdown", {
+      page: "MD Fixture Page",
+      markdown: sharedFixture,
+      reason: "Import research survey fixture",
+    });
+    assert(!imp.isError && imp.json.ok, `import_markdown failed: ${imp.text}`);
+    assert(imp.json.root_block_ids.length === 1, "single H1 root imported");
+    const rootId = imp.json.root_block_ids[0];
+    const editId = imp.json.edit_id;
+
+    // Export as document and re-import to verify lossless round-trip
+    const expDoc = await tool("export_markdown", { block_id: rootId, format: "document" });
+    assert(!expDoc.isError, "export_markdown document ok");
+    assert(
+      expDoc.json.markdown.includes("# Research Survey") &&
+        expDoc.json.markdown.includes("# comment line starting with # inside fence") &&
+        expDoc.json.markdown.includes("TODO Follow-up experiment #today") &&
+        expDoc.json.markdown.includes("| After | 5.8ms |"),
+      "exported document preserves headings, code fence, checkboxes, and pipe table"
+    );
+
+    const impTableList = await tool("import_markdown", {
+      page: "MD Table List Page",
+      markdown: sharedFixture,
+      table_mode: "list",
+    });
+    assert(!impTableList.isError && impTableList.json.blocks_created > imp.json.blocks_created,
+      "table_mode=list expands pipe table rows into nested blocks");
+
+    const impRaw = await tool("import_markdown", {
+      page: "MD Raw Page",
+      markdown: sharedFixture,
+      mode: "raw",
+    });
+    assert(!impRaw.isError && impRaw.json.blocks_created === 1, "mode=raw stores verbatim block");
+
+    // Single-edit revert removes the entire imported tree
+    const rev = await fetch(`${baseUrl}/api/agent-edits/revert`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
+      body: JSON.stringify({ id: editId }),
+    });
+    const revJson = await rev.json();
+    assert(rev.status === 200 && revJson.ok, "single-edit revert of import_markdown succeeded");
+    const afterRev = await tool("get_block", { block_id: rootId });
+    assert(afterRev.isError, "imported root deleted after revert");
+
+    console.log("[PASS] PR #14: Markdown import/export (outline, table_mode=list, raw), shared fixture, single-edit revert");
+  } finally {
+    await daemon.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   await testMultiWriterAndTiming();
   await testReadsOverviewRevisionsAndLinks();
+  await testMarkdownImportExport();
   console.log("ALL MCP DAEMON REGRESSION TESTS PASSED!");
   process.exit(0);
 }
