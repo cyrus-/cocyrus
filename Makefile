@@ -13,7 +13,7 @@ else
 DUNE := opam exec -- dune
 endif
 
-.PHONY: submodules sync-install vendor build release test serve daemon deploy-web deploy-local deploy-web-remote deploy-remote install-service uninstall-service backup-now import-snapshot import-roam clean
+.PHONY: submodules sync-install vendor build release test test-daemon test-all serve daemon deploy-web deploy-local deploy-web-remote deploy-remote install-service uninstall-service backup-now import-snapshot import-roam clean
 
 sync-install:
 	cd sync && npm install
@@ -34,6 +34,11 @@ release: vendor
 
 test: submodules
 	$(DUNE) runtest
+
+test-daemon: release
+	node test/test_mcp_daemon.mjs
+
+test-all: test test-daemon
 
 # Dev sandbox server (isolated localStorage — cannot modify ~/cocyrus-data)
 serve: build
