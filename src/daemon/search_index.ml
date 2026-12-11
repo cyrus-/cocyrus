@@ -185,6 +185,43 @@ let search (t : t) ~query ?page_id ?under ?(todo_status = "any")
                     ])));
        |])
 
+let find_similar_by_block (t : t) ?block_id ~seed_text ?exclude_page_id
+    ?(include_archived = false) ?(limit = 15) (cb : Yojson.Safe.t -> unit) :
+    unit =
+  let opt_str = function
+    | Some s when String.trim s <> "" -> Js.Unsafe.inject (Js.string s)
+    | _ -> Js.Unsafe.inject Js.null
+  in
+  let opts =
+    Js.Unsafe.obj
+      [|
+        ("blockId", opt_str block_id);
+        ("seedText", Js.Unsafe.inject (Js.string seed_text));
+        ("excludePageId", opt_str exclude_page_id);
+        ("includeArchived", Js.Unsafe.inject (Js.bool include_archived));
+        ("limit", Js.Unsafe.inject limit);
+      |]
+  in
+  let prom = Js.Unsafe.meth_call t.engine "searchSimilarByBlock" [| opts |] in
+  ignore
+    (Js.Unsafe.meth_call prom "then"
+       [|
+         Js.Unsafe.inject (Js.wrap_callback (fun res -> cb (json_of_js res)));
+         Js.Unsafe.inject
+           (Js.wrap_callback (fun err ->
+                let msg =
+                  try Js.to_string (Js.Unsafe.get err (Js.string "message"))
+                  with _ -> "similarity search error"
+                in
+                cb
+                  (`Assoc
+                    [
+                      ("modeUsed", `String "error");
+                      ("fallbackReason", `String msg);
+                      ("results", `List []);
+                    ])));
+       |])
+
 let close (t : t) : unit =
   (match t.sync_timer with
   | Some tid ->

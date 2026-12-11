@@ -335,6 +335,20 @@ let verify_bearer_token (t : t) (req : Http.req) : bool =
           tk.expires_at > now && constant_time_equal tk.access_token tok)
         t.tokens
 
+let identify_bearer_client (t : t) (req : Http.req) : string option =
+  match extract_bearer req with
+  | None -> None
+  | Some tok ->
+      let now = now_ms () in
+      match
+        List.find_opt
+          (fun (tk : oauth_token) ->
+            tk.expires_at > now && constant_time_equal tk.access_token tok)
+          t.tokens
+      with
+      | Some tk -> Some ("oauth:" ^ tk.client_id)
+      | None -> None
+
 let send_mcp_unauthorized (req : Http.req) (res : Http.res) =
   let base = public_base_url req in
   let www_auth =

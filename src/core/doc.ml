@@ -334,12 +334,23 @@ let parent_index_of doc =
    incrementally by Ops primitives so Query.eval (#today, #tag, [[link]]) and
    backlinks_for_page run in O(matches) (< 0.05ms) instead of scanning 20k blocks! *)
 let block_link_keys (content : string) : string list =
-  if not (String.contains content '#' || String.contains content '[') then []
-  else
-    Syntax.extract_page_links content
-    |> List.filter_map (fun l ->
-           let k = String.lowercase_ascii (String.trim l) in
-           if k = "" then None else Some k)
+  let page_keys =
+    if not (String.contains content '#' || String.contains content '[') then []
+    else
+      Syntax.extract_page_links content
+      |> List.filter_map (fun l ->
+             let k = String.lowercase_ascii (String.trim l) in
+             if k = "" then None else Some k)
+  in
+  let ref_keys =
+    if not (String.contains content '(') then []
+    else
+      Syntax.extract_block_refs content
+      |> List.filter_map (fun r ->
+             let k = String.lowercase_ascii (String.trim r) in
+             if k = "" then None else Some ("ref:" ^ k))
+  in
+  page_keys @ ref_keys
 
 let link_index_cache : (t * (string, StringSet.t) Hashtbl.t) option ref =
   ref None

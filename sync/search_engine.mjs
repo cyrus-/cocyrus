@@ -609,6 +609,79 @@ export function createSearchEngine({ dataDir, logInfo, logErr }) {
     };
   }
 
+  async function searchSimilarByBlock(rawOpts) {
+    const blockId = String(rawOpts?.blockId || "").trim();
+    const seedText = String(rawOpts?.seedText || "").trim();
+    const excludePageId = rawOpts?.excludePageId ? String(rawOpts.excludePageId) : null;
+    const includeArchived = Boolean(rawOpts?.includeArchived);
+    const limit = Math.max(1, Math.min(50, Number(rawOpts?.limit) || 15));
+
+    let seedVec = blockId ? vecMap.get(blockId) || null : null;
+    if (!seedVec && modelReady && seedText) {
+      seedVec = await embedQuery(seedText);
+    }
+
+    if (seedVec && vecMap.size > 0) {
+      const scored = [];
+      for (const [id, vec] of vecMap) {
+        if (blockId && id === blockId) continue;
+        const m = metaMap.get(id);
+        if (!m) continue;
+        if (!includeArchived && m.archived) continue;
+        if (excludePageId && m.pageId === excludePageId) continue;
+        const sim = dotProduct(seedVec, vec);
+        if (sim >= 0.42) {
+          scored.push([id, sim, m]);
+        }
+      }
+      scored.sort((a, b) => b[1] - a[1]);
+      return {
+        modeUsed: "semantic",
+        fallbackReason: null,
+        results: scored.slice(0, limit).map(([id, sim, m]) => ({
+          blockId: id,
+          pageId: m.pageId,
+          pageTitle: m.pageTitle,
+          pageKind: m.pageKind,
+          breadcrumb: m.breadcrumb,
+          content: m.content,
+          todoStatus: m.todoStatus,
+          archived: m.archived,
+          snoozed: m.snoozed,
+          score: Number(sim.toFixed(4)),
+          vectorScore: Number(sim.toFixed(4)),
+          matchType: "semantic",
+        })),
+      };
+    }
+
+    // Fallback: BM25 lexical similarity using the seed block's text when embeddings are unavailable
+    const fallbackReason = modelError
+      ? `Embeddings unavailable (${modelError}); fell back to BM25 lexical similarity.`
+      : !modelReady
+        ? "Embedding model still loading; fell back to BM25 lexical similarity."
+        : "Seed block embedding unavailable; fell back to BM25 lexical similarity.";
+
+    if (!seedText) {
+      return { modeUsed: "keyword-fallback", fallbackReason, results: [] };
+    }
+    const kw = await searchHybrid({
+      query: seedText,
+      mode: "keyword",
+      includeArchived,
+      limit: Math.min(50, limit + 10),
+    });
+    const filtered = (kw.results || [])
+      .filter((r) => (!blockId || r.blockId !== blockId) && (!excludePageId || r.pageId !== excludePageId))
+      .slice(0, limit)
+      .map((r) => ({ ...r, matchType: "keyword_fallback" }));
+    return {
+      modeUsed: "keyword-fallback",
+      fallbackReason,
+      results: filtered,
+    };
+  }
+
   function status() {
     return {
       dbPath,
@@ -641,5 +714,5 @@ export function createSearchEngine({ dataDir, logInfo, logErr }) {
     } catch {}
   }
 
-  return { syncBlocks, searchHybrid, status, close };
+  return { syncBlocks, searchHybrid, searchSimilarByBlock, status, close };
 }
