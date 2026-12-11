@@ -275,6 +275,7 @@ let main () =
         "models/";
         "agent-edits.json";
         "mcp-oauth.json";
+        "mcp-idempotency.json";
       ];
   let agents_path = path_join [ data_dir; "AGENTS.md" ] in
   if not (exists_sync agents_path) then
@@ -558,12 +559,16 @@ let main () =
           ~get_doc:get_live_doc ())
     in
 
+    let mcp_idempotency =
+      Mcp_idempotency.create ~data_dir ~workspace_id:doc_url
+    in
     let mcp_ctx : Mcp.ctx =
       {
         get_doc = get_live_doc;
         commit_doc = commit_live_doc;
         search_index;
         agent_log;
+        idempotency = mcp_idempotency;
       }
     in
 
@@ -810,9 +815,16 @@ let main () =
                     then Some (strip_slash (Mcp_oauth.public_base_url req))
                     else None
                 in
+                let caller_id =
+                  match Mcp_oauth.identify_bearer_client mcp_oauth req with
+                  | Some cid -> cid
+                  | None ->
+                      if auth_enabled || mcp_token <> "" then "static-token"
+                      else "anonymous"
+                in
                 Http.read_body req (fun body ->
                     Mcp.handle_http_post ?trace_id:req_trace_id ?public_origin
-                      mcp_ctx body
+                      ~caller_id mcp_ctx body
                       (fun (status, resp_opt, extra_hdrs) ->
                         let hdrs = extra_hdrs @ Mcp_oauth.cors_headers in
                         match resp_opt with

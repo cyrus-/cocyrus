@@ -16,6 +16,7 @@ type ctx = {
   commit_doc : ?dirty:Doc.dirty_set -> prev:Doc.t -> next:Doc.t -> unit -> unit;
   search_index : Search_index.t;
   agent_log : Agent_log.t;
+  idempotency : Mcp_idempotency.t;
 }
 
 (* Compact instructions returned on `initialize` to avoid bloating clients that
@@ -914,9 +915,63 @@ let tools_list_json : Yojson.Safe.t =
             ( "mode",
               prop_enum [ "hybrid"; "keyword"; "semantic" ]
                 "Search mode (default: \"hybrid\")." );
+            ( "group_by_page",
+              prop_bool
+                "If true, also return results grouped by page in grouped_by_page (default: false)."
+            );
+            ( "include_parent",
+              prop_bool
+                "If true, include direct parent preview on each hit (default: false)."
+            );
+            ( "context_children",
+              prop_int
+                "Number of direct child previews to include per hit (0-10, default: 5)."
+            );
             ("limit", prop_int "Max results to return (1-50, default: 15).");
           ]
         ~required:[ "query" ] ();
+      tool_def ~name:"find_related"
+        ~description:
+          "Find related notes, explicit backlinks ([[Page]] and ((block_id))), optional unlinked mentions, and semantic/BM25 similarity matches seeded from a block_id or page. Distinguishes explicit_backlink, unlinked_mention, semantic, and keyword_fallback hits, and optionally groups results by page with bounded parent/child context."
+        ~properties:
+          [
+            ( "block_id",
+              prop_str
+                "Seed block ID for similarity, backlinks, and mentions (provide block_id or page)."
+            );
+            ( "page",
+              prop_str
+                "Seed page identifier (used if block_id is omitted, or to specify page context)."
+            );
+            ( "exclude_same_page",
+              prop_bool
+                "Exclude matches on the seed block's own page (default: true)."
+            );
+            ( "include_backlinks",
+              prop_bool
+                "Include explicit [[Page]] and ((block_id)) backlinks (default: true)."
+            );
+            ( "include_unlinked_mentions",
+              prop_bool
+                "Include unlinked case-insensitive textual mentions of the seed title/heading (default: false)."
+            );
+            ( "include_semantic",
+              prop_bool
+                "Include embedding similarity matches, with automatic BM25 fallback when embeddings are unavailable (default: true)."
+            );
+            ( "include_archived",
+              prop_bool "Include archived blocks (default: false)." );
+            ( "group_by_page",
+              prop_bool
+                "Include unified grouped_by_page summary with bounded parent/child context (default: true)."
+            );
+            ( "context_children",
+              prop_int
+                "Number of child previews per hit (0-10, default: 3)." );
+            ( "limit",
+              prop_int "Max results per match category (1-50, default: 15)." );
+          ]
+        ();
       tool_def ~name:"query"
         ~description:
           "Evaluate cocyrus's native structured query DSL across the workspace. Examples: \"#today open\", \"under:\\\"Deep Work\\\" #today\", \"from:[[Long-Term Todos]] doing\", \"[[Project X]]\", \"has:pomo\"."
@@ -1028,6 +1083,10 @@ let tools_list_json : Yojson.Safe.t =
               prop_str
                 "Optional children_revision hash of the target parent/page to detect concurrent sibling reorders before inserting."
             );
+            ( "idempotency_key",
+              prop_str
+                "Optional caller- and workspace-scoped idempotency key (24h retention, persists across restarts). Replaying with the same payload returns the original receipt without duplicating writes; reusing with a different payload fails with idempotency_conflict."
+            );
             ( "reason",
               prop_str
                 "Short human-readable explanation shown in the user's Recent AI Edits panel."
@@ -1062,6 +1121,8 @@ let tools_list_json : Yojson.Safe.t =
                 "Optional ISO date/timestamp (e.g. \"2026-12-10\") to snooze until, or \"\" to unsnooze."
             );
             ("archived", prop_bool "Set archived state (true/false).");
+            ( "idempotency_key",
+              prop_str "Optional idempotency key (24h persistent retention)." );
             ( "reason",
               prop_str
                 "Short human-readable explanation shown in the user's Recent AI Edits panel."
@@ -1070,7 +1131,7 @@ let tools_list_json : Yojson.Safe.t =
         ~required:[ "block_id" ] ();
       tool_def ~name:"move_block"
         ~description:
-          "Move a block (and its entire subtree) to a new location (inside, before, or after target_block_id — works across pages). Supports expected_revision (source block content/archived/snoozed_until/parent_id) and expected_children_revision (destination parent's ordered children hash, to detect same-parent sibling reorders)."
+          "Move a block (and its entire subtree) to a new location (inside, before, or after target_block_id — works across pages). Supports expected_revision (source block), expected_children_revision (destination parent sibling order), and idempotency_key; one-click revertible."
         ~properties:
           [
             ("source_block_id", prop_str "Block ID to move.");
@@ -1086,6 +1147,8 @@ let tools_list_json : Yojson.Safe.t =
               prop_str
                 "Optional children_revision hash of the destination parent (target_block_id for inside, or target's parent for before/after) to fail with children_revision_conflict if siblings were reordered."
             );
+            ( "idempotency_key",
+              prop_str "Optional idempotency key (24h persistent retention)." );
             ( "reason",
               prop_str
                 "Short human-readable explanation shown in the user's Recent AI Edits panel."
@@ -1094,7 +1157,7 @@ let tools_list_json : Yojson.Safe.t =
         ~required:[ "source_block_id"; "target_block_id" ] ();
       tool_def ~name:"archive_block"
         ~description:
-          "Archive a block (default, non-destructive — moves it into the collapsed Archived drawer). Set permanent=true ONLY if the user explicitly asked to permanently delete it. Supports optional expected_revision."
+          "Archive a block (default, non-destructive — moves it into the collapsed Archived drawer). Set permanent=true ONLY if the user explicitly asked to permanently delete it. Supports optional expected_revision and idempotency_key."
         ~properties:
           [
             ("block_id", prop_str "Block ID to archive or delete.");
@@ -1106,12 +1169,41 @@ let tools_list_json : Yojson.Safe.t =
               prop_bool
                 "If true, permanently delete the block and its subtree (default: false — archives instead)."
             );
+            ( "idempotency_key",
+              prop_str "Optional idempotency key (24h persistent retention)." );
             ( "reason",
               prop_str
                 "Short human-readable explanation shown in the user's Recent AI Edits panel."
             );
           ]
         ~required:[ "block_id" ] ();
+      tool_def ~name:"apply_edits"
+        ~description:
+          "Apply a sequence of mixed outline edits (create_block, update_block, move_block, archive_block) atomically as ONE reversible AI edit. Supports temp_id references across operations, expected_revision preconditions, cycle/reference validation before commit, dry_run=true, and idempotency_key."
+        ~properties:
+          [
+            ( "operations",
+              `Assoc
+                [
+                  ("type", `String "array");
+                  ( "description",
+                    `String
+                      "Ordered operations: { op: \"create_block\"|\"update_block\"|\"move_block\"|\"archive_block\", temp_id?, ... }. Earlier temp_ids can be referenced in later parent_block_id, after_block_id, block_id, source_block_id, or target_block_id fields."
+                  );
+                  ("items", `Assoc [ ("type", `String "object") ]);
+                ] );
+            ( "dry_run",
+              prop_bool
+                "If true, validate all operations and return the resolved id_map without mutating the document (default: false)."
+            );
+            ( "idempotency_key",
+              prop_str "Optional idempotency key (24h persistent retention)." );
+            ( "reason",
+              prop_str
+                "Single human-readable summary shown in the user's Recent AI Edits panel."
+            );
+          ]
+        ~required:[ "operations" ] ();
       tool_def ~name:"import_markdown"
         ~description:
           "Import a Markdown document into a page or under parent_block_id as structured outline blocks (headings, paragraphs, nested lists, fenced code kept intact, checkboxes -> TODO/DONE, zero empty blocks). Tables are preserved verbatim as Markdown blocks by default (table_mode=\"markdown\") or expanded into nested lists (table_mode=\"list\"); use mode=\"raw\" to store the entire Markdown verbatim in one block. Revertible as a single AI edit."
@@ -1135,6 +1227,8 @@ let tools_list_json : Yojson.Safe.t =
             ( "table_mode",
               prop_enum [ "markdown"; "list" ]
                 "How to import pipe tables in outline mode: \"markdown\" (default, preserves pipe table verbatim in one block) or \"list\" (converts rows to nested key-value items)." );
+            ( "idempotency_key",
+              prop_str "Optional idempotency key (24h persistent retention)." );
             ( "reason",
               prop_str
                 "Short human-readable explanation shown in the user's Recent AI Edits panel."
@@ -1441,9 +1535,130 @@ let check_expected_children_revision (doc : Doc.t) (args : Yojson.Safe.t)
                  ("current_children", `List (List.map (fun s -> `String s) kids));
                ]))
 
-let call_tool ?(tm = make_timing ()) ?public_origin
-    (ctx : ctx) ~(name : string) ~(args : Yojson.Safe.t)
-    (cb : Yojson.Safe.t -> unit) : unit =
+let is_ancestor_block (doc : Doc.t) ~(ancestor : Doc.block_id)
+    ~(descendant : Doc.block_id) : bool =
+  ancestor = descendant
+  ||
+  match Doc.find_lineage doc descendant with
+  | Some (_, ancestors) -> List.mem ancestor ancestors
+  | None -> false
+
+let capture_position_undo (doc : Doc.t) (bid : Doc.block_id) :
+    Agent_log.undo_op option =
+  match Doc.find_parent doc bid with
+  | None -> None
+  | Some p ->
+      let siblings = Ops.get_children doc p in
+      let idx = Option.value (Ops.list_index_of bid siblings) ~default:0 in
+      let parent_kind, parent_id =
+        match p with
+        | Doc.Page_root pid -> ("page", pid)
+        | Doc.Block_parent pbid -> ("block", pbid)
+      in
+      Some
+        (Agent_log.Undo_restore_position
+           { block_id = bid; parent_kind; parent_id; index = idx })
+
+let take_list n xs =
+  let rec go k acc = function
+    | [] -> List.rev acc
+    | _ when k <= 0 -> List.rev acc
+    | x :: r -> go (k - 1) (x :: acc) r
+  in
+  go n [] xs
+
+let parent_preview_of_block (doc : Doc.t) (bid : Doc.block_id) : Yojson.Safe.t =
+  match Doc.find_parent doc bid with
+  | Some (Doc.Block_parent pbid) -> (
+      match Doc.get_block doc pbid with
+      | Some pb ->
+          `Assoc
+            [
+              ("block_id", `String pb.id);
+              ("content", `String pb.content);
+            ]
+      | None -> `Null)
+  | _ -> `Null
+
+let child_previews_of_block (doc : Doc.t) ~(include_archived : bool)
+    ~(limit : int) (bid : Doc.block_id) : Yojson.Safe.t list =
+  if limit <= 0 then []
+  else
+    match Doc.get_block doc bid with
+    | None -> []
+    | Some b ->
+        b.children
+        |> List.filter_map (fun cid ->
+               match Doc.get_block doc cid with
+               | Some cb when include_archived || not cb.archived ->
+                   Some (`String cb.content)
+               | _ -> None)
+        |> take_list limit
+
+let group_hits_by_page (hits : Yojson.Safe.t list) : Yojson.Safe.t =
+  let order = ref [] in
+  let tbl : (string, string * Yojson.Safe.t list ref) Hashtbl.t =
+    Hashtbl.create 16
+  in
+  List.iter
+    (fun h ->
+      let pid =
+        let s = get_str h "pageId" "" in
+        if s <> "" then s else get_str h "page_id" ""
+      in
+      let ptitle =
+        let s = get_str h "pageTitle" "" in
+        if s <> "" then s else get_str h "page_title" pid
+      in
+      match Hashtbl.find_opt tbl pid with
+      | Some (_, acc) -> acc := h :: !acc
+      | None ->
+          order := pid :: !order;
+          Hashtbl.replace tbl pid (ptitle, ref [ h ]))
+    hits;
+  `List
+    (List.rev !order
+    |> List.filter_map (fun pid ->
+           match Hashtbl.find_opt tbl pid with
+           | None -> None
+           | Some (ptitle, acc) ->
+               let page_hits = List.rev !acc in
+               Some
+                 (`Assoc
+                   [
+                     ("page_id", `String pid);
+                     ("page_title", `String ptitle);
+                     ("hit_count", `Int (List.length page_hits));
+                     ("hits", `List page_hits);
+                   ])))
+
+let is_mutation_tool = function
+  | "create_blocks" | "update_block" | "move_block" | "archive_block"
+  | "import_markdown" | "apply_edits" ->
+      true
+  | _ -> false
+
+let rec call_tool ?(tm = make_timing ()) ?public_origin
+    ?(caller_id = "anonymous") (ctx : ctx) ~(name : string)
+    ~(args : Yojson.Safe.t) (cb : Yojson.Safe.t -> unit) : unit =
+  let dry_run =
+    name = "apply_edits" && Option.value (get_bool_opt args "dry_run") ~default:false
+  in
+  let idem_key =
+    if is_mutation_tool name && not dry_run then
+      String.trim (get_str args "idempotency_key" "")
+    else ""
+  in
+  if idem_key <> "" then
+    Mcp_idempotency.with_idempotency ctx.idempotency ~caller_id ~tool_name:name
+      ~key:idem_key ~args
+      ~run:(fun done_cb ->
+        call_tool_inner ~tm ?public_origin ctx ~name ~args done_cb)
+      cb
+  else call_tool_inner ~tm ?public_origin ctx ~name ~args cb
+
+and call_tool_inner ~(tm : timing) ?public_origin (ctx : ctx) ~(name : string)
+    ~(args : Yojson.Safe.t) (cb : Yojson.Safe.t -> unit) : unit =
   tm.tool_name <- name;
   (match get_bool_opt args "include_timing" with
   | Some b -> tm.include_timing <- b
@@ -1581,6 +1796,15 @@ let call_tool ?(tm = make_timing ()) ?public_origin
         in
         let limit = Option.value (get_int_opt args "limit") ~default:15 in
         let mode = get_str args "mode" "hybrid" in
+        let group_by_page =
+          Option.value (get_bool_opt args "group_by_page") ~default:false
+        in
+        let include_parent =
+          Option.value (get_bool_opt args "include_parent") ~default:false
+        in
+        let ctx_children =
+          max 0 (min 10 (Option.value (get_int_opt args "context_children") ~default:5))
+        in
         (* Ensure search index reflects latest live doc before searching *)
         let t_idx0 = perf_now_ms () in
         Search_index.sync_now ctx.search_index ~now doc;
@@ -1589,7 +1813,7 @@ let call_tool ?(tm = make_timing ()) ?public_origin
         Search_index.search ctx.search_index ~query ?page_id ?under ~todo_status
           ~include_archived ~limit ~mode (fun res_json ->
             tm.search_ms <- tm.search_ms +. (perf_now_ms () -. t_srch0);
-            (* Enrich each hit with direct child preview count *)
+            (* Enrich each hit with revision, optional parent preview, and bounded child previews *)
             let enriched =
               match res_json with
               | `Assoc fields ->
@@ -1600,22 +1824,8 @@ let call_tool ?(tm = make_timing ()) ?public_origin
                           (fun item ->
                             let bid = get_str item "blockId" "" in
                             let child_previews =
-                              match Doc.get_block doc bid with
-                              | None -> []
-                              | Some b ->
-                                  b.children
-                                  |> List.filter_map (fun cid ->
-                                         match Doc.get_block doc cid with
-                                         | Some cb when not cb.archived ->
-                                             Some (`String cb.content)
-                                         | _ -> None)
-                                  |> fun cs ->
-                                  let rec take n acc = function
-                                    | [] -> List.rev acc
-                                    | _ when n <= 0 -> List.rev acc
-                                    | x :: r -> take (n - 1) (x :: acc) r
-                                  in
-                                  take 5 [] cs
+                              child_previews_of_block doc ~include_archived
+                                ~limit:ctx_children bid
                             in
                             let rev_opt =
                               match Doc.get_block doc bid with
@@ -1624,27 +1834,301 @@ let call_tool ?(tm = make_timing ()) ?public_origin
                             in
                             match item with
                             | `Assoc fs ->
-                                let rev_field =
-                                  match rev_opt with
+                                let extra =
+                                  (match rev_opt with
                                   | Some r -> [ ("revision", `String r) ]
-                                  | None -> []
+                                  | None -> [])
+                                  @ (if include_parent then
+                                       [
+                                         ( "parentPreview",
+                                           parent_preview_of_block doc bid );
+                                       ]
+                                     else [])
+                                  @ [ ("childPreviews", `List child_previews) ]
                                 in
-                                `Assoc
-                                  (fs
-                                  @ rev_field
-                                  @ [ ("childPreviews", `List child_previews) ])
+                                `Assoc (fs @ extra)
                             | other -> other)
                           xs
                     | _ -> []
                   in
-                  `Assoc
-                    (List.map
-                       (fun (k, v) ->
-                         if k = "results" then (k, `List results) else (k, v))
-                       fields)
+                  let base_fields =
+                    List.map
+                      (fun (k, v) ->
+                        if k = "results" then (k, `List results) else (k, v))
+                      fields
+                  in
+                  let with_grouped =
+                    if group_by_page then
+                      base_fields
+                      @ [ ("grouped_by_page", group_hits_by_page results) ]
+                    else base_fields
+                  in
+                  `Assoc with_grouped
               | other -> other
             in
             cb (tool_ok enriched))
+  | "find_related" -> (
+      let seed_bid_opt =
+        match get_str_opt args "block_id" with
+        | Some s when String.trim s <> "" -> Some (String.trim s)
+        | _ -> None
+      in
+      let seed_page_spec_opt =
+        match get_str_opt args "page" with
+        | Some s when String.trim s <> "" -> Some (String.trim s)
+        | _ -> None
+      in
+      let resolved_seed =
+        match seed_bid_opt with
+        | Some bid -> (
+            match Doc.get_block doc bid with
+            | None -> Error ("Seed block_id not found: " ^ bid)
+            | Some blk ->
+                let pid, ptitle, crumb = breadcrumb_of_block doc bid in
+                let page_opt = Doc.get_page doc pid in
+                Ok (Some blk, page_opt, pid, ptitle, crumb))
+        | None -> (
+            match seed_page_spec_opt with
+            | None ->
+                Error "Provide either \"block_id\" or \"page\" to find_related."
+            | Some spec -> (
+                match resolve_page doc spec with
+                | None -> Error ("Seed page not found: " ^ spec)
+                | Some p -> Ok (None, Some p, p.id, p.title, "")))
+      in
+      match resolved_seed with
+      | Error msg -> cb (tool_err msg)
+      | Ok (seed_blk_opt, seed_page_opt, seed_pid, seed_ptitle, seed_crumb) ->
+          let exclude_same_page =
+            Option.value (get_bool_opt args "exclude_same_page") ~default:true
+          in
+          let include_backlinks =
+            Option.value (get_bool_opt args "include_backlinks") ~default:true
+          in
+          let include_unlinked =
+            Option.value (get_bool_opt args "include_unlinked_mentions")
+              ~default:false
+          in
+          let include_semantic =
+            Option.value (get_bool_opt args "include_semantic") ~default:true
+          in
+          let include_archived =
+            Option.value (get_bool_opt args "include_archived") ~default:false
+          in
+          let group_by_page =
+            Option.value (get_bool_opt args "group_by_page") ~default:true
+          in
+          let ctx_children =
+            max 0 (min 10 (Option.value (get_int_opt args "context_children") ~default:3))
+          in
+          let limit =
+            max 1 (min 50 (Option.value (get_int_opt args "limit") ~default:15))
+          in
+          let make_hit ~match_type ?score (blk : Doc.block) =
+            let pid, ptitle, crumb = breadcrumb_of_block doc blk.id in
+            `Assoc
+              ([
+                 ("block_id", `String blk.id);
+                 ("page_id", `String pid);
+                 ("page_title", `String ptitle);
+                 ("breadcrumb", `String crumb);
+                 ("content", `String blk.content);
+                 ("match_type", `String match_type);
+                 ("archived", `Bool blk.archived);
+                 ("revision", `String (block_revision doc blk));
+                 ("parent_preview", parent_preview_of_block doc blk.id);
+                 ( "child_previews",
+                   `List
+                     (child_previews_of_block doc ~include_archived
+                        ~limit:ctx_children blk.id) );
+               ]
+              @
+              match score with
+              | Some s -> [ ("score", `Float s) ]
+              | None -> [])
+          in
+          (* 1. Explicit backlinks: ((block_id)) refs + [[Page Title]] backlinks *)
+          let backlink_ids = Hashtbl.create 32 in
+          let explicit_backlinks =
+            if not include_backlinks then []
+            else
+              let acc = ref [] in
+              let add_bl (blk : Doc.block) =
+                if
+                  (include_archived || not blk.archived)
+                  && (match seed_blk_opt with
+                     | Some sb -> blk.id <> sb.id
+                     | None -> true)
+                  && not (Hashtbl.mem backlink_ids blk.id)
+                then
+                  let pid, _, _ = breadcrumb_of_block doc blk.id in
+                  if (not exclude_same_page) || pid <> seed_pid then (
+                    Hashtbl.replace backlink_ids blk.id ();
+                    acc := make_hit ~match_type:"explicit_backlink" blk :: !acc)
+              in
+              (match seed_blk_opt with
+              | Some sb ->
+                  Doc.blocks_with_link doc ("ref:" ^ sb.id)
+                  |> Doc.StringSet.iter (fun rid ->
+                         match Doc.get_block doc rid with
+                         | Some rb -> add_bl rb
+                         | None -> ())
+              | None -> ());
+              (match seed_page_opt with
+              | Some sp ->
+                  List.iter
+                    (fun (bl : Doc.backlink) -> add_bl bl.block)
+                    (Doc.backlinks_for_page doc sp.id)
+              | None -> ());
+              take_list limit (List.rev !acc)
+          in
+          (* 2. Optional unlinked mentions *)
+          let unlinked_mentions =
+            if not include_unlinked then []
+            else
+              let needles =
+                let from_page =
+                  if String.length (String.trim seed_ptitle) >= 3 then
+                    [ String.trim seed_ptitle ]
+                  else []
+                in
+                let from_blk =
+                  match seed_blk_opt with
+                  | Some sb ->
+                      let lbl = String.trim (Syntax.plain_label sb.content) in
+                      if String.length lbl >= 4 && String.length lbl <= 80 then
+                        [ lbl ]
+                      else []
+                  | None -> []
+                in
+                let raw = from_blk @ from_page in
+                let seen_n = Hashtbl.create 4 in
+                List.filter
+                  (fun s ->
+                    let k = String.lowercase_ascii s in
+                    if Hashtbl.mem seen_n k then false
+                    else (
+                      Hashtbl.replace seen_n k ();
+                      true))
+                  raw
+              in
+              if needles = [] then []
+              else
+                let acc = ref [] in
+                let count = ref 0 in
+                Doc.StringMap.iter
+                  (fun _ (blk : Doc.block) ->
+                    if !count < limit then
+                      let is_seed =
+                        match seed_blk_opt with
+                        | Some sb -> blk.id = sb.id
+                        | None -> false
+                      in
+                      if
+                        (not is_seed)
+                        && (include_archived || not blk.archived)
+                        && (not (Hashtbl.mem backlink_ids blk.id))
+                        && List.exists
+                             (fun needle -> Doc.contains_ci ~needle blk.content)
+                             needles
+                      then
+                        let pid, _, _ = breadcrumb_of_block doc blk.id in
+                        if (not exclude_same_page) || pid <> seed_pid then (
+                          incr count;
+                          acc :=
+                            make_hit ~match_type:"unlinked_mention" blk :: !acc))
+                  doc.blocks;
+                List.rev !acc
+          in
+          (* 3. Semantic (or BM25 fallback) matches seeded by block embedding *)
+          let finish_related ~sem_mode ~fallback_reason semantic_hits =
+            let all_for_grouping =
+              explicit_backlinks @ unlinked_mentions @ semantic_hits
+            in
+            let seed_info =
+              `Assoc
+                ([
+                   ("page_id", `String seed_pid);
+                   ("page_title", `String seed_ptitle);
+                   ("breadcrumb", `String seed_crumb);
+                 ]
+                @
+                match seed_blk_opt with
+                | Some sb ->
+                    [
+                      ("block_id", `String sb.id);
+                      ("content", `String sb.content);
+                      ("revision", `String (block_revision doc sb));
+                    ]
+                | None -> [])
+            in
+            cb
+              (tool_ok
+                 (`Assoc
+                   ([
+                      ("seed", seed_info);
+                      ("exclude_same_page", `Bool exclude_same_page);
+                      ("include_archived", `Bool include_archived);
+                      ("semantic_mode_used", `String sem_mode);
+                      ( "semantic_fallback_reason",
+                        match fallback_reason with
+                        | Some r -> `String r
+                        | None -> `Null );
+                      ("explicit_backlinks", `List explicit_backlinks);
+                      ("unlinked_mentions", `List unlinked_mentions);
+                      ("semantic_matches", `List semantic_hits);
+                    ]
+                   @
+                   if group_by_page then
+                     [ ("grouped_by_page", group_hits_by_page all_for_grouping) ]
+                   else [])))
+          in
+          if not include_semantic then
+            finish_related ~sem_mode:"disabled" ~fallback_reason:None []
+          else
+            let seed_text =
+              match seed_blk_opt with
+              | Some sb ->
+                  let plain = String.trim (Syntax.plain_label sb.content) in
+                  if plain <> "" then plain else sb.content
+              | None -> seed_ptitle
+            in
+            let t_idx0 = perf_now_ms () in
+            Search_index.sync_now ctx.search_index ~now doc;
+            tm.index_sync_ms <- tm.index_sync_ms +. (perf_now_ms () -. t_idx0);
+            let t_srch0 = perf_now_ms () in
+            Search_index.find_similar_by_block ctx.search_index
+              ?block_id:(Option.map (fun (b : Doc.block) -> b.id) seed_blk_opt)
+              ~seed_text
+              ?exclude_page_id:(if exclude_same_page then Some seed_pid else None)
+              ~include_archived ~limit
+              (fun sim_json ->
+                tm.search_ms <- tm.search_ms +. (perf_now_ms () -. t_srch0);
+                let sem_mode = get_str sim_json "modeUsed" "semantic" in
+                let fallback_reason = get_str_opt sim_json "fallbackReason" in
+                let raw_hits =
+                  match assoc_opt "results" sim_json with
+                  | Some (`List xs) -> xs
+                  | _ -> []
+                in
+                let semantic_hits =
+                  List.filter_map
+                    (fun item ->
+                      let bid = get_str item "blockId" "" in
+                      match Doc.get_block doc bid with
+                      | None -> None
+                      | Some blk ->
+                          let mt = get_str item "matchType" "semantic" in
+                          let sc =
+                            match assoc_opt "score" item with
+                            | Some (`Float f) -> Some f
+                            | Some (`Int i) -> Some (float_of_int i)
+                            | _ -> None
+                          in
+                          Some (make_hit ~match_type:mt ?score:sc blk))
+                    raw_hits
+                in
+                finish_related ~sem_mode ~fallback_reason semantic_hits))
   | "query" -> (
       let expr = String.trim (get_str args "expr" "") in
       if expr = "" then cb (tool_err "Missing required parameter: expr")
@@ -2237,6 +2721,11 @@ let call_tool ?(tm = make_timing ()) ?public_origin
             | Error err_json -> cb err_json
             | Ok () ->
             let _, _, old_crumb = breadcrumb_of_block doc src_id in
+            let move_undo =
+              match capture_position_undo doc src_id with
+              | Some u -> [ u ]
+              | None -> []
+            in
             let t_mut0 = perf_now_ms () in
             let next_doc, dirty =
               Doc.track_mutations (fun () ->
@@ -2267,7 +2756,7 @@ let call_tool ?(tm = make_timing ()) ?public_origin
                   ~action:"Moved block" ~summary ~page_id:pid ~page_title:ptitle
                   ~block_id:src_id ~breadcrumb:new_crumb
                   ~before_content:src_blk.content
-                  ~after_content:src_blk.content ()
+                  ~after_content:src_blk.content ~undo_ops:move_undo ()
               in
               cb
                 (tool_ok
@@ -2559,9 +3048,470 @@ let call_tool ?(tm = make_timing ()) ?public_origin
                          ("format", `String fmt_str);
                          ("markdown", `String md);
                        ]))))
+  | "apply_edits" -> (
+      let ops_list =
+        match assoc_opt "operations" args with
+        | Some (`List xs) -> xs
+        | _ -> []
+      in
+      let dry_run = Option.value (get_bool_opt args "dry_run") ~default:false in
+      if ops_list = [] then
+        cb (tool_err "Provide a non-empty \"operations\" array for apply_edits.")
+      else
+        let id_map : (string, string) Hashtbl.t = Hashtbl.create 16 in
+        let id_map_order : (string * string) list ref = ref [] in
+        let resolve_ref raw =
+          let s = String.trim raw in
+          match Hashtbl.find_opt id_map s with Some real -> real | None -> s
+        in
+        let resolve_opt_ref = function
+          | Some s when String.trim s <> "" -> Some (resolve_ref s)
+          | _ -> None
+        in
+        let undo_rev : Agent_log.undo_op list ref = ref [] in
+        let created_ids_rev : string list ref = ref [] in
+        let root_created_rev : string list ref = ref [] in
+        let touched_ids_rev : string list ref = ref [] in
+        let op_fail idx op_name code msg =
+          Error
+            (tool_err_json
+               (`Assoc
+                 [
+                   ("ok", `Bool false);
+                   ("error", `String code);
+                   ("failed_index", `Int idx);
+                   ("failed_op", `String op_name);
+                   ("message", `String msg);
+                 ]))
+        in
+        let t_mut0 = perf_now_ms () in
+        let sim_res, dirty =
+          Doc.track_mutations (fun () ->
+              let rec run_ops idx cur_doc = function
+                | [] -> Ok cur_doc
+                | op_json :: rest -> (
+                    let op_name = String.trim (get_str op_json "op" "") in
+                    match op_name with
+                    | "create_block" -> (
+                        let temp_id_opt =
+                          match get_str_opt op_json "temp_id" with
+                          | Some t when String.trim t <> "" -> Some (String.trim t)
+                          | _ -> None
+                        in
+                        match temp_id_opt with
+                        | Some tid when Hashtbl.mem id_map tid ->
+                            op_fail idx op_name "duplicate_temp_id"
+                              ("Duplicate temp_id: " ^ tid)
+                        | _ -> (
+                            match parse_block_spec op_json with
+                            | None ->
+                                op_fail idx op_name "invalid_operation"
+                                  "create_block requires a string \"content\" field."
+                            | Some spec -> (
+                                let position = get_str op_json "position" "bottom" in
+                                let after_id =
+                                  resolve_opt_ref (get_str_opt op_json "after_block_id")
+                                in
+                                let target_res =
+                                  match
+                                    resolve_opt_ref (get_str_opt op_json "parent_block_id")
+                                  with
+                                  | Some pbid -> (
+                                      match Doc.get_block cur_doc pbid with
+                                      | None ->
+                                          Error
+                                            ("parent_block_id not found: " ^ pbid)
+                                      | Some _ ->
+                                          Ok (cur_doc, Doc.Block_parent pbid))
+                                  | None -> (
+                                      match get_str_opt op_json "page" with
+                                      | Some pspec when String.trim pspec <> "" -> (
+                                          match ensure_target_page ~now cur_doc pspec with
+                                          | Error e -> Error e
+                                          | Ok (d', p) -> Ok (d', Doc.Page_root p.id))
+                                      | _ ->
+                                          Error
+                                            "create_block requires parent_block_id or page.")
+                                in
+                                match target_res with
+                                | Error e ->
+                                    op_fail idx op_name "missing_reference" e
+                                | Ok (d1, parent_ref) ->
+                                    let d2, rid, sub_ids =
+                                      insert_spec_tree ~now d1 spec
+                                    in
+                                    let existing = Ops.get_children d2 parent_ref in
+                                    let new_children =
+                                      match position with
+                                      | "top" -> rid :: existing
+                                      | "after" -> (
+                                          match after_id with
+                                          | Some aid -> (
+                                              match Ops.list_index_of aid existing with
+                                              | Some pos ->
+                                                  Ops.list_insert_at (pos + 1) rid
+                                                    existing
+                                              | None -> existing @ [ rid ])
+                                          | None -> existing @ [ rid ])
+                                      | _ -> existing @ [ rid ]
+                                    in
+                                    let d3 =
+                                      Ops.list_replace_children d2 parent_ref
+                                        new_children
+                                    in
+                                    let d4 =
+                                      match parent_ref with
+                                      | Doc.Block_parent pbid -> (
+                                          match Doc.get_block d3 pbid with
+                                          | Some pb when pb.collapsed ->
+                                              Ops.put_block d3
+                                                { pb with collapsed = false }
+                                          | _ -> d3)
+                                      | Doc.Page_root _ -> d3
+                                    in
+                                    (match temp_id_opt with
+                                    | Some tid ->
+                                        Hashtbl.replace id_map tid rid;
+                                        id_map_order := (tid, rid) :: !id_map_order
+                                    | None -> ());
+                                    created_ids_rev :=
+                                      List.rev_append sub_ids !created_ids_rev;
+                                    root_created_rev := rid :: !root_created_rev;
+                                    touched_ids_rev := rid :: !touched_ids_rev;
+                                    undo_rev :=
+                                      Agent_log.Undo_delete_blocks sub_ids
+                                      :: !undo_rev;
+                                    run_ops (idx + 1) d4 rest)))
+                    | "update_block" -> (
+                        let bid =
+                          resolve_ref (get_str op_json "block_id" "")
+                        in
+                        if bid = "" then
+                          op_fail idx op_name "invalid_operation"
+                            "update_block requires block_id."
+                        else
+                          match Doc.get_block cur_doc bid with
+                          | None ->
+                              op_fail idx op_name "missing_reference"
+                                ("block_id not found: " ^ bid)
+                          | Some orig -> (
+                              match check_expected_revision cur_doc op_json orig with
+                              | Error err_json -> Error err_json
+                              | Ok () -> (
+                                  let snooze_res =
+                                    match get_str_opt op_json "snoozed_until" with
+                                    | None -> Ok None
+                                    | Some raw ->
+                                        Result.map (fun v -> Some v)
+                                          (parse_snooze_ms raw)
+                                  in
+                                  match snooze_res with
+                                  | Error e ->
+                                      op_fail idx op_name "invalid_operation" e
+                                  | Ok snooze_update ->
+                                      let c0 =
+                                        match get_str_opt op_json "content" with
+                                        | Some s -> s
+                                        | None -> orig.content
+                                      in
+                                      let c1 =
+                                        match get_str_opt op_json "todo_status" with
+                                        | Some "TODO" ->
+                                            Syntax.set_todo_state c0 Syntax.Todo
+                                        | Some "DOING" ->
+                                            Syntax.set_todo_state c0 Syntax.Doing
+                                        | Some "DONE" ->
+                                            Syntax.set_todo_state c0 Syntax.Done
+                                        | Some "none" -> strip_todo_prefix c0
+                                        | _ -> c0
+                                      in
+                                      let c2 =
+                                        List.fold_left
+                                          (fun acc tag -> Syntax.add_tag ~tag acc)
+                                          c1 (get_str_list op_json "add_tags")
+                                      in
+                                      let c3 =
+                                        List.fold_left
+                                          (fun acc tag ->
+                                            Syntax.remove_tag ~tag acc)
+                                          c2 (get_str_list op_json "remove_tags")
+                                      in
+                                      let c4 =
+                                        match get_int_opt op_json "pomo_minutes" with
+                                        | Some m when m > 0 ->
+                                            Syntax.ensure_pomo ~minutes:m c3
+                                        | _ -> c3
+                                      in
+                                      let d1 =
+                                        if c4 <> orig.content then
+                                          Ops.update_block_content ~now cur_doc
+                                            bid c4
+                                        else cur_doc
+                                      in
+                                      let d2 =
+                                        match snooze_update with
+                                        | None -> d1
+                                        | Some u ->
+                                            Ops.set_snoozed ~now ~until:u d1
+                                              [ bid ]
+                                      in
+                                      let d3 =
+                                        match get_bool_opt op_json "archived" with
+                                        | None -> d2
+                                        | Some a when a <> orig.archived ->
+                                            Ops.set_archived ~now ~archived:a d2
+                                              [ bid ]
+                                        | _ -> d2
+                                      in
+                                      if d3 != cur_doc then (
+                                        undo_rev :=
+                                          Agent_log.Undo_restore_block
+                                            {
+                                              block_id = bid;
+                                              content = orig.content;
+                                              archived = orig.archived;
+                                              snoozed_until = orig.snoozed_until;
+                                            }
+                                          :: !undo_rev;
+                                        touched_ids_rev := bid :: !touched_ids_rev);
+                                      run_ops (idx + 1) d3 rest)))
+                    | "move_block" -> (
+                        let src_id =
+                          resolve_ref (get_str op_json "source_block_id" "")
+                        in
+                        let tgt_id =
+                          resolve_ref (get_str op_json "target_block_id" "")
+                        in
+                        if src_id = "" || tgt_id = "" then
+                          op_fail idx op_name "invalid_operation"
+                            "move_block requires source_block_id and target_block_id."
+                        else if src_id = tgt_id then
+                          op_fail idx op_name "cycle_detected"
+                            "Cannot move a block relative to itself."
+                        else
+                          match
+                            ( Doc.get_block cur_doc src_id,
+                              Doc.get_block cur_doc tgt_id )
+                          with
+                          | None, _ ->
+                              op_fail idx op_name "missing_reference"
+                                ("source_block_id not found: " ^ src_id)
+                          | _, None ->
+                              op_fail idx op_name "missing_reference"
+                                ("target_block_id not found: " ^ tgt_id)
+                          | Some src_blk, Some _ -> (
+                              match check_expected_revision cur_doc op_json src_blk with
+                              | Error err_json -> Error err_json
+                              | Ok () ->
+                                  if
+                                    is_ancestor_block cur_doc ~ancestor:src_id
+                                      ~descendant:tgt_id
+                                  then
+                                    op_fail idx op_name "cycle_detected"
+                                      (Printf.sprintf
+                                         "Cycle detected: target %s is inside source %s subtree."
+                                         tgt_id src_id)
+                                  else
+                                    let placement =
+                                      match get_str op_json "placement" "inside" with
+                                      | "before" -> Ops.Before
+                                      | "after" -> Ops.After
+                                      | _ -> Ops.Inside
+                                    in
+                                    let pos_undo =
+                                      capture_position_undo cur_doc src_id
+                                    in
+                                    let d1 =
+                                      Ops.move_block_to ~now cur_doc
+                                        ~source_id:src_id ~target_id:tgt_id
+                                        ~placement
+                                    in
+                                    if d1 == cur_doc then
+                                      op_fail idx op_name "invalid_move"
+                                        "Move had no effect."
+                                    else (
+                                      (match pos_undo with
+                                      | Some u -> undo_rev := u :: !undo_rev
+                                      | None -> ());
+                                      touched_ids_rev :=
+                                        src_id :: !touched_ids_rev;
+                                      run_ops (idx + 1) d1 rest)))
+                    | "archive_block" -> (
+                        let bid = resolve_ref (get_str op_json "block_id" "") in
+                        let permanent =
+                          Option.value (get_bool_opt op_json "permanent")
+                            ~default:false
+                        in
+                        if bid = "" then
+                          op_fail idx op_name "invalid_operation"
+                            "archive_block requires block_id."
+                        else
+                          match Doc.get_block cur_doc bid with
+                          | None ->
+                              op_fail idx op_name "missing_reference"
+                                ("block_id not found: " ^ bid)
+                          | Some orig -> (
+                              match check_expected_revision cur_doc op_json orig with
+                              | Error err_json -> Error err_json
+                              | Ok () ->
+                                  if permanent then
+                                    op_fail idx op_name "unsupported_operation"
+                                      "Permanent delete is not supported inside reversible apply_edits (omit permanent or archive instead)."
+                                  else
+                                    let d1 =
+                                      Ops.set_archived ~now ~archived:true
+                                        cur_doc [ bid ]
+                                    in
+                                    undo_rev :=
+                                      Agent_log.Undo_restore_block
+                                        {
+                                          block_id = bid;
+                                          content = orig.content;
+                                          archived = orig.archived;
+                                          snoozed_until = orig.snoozed_until;
+                                        }
+                                      :: !undo_rev;
+                                    touched_ids_rev := bid :: !touched_ids_rev;
+                                    run_ops (idx + 1) d1 rest))
+                    | other ->
+                        op_fail idx other "invalid_operation"
+                          ("Unknown apply_edits op: " ^ other))
+              in
+              run_ops 0 doc ops_list)
+        in
+        tm.mutation_ms <- tm.mutation_ms +. (perf_now_ms () -. t_mut0);
+        match sim_res with
+        | Error err_json -> cb err_json
+        | Ok next_doc ->
+            let id_map_json =
+              `Assoc
+                (List.rev !id_map_order
+                |> List.map (fun (k, v) -> (k, `String v)))
+            in
+            let created_ids = List.rev !created_ids_rev in
+            let root_ids = List.rev !root_created_rev in
+            let touched_ids = List.rev !touched_ids_rev in
+            if dry_run then
+              cb
+                (tool_ok
+                   (`Assoc
+                     [
+                       ("ok", `Bool true);
+                       ("dry_run", `Bool true);
+                       ("operations_validated", `Int (List.length ops_list));
+                       ("id_map", id_map_json);
+                       ( "created_block_ids",
+                         `List (List.map (fun s -> `String s) created_ids) );
+                     ]))
+            else (
+              commit_tracked ~prev:doc ~next:next_doc ~dirty;
+              let primary_bid =
+                match root_ids @ touched_ids with hd :: _ -> hd | [] -> ""
+              in
+              let pid, ptitle, crumb =
+                if primary_bid <> "" then breadcrumb_of_block next_doc primary_bid
+                else ("", "", "")
+              in
+              let summary =
+                match get_str_opt args "reason" with
+                | Some r when String.trim r <> "" -> String.trim r
+                | _ ->
+                    Printf.sprintf "Applied %d outline edits"
+                      (List.length ops_list)
+              in
+              let undo_ops = List.rev !undo_rev in
+              let entry =
+                Agent_log.record ctx.agent_log ~tool:"apply_edits"
+                  ~action:(Printf.sprintf "Applied %d edits" (List.length ops_list))
+                  ~summary ~page_id:pid ~page_title:ptitle ~block_id:primary_bid
+                  ~breadcrumb:crumb ~created_block_ids:created_ids ~undo_ops ()
+              in
+              let revisions =
+                `Assoc
+                  (touched_ids
+                  |> List.filter_map (fun bid ->
+                         match Doc.get_block next_doc bid with
+                         | Some b -> Some (bid, `String (block_revision next_doc b))
+                         | None -> None))
+              in
+              cb
+                (tool_ok
+                   (`Assoc
+                     ([
+                        ("ok", `Bool true);
+                        ("edit_id", `String entry.id);
+                        ("operations_applied", `Int (List.length ops_list));
+                        ("page_id", `String pid);
+                        ("page_title", `String ptitle);
+                        ("breadcrumb", `String crumb);
+                        ("id_map", id_map_json);
+                        ( "created_block_ids",
+                          `List (List.map (fun s -> `String s) created_ids) );
+                        ("revisions", revisions);
+                      ]
+                     @ receipt_url_fields ~public_origin ~page_id:pid
+                         ?block_id:(if primary_bid <> "" then Some primary_bid else None)
+                         ?root_ids:(if root_ids <> [] then Some root_ids else None)
+                         ())))))
   | other -> cb (tool_err ("Unknown tool: " ^ other))
 
 (* ---------- Revert an agent edit (used by UI /api/agent-edits/revert) ---------- *)
+
+let apply_undo_op ~now (doc : Doc.t) (op : Agent_log.undo_op) : Doc.t =
+  match op with
+  | Agent_log.Undo_delete_blocks ids -> Ops.delete_blocks ~now doc ids
+  | Agent_log.Undo_restore_block { block_id; content; archived; snoozed_until }
+    -> (
+      match Doc.get_block doc block_id with
+      | None -> doc
+      | Some cur ->
+          let d1 =
+            if cur.content <> content then
+              Ops.update_block_content ~now doc block_id content
+            else doc
+          in
+          let d2 =
+            if cur.archived <> archived then
+              Ops.set_archived ~now ~archived d1 [ block_id ]
+            else d1
+          in
+          if cur.snoozed_until <> snoozed_until then
+            Ops.set_snoozed ~now ~until:snoozed_until d2 [ block_id ]
+          else d2)
+  | Agent_log.Undo_restore_position { block_id; parent_kind; parent_id; index }
+    -> (
+      match Doc.get_block doc block_id with
+      | None -> doc
+      | Some _ ->
+          let dest_parent_opt =
+            if parent_kind = "page" then
+              if Option.is_some (Doc.get_page doc parent_id) then
+                Some (Doc.Page_root parent_id)
+              else None
+            else if
+              Option.is_some (Doc.get_block doc parent_id)
+              && parent_id <> block_id
+              && not (is_ancestor_block doc ~ancestor:block_id ~descendant:parent_id)
+            then Some (Doc.Block_parent parent_id)
+            else None
+          in
+          match dest_parent_opt with
+          | None -> doc
+          | Some dest_parent ->
+              let d1 =
+                match Doc.find_parent doc block_id with
+                | None -> doc
+                | Some cur_parent ->
+                    let cur_kids = Ops.get_children doc cur_parent in
+                    Ops.list_replace_children doc cur_parent
+                      (Ops.list_remove block_id cur_kids)
+              in
+              let dest_kids =
+                Ops.list_remove block_id (Ops.get_children d1 dest_parent)
+              in
+              let clamped = max 0 (min index (List.length dest_kids)) in
+              Ops.list_replace_children d1 dest_parent
+                (Ops.list_insert_at clamped block_id dest_kids))
 
 let revert_edit (ctx : ctx) (edit_id : string) : (string, string) result =
   match Agent_log.find ctx.agent_log edit_id with
@@ -2570,7 +3520,17 @@ let revert_edit (ctx : ctx) (edit_id : string) : (string, string) result =
   | Some e ->
       let now = now_ms () in
       let doc = ctx.get_doc () in
-      if (e.tool = "create_blocks" || e.tool = "import_markdown") && e.created_block_ids <> [] then (
+      if e.undo_ops <> [] then (
+        let next_doc, dirty =
+          Doc.track_mutations (fun () ->
+              List.fold_left
+                (fun acc op -> apply_undo_op ~now acc op)
+                doc (List.rev e.undo_ops))
+        in
+        ctx.commit_doc ~dirty ~prev:doc ~next:next_doc ();
+        Agent_log.mark_reverted ctx.agent_log edit_id;
+        Ok "Reverted AI edit")
+      else if (e.tool = "create_blocks" || e.tool = "import_markdown") && e.created_block_ids <> [] then (
         let next_doc, dirty =
           Doc.track_mutations (fun () ->
               Ops.delete_blocks ~now doc e.created_block_ids)
@@ -2614,8 +3574,9 @@ let rpc_error id code message =
       ("error", `Assoc [ ("code", `Int code); ("message", `String message) ]);
     ]
 
-let handle_rpc_message ?(tm = make_timing ()) ?public_origin (ctx : ctx)
-    (msg : Yojson.Safe.t) (cb : Yojson.Safe.t option -> unit) : unit =
+let handle_rpc_message ?(tm = make_timing ()) ?public_origin
+    ?(caller_id = "anonymous") (ctx : ctx) (msg : Yojson.Safe.t)
+    (cb : Yojson.Safe.t option -> unit) : unit =
   let id_opt = assoc_opt "id" msg in
   let method_ = get_str msg "method" "" in
   tm.rpc_method <- method_;
@@ -2674,8 +3635,8 @@ let handle_rpc_message ?(tm = make_timing ()) ?public_origin (ctx : ctx)
           let tool_args =
             Option.value (assoc_opt "arguments" params) ~default:(`Assoc [])
           in
-          call_tool ~tm ?public_origin ctx ~name:tool_name ~args:tool_args
-            (fun res -> cb (Some (rpc_result id res)))
+          call_tool ~tm ?public_origin ~caller_id ctx ~name:tool_name
+            ~args:tool_args (fun res -> cb (Some (rpc_result id res)))
       | "resources/list" ->
           cb
             (Some
@@ -2726,7 +3687,8 @@ let handle_rpc_message ?(tm = make_timing ()) ?public_origin (ctx : ctx)
       | other ->
           cb (Some (rpc_error id (-32601) ("Method not found: " ^ other))))
 
-let handle_http_post ?trace_id ?public_origin (ctx : ctx) (body : string)
+let handle_http_post ?trace_id ?public_origin ?(caller_id = "anonymous")
+    (ctx : ctx) (body : string)
     (cb : int * Yojson.Safe.t option * (string * string) list -> unit) : unit =
   let tm = make_timing ?trace_id () in
   let finish status resp_opt =
@@ -2758,7 +3720,7 @@ let handle_http_post ?trace_id ?public_origin (ctx : ctx) (body : string)
         let remaining = ref total in
         List.iteri
           (fun i m ->
-            handle_rpc_message ~tm ?public_origin ctx m (fun resp ->
+            handle_rpc_message ~tm ?public_origin ~caller_id ctx m (fun resp ->
                 results.(i) <- resp;
                 decr remaining;
                 if !remaining = 0 then
@@ -2769,6 +3731,6 @@ let handle_http_post ?trace_id ?public_origin (ctx : ctx) (body : string)
                   else finish 200 (Some (`List out))))
           msgs
   | Ok msg ->
-      handle_rpc_message ~tm ?public_origin ctx msg (function
+      handle_rpc_message ~tm ?public_origin ~caller_id ctx msg (function
         | None -> finish 202 None
         | Some resp -> finish 200 (Some resp))

@@ -767,6 +767,8 @@ let render_ai_edits_tab (st : State.t) dispatch =
           && (((e.tool = "create_blocks" || e.tool = "import_markdown")
               && e.created_block_ids <> [])
              || e.tool = "update_block"
+             || e.tool = "move_block"
+             || e.tool = "apply_edits"
              || (e.tool = "archive_block" && e.after_archived = Some true))
         in
         if can_revert then (
