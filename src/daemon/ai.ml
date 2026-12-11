@@ -410,26 +410,30 @@ let commit (ctx : Mcp.ctx) ~(parent_block_id : string) ~(content : string)
     match parent_res with
     | Error e -> Error e
     | Ok parent_ref ->
-        let blk = Ops.make_block ~now content in
-        let doc1 = Ops.put_block doc blk in
-        let existing = Ops.get_children doc1 parent_ref in
-        let new_children =
-          match position with
-          | "top" -> blk.id :: existing
-          | "bottom" -> existing @ [ blk.id ]
-          | _ -> insert_below_last_hr doc1 existing blk.id
+        let (doc3, blk), dirty =
+          Doc.track_mutations (fun () ->
+              let blk = Ops.make_block ~now content in
+              let doc1 = Ops.put_block doc blk in
+              let existing = Ops.get_children doc1 parent_ref in
+              let new_children =
+                match position with
+                | "top" -> blk.id :: existing
+                | "bottom" -> existing @ [ blk.id ]
+                | _ -> insert_below_last_hr doc1 existing blk.id
+              in
+              let doc2 = Ops.list_replace_children doc1 parent_ref new_children in
+              let doc3 =
+                match parent_ref with
+                | Doc.Block_parent pbid -> (
+                    match Doc.get_block doc2 pbid with
+                    | Some pb when pb.collapsed ->
+                        Ops.put_block doc2 { pb with collapsed = false }
+                    | _ -> doc2)
+                | Doc.Page_root _ -> doc2
+              in
+              (doc3, blk))
         in
-        let doc2 = Ops.list_replace_children doc1 parent_ref new_children in
-        let doc3 =
-          match parent_ref with
-          | Doc.Block_parent pbid -> (
-              match Doc.get_block doc2 pbid with
-              | Some pb when pb.collapsed ->
-                  Ops.put_block doc2 { pb with collapsed = false }
-              | _ -> doc2)
-          | Doc.Page_root _ -> doc2
-        in
-        ctx.commit_doc ~prev:doc ~next:doc3;
+        ctx.commit_doc ~dirty ~prev:doc ~next:doc3 ();
         let pid, ptitle, crumb = Mcp.breadcrumb_of_block doc3 blk.id in
         let summary =
           if String.trim reason <> "" then String.trim reason

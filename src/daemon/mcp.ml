@@ -13,12 +13,22 @@ let server_version = "0.2.0"
 
 type ctx = {
   get_doc : unit -> Doc.t;
-  commit_doc : prev:Doc.t -> next:Doc.t -> unit;
+  commit_doc : ?dirty:Doc.dirty_set -> prev:Doc.t -> next:Doc.t -> unit -> unit;
   search_index : Search_index.t;
   agent_log : Agent_log.t;
 }
 
+(* Compact instructions returned on `initialize` to avoid bloating clients that
+   re-display server instructions alongside every tool schema (#8). Full
+   playbooks + live category tree live in the `cocyrus://guide` resource. *)
 let server_instructions =
+  {|Connected to **cocyrus** (local-first outliner & task manager, Automerge CRDT).
+- Pages: `long-term-todos` (categorized backlog), `today`/`yesterday`/`YYYY-MM-DD` (daily notes), and wiki pages (`[[Page Title]]`, `#tags`).
+- Syntax: `TODO ` / `DOING ` / `DONE ` (never `- [ ]`), `#today` pulls a task onto Today's dashboard, `#`/`##`/`###` headings, keep `{{query:...}}`/`{{toc}}`/`{{streak:...}}` intact.
+- Filing tasks: call `get_workspace_overview` + `search` (check duplicates) first, insert via `create_blocks` under the best matching parent, only add `#today` if asked, always pass a concise `reason`.
+- Editing: prefer `update_block` structured fields and non-destructive `archive_block` over `permanent: true`. Read `cocyrus://guide` for full playbooks and live categories.|}
+
+let full_guide_playbooks =
   {|You are connected to **cocyrus**, the user's personal outliner, task manager, and knowledge base (live-synced via Automerge CRDT).
 
 ## Workspace Structure & Conventions
@@ -32,7 +42,7 @@ let server_instructions =
   - Headings use `# H1` / `## H2` / `### H3`.
   - Live directives like `{{query: ...}}`, `{{toc}}`, `{{streak: ...}}` should be left intact unless explicitly asked to change them.
 
-## Playbooks (Follow These!)
+## Playbooks
 
 ### 1. Adding a task ("add XYZ to my to-do list", "remind me to ...")
 1. Call `get_workspace_overview` (or `get_page` on `"long-term-todos"` with `headings_only: true`) to see the user's ACTUAL H1/H2 category tree and heading `block_id`s.
@@ -295,7 +305,7 @@ let render_outline_tree ~now (doc : Doc.t) ~(include_archived : bool)
 
 let build_live_guide ~now (doc : Doc.t) : string =
   let buf = Buffer.create 2048 in
-  Buffer.add_string buf server_instructions;
+  Buffer.add_string buf full_guide_playbooks;
   Buffer.add_string buf "\n\n## Current Live Workspace Snapshot\n";
   Buffer.add_string buf
     (Printf.sprintf "- Today: %s\n" (Date.to_iso (today_date ())));
@@ -620,7 +630,110 @@ let parse_snooze_ms (raw : string) : (float option, string) result =
           Error ("Invalid snoozed_until date: " ^ s ^ " (expected YYYY-MM-DD)")
         else Ok (Some ms))
 
-let tool_ok (json : Yojson.Safe.t) : Yojson.Safe.t =
+(* ---------- Timing & Trace Instrumentation (#1) ---------- *)
+
+type timing = {
+  mutable trace_id : string;
+  started_ms : float;
+  mutable parse_ms : float;
+  mutable doc_ms : float;
+  mutable index_sync_ms : float;
+  mutable search_ms : float;
+  mutable mutation_ms : float;
+  mutable commit_ms : float;
+  mutable serialize_ms : float;
+  mutable rpc_method : string;
+  mutable tool_name : string;
+  mutable include_timing : bool;
+}
+
+let env_truthy name =
+  match String.lowercase_ascii (String.trim (env_default name "")) with
+  | "1" | "true" | "yes" -> true
+  | _ -> false
+
+let make_timing ?trace_id () : timing =
+  let tid =
+    match trace_id with
+    | Some s when String.trim s <> "" -> String.trim s
+    | _ -> Id.fresh ~prefix:"mcp" ()
+  in
+  {
+    trace_id = tid;
+    started_ms = perf_now_ms ();
+    parse_ms = 0.0;
+    doc_ms = 0.0;
+    index_sync_ms = 0.0;
+    search_ms = 0.0;
+    mutation_ms = 0.0;
+    commit_ms = 0.0;
+    serialize_ms = 0.0;
+    rpc_method = "";
+    tool_name = "";
+    include_timing = env_truthy "COCYRUS_MCP_TIMING";
+  }
+
+let round2 f = Float.round (f *. 100.0) /. 100.0
+
+let timing_to_json (tm : timing) : Yojson.Safe.t =
+  let total_ms = max 0.0 (perf_now_ms () -. tm.started_ms) in
+  `Assoc
+    [
+      ("trace_id", `String tm.trace_id);
+      ("total_ms", `Float (round2 total_ms));
+      ("parse_ms", `Float (round2 tm.parse_ms));
+      ("doc_ms", `Float (round2 tm.doc_ms));
+      ("index_sync_ms", `Float (round2 tm.index_sync_ms));
+      ("search_ms", `Float (round2 tm.search_ms));
+      ("mutation_ms", `Float (round2 tm.mutation_ms));
+      ("commit_ms", `Float (round2 tm.commit_ms));
+      ("serialize_ms", `Float (round2 tm.serialize_ms));
+    ]
+
+let server_timing_header (tm : timing) : string =
+  let total_ms = max 0.0 (perf_now_ms () -. tm.started_ms) in
+  let parts = ref [ Printf.sprintf "total;dur=%.2f" total_ms ] in
+  let add name v =
+    if v > 0.005 then parts := Printf.sprintf "%s;dur=%.2f" name v :: !parts
+  in
+  add "parse" tm.parse_ms;
+  add "doc" tm.doc_ms;
+  add "index_sync" tm.index_sync_ms;
+  add "search" tm.search_ms;
+  add "mutation" tm.mutation_ms;
+  add "commit" tm.commit_ms;
+  add "serialize" tm.serialize_ms;
+  String.concat ", " (List.rev !parts)
+
+let maybe_log_timing (tm : timing) (status : int) : unit =
+  let total_ms = max 0.0 (perf_now_ms () -. tm.started_ms) in
+  if total_ms >= 250.0 || env_truthy "COCYRUS_MCP_TIMING_LOG" then
+    let label =
+      if tm.tool_name <> "" then tm.rpc_method ^ ":" ^ tm.tool_name
+      else tm.rpc_method
+    in
+    (* Never log note content, query text, or arguments — only method/tool & durations *)
+    log_info
+      (Printf.sprintf
+         "MCP timing trace=%s op=%s status=%d total=%.1fms (parse=%.1f doc=%.1f index=%.1f search=%.1f mut=%.1f commit=%.1f ser=%.1f)"
+         tm.trace_id label status total_ms tm.parse_ms tm.doc_ms
+         tm.index_sync_ms tm.search_ms tm.mutation_ms tm.commit_ms
+         tm.serialize_ms)
+
+let tool_ok_timed ?(tm : timing option) (json : Yojson.Safe.t) : Yojson.Safe.t =
+  let payload =
+    match tm with
+    | Some t when t.include_timing -> (
+        match json with
+        | `Assoc fs -> `Assoc (fs @ [ ("_timing", timing_to_json t) ])
+        | other -> other)
+    | _ -> json
+  in
+  let t0 = perf_now_ms () in
+  let serialized = Yojson.Safe.to_string payload in
+  (match tm with
+  | Some t -> t.serialize_ms <- t.serialize_ms +. (perf_now_ms () -. t0)
+  | None -> ());
   `Assoc
     [
       ( "content",
@@ -629,11 +742,13 @@ let tool_ok (json : Yojson.Safe.t) : Yojson.Safe.t =
             `Assoc
               [
                 ("type", `String "text");
-                ("text", `String (Yojson.Safe.pretty_to_string json));
+                ("text", `String serialized);
               ];
           ] );
       ("isError", `Bool false);
     ]
+
+let tool_ok (json : Yojson.Safe.t) : Yojson.Safe.t = tool_ok_timed json
 
 let tool_ok_text (txt : string) : Yojson.Safe.t =
   `Assoc
@@ -651,10 +766,26 @@ let tool_err (msg : string) : Yojson.Safe.t =
       ("isError", `Bool true);
     ]
 
-let call_tool (ctx : ctx) ~(name : string) ~(args : Yojson.Safe.t)
-    (cb : Yojson.Safe.t -> unit) : unit =
+let call_tool ?(tm = make_timing ()) (ctx : ctx) ~(name : string)
+    ~(args : Yojson.Safe.t) (cb : Yojson.Safe.t -> unit) : unit =
+  tm.tool_name <- name;
+  (match get_bool_opt args "include_timing" with
+  | Some b -> tm.include_timing <- b
+  | None -> ());
+  (match get_str_opt args "trace_id" with
+  | Some tid when String.trim tid <> "" -> tm.trace_id <- String.trim tid
+  | _ -> ());
+  let ok json = tool_ok_timed ~tm json in
   let now = now_ms () in
+  let t_doc0 = perf_now_ms () in
   let doc = ctx.get_doc () in
+  tm.doc_ms <- tm.doc_ms +. (perf_now_ms () -. t_doc0);
+  let commit_tracked ~prev ~next ~dirty =
+    let t_c0 = perf_now_ms () in
+    ctx.commit_doc ~dirty ~prev ~next ();
+    tm.commit_ms <- tm.commit_ms +. (perf_now_ms () -. t_c0)
+  in
+  let tool_ok = ok in
   match name with
   | "get_workspace_overview" ->
       let today = today_date () in
@@ -744,9 +875,13 @@ let call_tool (ctx : ctx) ~(name : string) ~(args : Yojson.Safe.t)
         let limit = Option.value (get_int_opt args "limit") ~default:15 in
         let mode = get_str args "mode" "hybrid" in
         (* Ensure search index reflects latest live doc before searching *)
+        let t_idx0 = perf_now_ms () in
         Search_index.sync_now ctx.search_index ~now doc;
+        tm.index_sync_ms <- tm.index_sync_ms +. (perf_now_ms () -. t_idx0);
+        let t_srch0 = perf_now_ms () in
         Search_index.search ctx.search_index ~query ?page_id ?under ~todo_status
           ~include_archived ~limit ~mode (fun res_json ->
+            tm.search_ms <- tm.search_ms +. (perf_now_ms () -. t_srch0);
             (* Enrich each hit with direct child preview count *)
             let enriched =
               match res_json with
@@ -1010,66 +1145,77 @@ let call_tool (ctx : ctx) ~(name : string) ~(args : Yojson.Safe.t)
       else
         let position = get_str args "position" "bottom" in
         let after_id = get_str_opt args "after_block_id" in
-        let target_res =
-          match get_str_opt args "parent_block_id" with
-          | Some pbid when String.trim pbid <> "" -> (
-              match Doc.get_block doc pbid with
-              | None -> Error ("parent_block_id not found: " ^ pbid)
-              | Some _ -> Ok (doc, Doc.Block_parent pbid))
-          | _ -> (
-              match get_str_opt args "page" with
-              | Some pspec when String.trim pspec <> "" -> (
-                  match ensure_target_page ~now doc pspec with
-                  | Error e -> Error e
-                  | Ok (doc', page) -> Ok (doc', Doc.Page_root page.id))
-              | _ ->
-                  Error
-                    "Specify either parent_block_id (recommended for categorized todos) or page.")
+        let t_mut0 = perf_now_ms () in
+        let (target_res_and_doc, dirty) =
+          Doc.track_mutations (fun () ->
+              let target_res =
+                match get_str_opt args "parent_block_id" with
+                | Some pbid when String.trim pbid <> "" -> (
+                    match Doc.get_block doc pbid with
+                    | None -> Error ("parent_block_id not found: " ^ pbid)
+                    | Some _ -> Ok (doc, Doc.Block_parent pbid))
+                | _ -> (
+                    match get_str_opt args "page" with
+                    | Some pspec when String.trim pspec <> "" -> (
+                        match ensure_target_page ~now doc pspec with
+                        | Error e -> Error e
+                        | Ok (doc', page) -> Ok (doc', Doc.Page_root page.id))
+                    | _ ->
+                        Error
+                          "Specify either parent_block_id (recommended for categorized todos) or page.")
+              in
+              match target_res with
+              | Error msg -> Error msg
+              | Ok (doc1, parent_ref) ->
+                  let doc2, root_ids_rev, all_ids_rev =
+                    List.fold_left
+                      (fun (d, rids, aids) sp ->
+                        let d', rid, sub = insert_spec_tree ~now d sp in
+                        (d', rid :: rids, List.rev_append sub aids))
+                      (doc1, [], []) specs
+                  in
+                  let root_ids = List.rev root_ids_rev in
+                  let all_ids = List.rev all_ids_rev in
+                  let existing = Ops.get_children doc2 parent_ref in
+                  let new_children =
+                    match position with
+                    | "top" -> root_ids @ existing
+                    | "after" -> (
+                        match after_id with
+                        | Some aid -> (
+                            match Ops.list_index_of aid existing with
+                            | Some idx ->
+                                let rec insert_after i acc = function
+                                  | [] -> List.rev acc @ root_ids
+                                  | x :: xs when i = 0 ->
+                                      List.rev (x :: acc) @ root_ids @ xs
+                                  | x :: xs -> insert_after (i - 1) (x :: acc) xs
+                                in
+                                insert_after idx [] existing
+                            | None -> existing @ root_ids)
+                        | None -> existing @ root_ids)
+                    | _ -> existing @ root_ids
+                  in
+                  let doc3 =
+                    Ops.list_replace_children doc2 parent_ref new_children
+                  in
+                  (* Uncollapse parent block if we inserted inside a collapsed heading *)
+                  let doc4 =
+                    match parent_ref with
+                    | Doc.Block_parent pbid -> (
+                        match Doc.get_block doc3 pbid with
+                        | Some pb when pb.collapsed ->
+                            Ops.put_block doc3 { pb with collapsed = false }
+                        | _ -> doc3)
+                    | Doc.Page_root _ -> doc3
+                  in
+                  Ok (doc4, root_ids, all_ids))
         in
-        match target_res with
+        tm.mutation_ms <- tm.mutation_ms +. (perf_now_ms () -. t_mut0);
+        match target_res_and_doc with
         | Error msg -> cb (tool_err msg)
-        | Ok (doc1, parent_ref) ->
-            let doc2, root_ids_rev, all_ids_rev =
-              List.fold_left
-                (fun (d, rids, aids) sp ->
-                  let d', rid, sub = insert_spec_tree ~now d sp in
-                  (d', rid :: rids, List.rev_append sub aids))
-                (doc1, [], []) specs
-            in
-            let root_ids = List.rev root_ids_rev in
-            let all_ids = List.rev all_ids_rev in
-            let existing = Ops.get_children doc2 parent_ref in
-            let new_children =
-              match position with
-              | "top" -> root_ids @ existing
-              | "after" -> (
-                  match after_id with
-                  | Some aid -> (
-                      match Ops.list_index_of aid existing with
-                      | Some idx ->
-                          let rec insert_after i acc = function
-                            | [] -> List.rev acc @ root_ids
-                            | x :: xs when i = 0 ->
-                                List.rev (x :: acc) @ root_ids @ xs
-                            | x :: xs -> insert_after (i - 1) (x :: acc) xs
-                          in
-                          insert_after idx [] existing
-                      | None -> existing @ root_ids)
-                  | None -> existing @ root_ids)
-              | _ -> existing @ root_ids
-            in
-            let doc3 = Ops.list_replace_children doc2 parent_ref new_children in
-            (* Uncollapse parent block if we inserted inside a collapsed heading *)
-            let doc4 =
-              match parent_ref with
-              | Doc.Block_parent pbid -> (
-                  match Doc.get_block doc3 pbid with
-                  | Some pb when pb.collapsed ->
-                      Ops.put_block doc3 { pb with collapsed = false }
-                  | _ -> doc3)
-              | Doc.Page_root _ -> doc3
-            in
-            ctx.commit_doc ~prev:doc ~next:doc4;
+        | Ok (doc4, root_ids, all_ids) ->
+            commit_tracked ~prev:doc ~next:doc4 ~dirty;
             let first_id = List.hd root_ids in
             let pid, ptitle, crumb = breadcrumb_of_block doc4 first_id in
             let first_content = (List.hd specs).spec_content in
@@ -1155,25 +1301,28 @@ let call_tool (ctx : ctx) ~(name : string) ~(args : Yojson.Safe.t)
                   | Some m when m > 0 -> Syntax.ensure_pomo ~minutes:m c3
                   | _ -> c3
                 in
-                let doc1 =
-                  if c4 <> orig.content then
-                    Ops.update_block_content ~now doc bid c4
-                  else doc
+                let t_mut0 = perf_now_ms () in
+                let doc3, dirty =
+                  Doc.track_mutations (fun () ->
+                      let doc1 =
+                        if c4 <> orig.content then
+                          Ops.update_block_content ~now doc bid c4
+                        else doc
+                      in
+                      let doc2 =
+                        match snooze_update with
+                        | None -> doc1
+                        | Some until_opt ->
+                            Ops.set_snoozed ~now ~until:until_opt doc1 [ bid ]
+                      in
+                      match get_bool_opt args "archived" with
+                      | None -> doc2
+                      | Some arch ->
+                          if arch <> orig.archived then
+                            Ops.set_archived ~now ~archived:arch doc2 [ bid ]
+                          else doc2)
                 in
-                let doc2 =
-                  match snooze_update with
-                  | None -> doc1
-                  | Some until_opt ->
-                      Ops.set_snoozed ~now ~until:until_opt doc1 [ bid ]
-                in
-                let doc3 =
-                  match get_bool_opt args "archived" with
-                  | None -> doc2
-                  | Some arch ->
-                      if arch <> orig.archived then
-                        Ops.set_archived ~now ~archived:arch doc2 [ bid ]
-                      else doc2
-                in
+                tm.mutation_ms <- tm.mutation_ms +. (perf_now_ms () -. t_mut0);
                 if doc3 == doc then
                   cb
                     (tool_ok
@@ -1185,7 +1334,7 @@ let call_tool (ctx : ctx) ~(name : string) ~(args : Yojson.Safe.t)
                            ("content", `String orig.content);
                          ]))
                 else (
-                  ctx.commit_doc ~prev:doc ~next:doc3;
+                  commit_tracked ~prev:doc ~next:doc3 ~dirty;
                   let updated =
                     Option.value (Doc.get_block doc3 bid) ~default:orig
                   in
@@ -1244,16 +1393,19 @@ let call_tool (ctx : ctx) ~(name : string) ~(args : Yojson.Safe.t)
               | _ -> Ops.Inside
             in
             let _, _, old_crumb = breadcrumb_of_block doc src_id in
-            let next_doc =
-              Ops.move_block_to ~now doc ~source_id:src_id ~target_id:tgt_id
-                ~placement
+            let t_mut0 = perf_now_ms () in
+            let next_doc, dirty =
+              Doc.track_mutations (fun () ->
+                  Ops.move_block_to ~now doc ~source_id:src_id ~target_id:tgt_id
+                    ~placement)
             in
+            tm.mutation_ms <- tm.mutation_ms +. (perf_now_ms () -. t_mut0);
             if next_doc == doc then
               cb
                 (tool_err
                    "Move had no effect (target may be inside source subtree).")
             else (
-              ctx.commit_doc ~prev:doc ~next:next_doc;
+              commit_tracked ~prev:doc ~next:next_doc ~dirty;
               let pid, ptitle, new_crumb = breadcrumb_of_block next_doc src_id in
               let summary =
                 match get_str_opt args "reason" with
@@ -1293,8 +1445,12 @@ let call_tool (ctx : ctx) ~(name : string) ~(args : Yojson.Safe.t)
         | Some orig ->
             let pid, ptitle, crumb = breadcrumb_of_block doc bid in
             if permanent then (
-              let next_doc, _ = Ops.delete_block ~now doc bid in
-              ctx.commit_doc ~prev:doc ~next:next_doc;
+              let t_mut0 = perf_now_ms () in
+              let (next_doc, _), dirty =
+                Doc.track_mutations (fun () -> Ops.delete_block ~now doc bid)
+              in
+              tm.mutation_ms <- tm.mutation_ms +. (perf_now_ms () -. t_mut0);
+              commit_tracked ~prev:doc ~next:next_doc ~dirty;
               let summary =
                 match get_str_opt args "reason" with
                 | Some r when String.trim r <> "" -> String.trim r
@@ -1316,8 +1472,13 @@ let call_tool (ctx : ctx) ~(name : string) ~(args : Yojson.Safe.t)
                        ("block_id", `String bid);
                      ])))
             else (
-              let next_doc = Ops.set_archived ~now ~archived:true doc [ bid ] in
-              ctx.commit_doc ~prev:doc ~next:next_doc;
+              let t_mut0 = perf_now_ms () in
+              let next_doc, dirty =
+                Doc.track_mutations (fun () ->
+                    Ops.set_archived ~now ~archived:true doc [ bid ])
+              in
+              tm.mutation_ms <- tm.mutation_ms +. (perf_now_ms () -. t_mut0);
+              commit_tracked ~prev:doc ~next:next_doc ~dirty;
               let summary =
                 match get_str_opt args "reason" with
                 | Some r when String.trim r <> "" -> String.trim r
@@ -1351,8 +1512,11 @@ let revert_edit (ctx : ctx) (edit_id : string) : (string, string) result =
       let now = now_ms () in
       let doc = ctx.get_doc () in
       if e.tool = "create_blocks" && e.created_block_ids <> [] then (
-        let next_doc = Ops.delete_blocks ~now doc e.created_block_ids in
-        ctx.commit_doc ~prev:doc ~next:next_doc;
+        let next_doc, dirty =
+          Doc.track_mutations (fun () ->
+              Ops.delete_blocks ~now doc e.created_block_ids)
+        in
+        ctx.commit_doc ~dirty ~prev:doc ~next:next_doc ();
         Agent_log.mark_reverted ctx.agent_log edit_id;
         Ok "Removed created block(s)")
       else if e.tool = "update_block" || (e.tool = "archive_block" && e.after_archived = Some true)
@@ -1360,17 +1524,18 @@ let revert_edit (ctx : ctx) (edit_id : string) : (string, string) result =
         match Doc.get_block doc e.block_id with
         | None -> Error "Block no longer exists"
         | Some _ ->
-            let d1 =
-              match e.before_content with
-              | Some prev_c -> Ops.update_block_content ~now doc e.block_id prev_c
-              | None -> doc
+            let d2, dirty =
+              Doc.track_mutations (fun () ->
+                  let d1 =
+                    match e.before_content with
+                    | Some prev_c -> Ops.update_block_content ~now doc e.block_id prev_c
+                    | None -> doc
+                  in
+                  match e.before_archived with
+                  | Some prev_a -> Ops.set_archived ~now ~archived:prev_a d1 [ e.block_id ]
+                  | None -> d1)
             in
-            let d2 =
-              match e.before_archived with
-              | Some prev_a -> Ops.set_archived ~now ~archived:prev_a d1 [ e.block_id ]
-              | None -> d1
-            in
-            ctx.commit_doc ~prev:doc ~next:d2;
+            ctx.commit_doc ~dirty ~prev:doc ~next:d2 ();
             Agent_log.mark_reverted ctx.agent_log edit_id;
             Ok "Restored previous block state"
       else
@@ -1390,11 +1555,21 @@ let rpc_error id code message =
       ("error", `Assoc [ ("code", `Int code); ("message", `String message) ]);
     ]
 
-let handle_rpc_message (ctx : ctx) (msg : Yojson.Safe.t)
+let handle_rpc_message ?(tm = make_timing ()) (ctx : ctx) (msg : Yojson.Safe.t)
     (cb : Yojson.Safe.t option -> unit) : unit =
   let id_opt = assoc_opt "id" msg in
   let method_ = get_str msg "method" "" in
+  tm.rpc_method <- method_;
   let params = Option.value (assoc_opt "params" msg) ~default:(`Assoc []) in
+  (match assoc_opt "_meta" params with
+  | Some meta ->
+      (match get_str_opt meta "trace_id" with
+      | Some tid when String.trim tid <> "" -> tm.trace_id <- String.trim tid
+      | _ -> ());
+      (match get_bool_opt meta "include_timing" with
+      | Some b -> tm.include_timing <- b
+      | None -> ())
+  | None -> ());
   (* Notifications have no "id" — acknowledge with 202 Accepted (None) *)
   match id_opt with
   | None -> cb None
@@ -1440,7 +1615,7 @@ let handle_rpc_message (ctx : ctx) (msg : Yojson.Safe.t)
           let tool_args =
             Option.value (assoc_opt "arguments" params) ~default:(`Assoc [])
           in
-          call_tool ctx ~name:tool_name ~args:tool_args (fun res ->
+          call_tool ~tm ctx ~name:tool_name ~args:tool_args (fun res ->
               cb (Some (rpc_result id res)))
       | "resources/list" ->
           cb
@@ -1466,7 +1641,10 @@ let handle_rpc_message (ctx : ctx) (msg : Yojson.Safe.t)
       | "resources/read" -> (
           let uri = get_str params "uri" "" in
           if uri = "cocyrus://guide" then
-            let txt = build_live_guide ~now:(now_ms ()) (ctx.get_doc ()) in
+            let t_doc0 = perf_now_ms () in
+            let doc = ctx.get_doc () in
+            tm.doc_ms <- tm.doc_ms +. (perf_now_ms () -. t_doc0);
+            let txt = build_live_guide ~now:(now_ms ()) doc in
             cb
               (Some
                  (rpc_result id
@@ -1489,35 +1667,49 @@ let handle_rpc_message (ctx : ctx) (msg : Yojson.Safe.t)
       | other ->
           cb (Some (rpc_error id (-32601) ("Method not found: " ^ other))))
 
-let handle_http_post (ctx : ctx) (body : string)
-    (cb : int * Yojson.Safe.t option -> unit) : unit =
-  match
+let handle_http_post ?trace_id (ctx : ctx) (body : string)
+    (cb : int * Yojson.Safe.t option * (string * string) list -> unit) : unit =
+  let tm = make_timing ?trace_id () in
+  let finish status resp_opt =
+    maybe_log_timing tm status;
+    let hdrs =
+      [
+        ("X-Trace-Id", tm.trace_id);
+        ("Server-Timing", server_timing_header tm);
+      ]
+    in
+    cb (status, resp_opt, hdrs)
+  in
+  let t_parse0 = perf_now_ms () in
+  let parsed =
     try Ok (Yojson.Safe.from_string body)
     with exn -> Error (Printexc.to_string exn)
-  with
+  in
+  tm.parse_ms <- perf_now_ms () -. t_parse0;
+  match parsed with
   | Error e ->
-      cb (400, Some (rpc_error `Null (-32700) ("Parse error: " ^ e)))
+      finish 400 (Some (rpc_error `Null (-32700) ("Parse error: " ^ e)))
   | Ok (`List msgs) ->
       (* JSON-RPC batch *)
       let total = List.length msgs in
       if total = 0 then
-        cb (400, Some (rpc_error `Null (-32600) "Empty JSON-RPC batch"))
+        finish 400 (Some (rpc_error `Null (-32600) "Empty JSON-RPC batch"))
       else
         let results = Array.make total None in
         let remaining = ref total in
         List.iteri
           (fun i m ->
-            handle_rpc_message ctx m (fun resp ->
+            handle_rpc_message ~tm ctx m (fun resp ->
                 results.(i) <- resp;
                 decr remaining;
                 if !remaining = 0 then
                   let out =
                     Array.to_list results |> List.filter_map (fun x -> x)
                   in
-                  if out = [] then cb (202, None)
-                  else cb (200, Some (`List out))))
+                  if out = [] then finish 202 None
+                  else finish 200 (Some (`List out))))
           msgs
   | Ok msg ->
-      handle_rpc_message ctx msg (function
-        | None -> cb (202, None)
-        | Some resp -> cb (200, Some resp))
+      handle_rpc_message ~tm ctx msg (function
+        | None -> finish 202 None
+        | Some resp -> finish 200 (Some resp))

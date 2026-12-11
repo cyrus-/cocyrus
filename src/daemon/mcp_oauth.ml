@@ -173,8 +173,9 @@ let cors_headers =
     ("Access-Control-Allow-Origin", "*");
     ("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
     ( "Access-Control-Allow-Headers",
-      "Authorization, Content-Type, Mcp-Session-Id, MCP-Protocol-Version" );
-    ("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id");
+      "Authorization, Content-Type, Mcp-Session-Id, MCP-Protocol-Version, X-Trace-Id" );
+    ( "Access-Control-Expose-Headers",
+      "WWW-Authenticate, Mcp-Session-Id, Server-Timing, X-Trace-Id" );
   ]
 
 let handle_cors_preflight (res : Http.res) =
