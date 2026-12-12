@@ -258,3 +258,12 @@ let commit_doc_diff ~(prev : Doc.t) ~(next : Doc.t) (h : doc_handle) =
                    prev.blocks next.blocks)))
     in
     ignore (Js.Unsafe.meth_call h "change" [| Js.Unsafe.inject cb |])
+
+(* Flush all pending throttled Automerge document saves to storage before exit. *)
+let repo_flush (r : repo) ~(on_done : unit -> unit) ~(on_err : string -> unit) :
+    unit =
+  let fn = Js.Unsafe.get r (Js.string "flush") in
+  if Js.Optdef.test fn then
+    let p = Js.Unsafe.meth_call r "flush" [||] in
+    promise_then p ~on_ok:(fun _ -> on_done ()) ~on_err
+  else on_done ()

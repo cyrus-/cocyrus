@@ -1076,11 +1076,27 @@ let main () =
         log_info
           (Printf.sprintf "Data dir: %s | Automerge doc: %s" data_dir doc_url));
 
+    let shutting_down = ref false in
     let shutdown sig_name () =
-      log_info ("Received " ^ sig_name ^ ", flushing data before exit...");
-      Search_index.close search_index;
-      flush_to_disk h ~force_backup:false;
-      process_exit 0
+      if not !shutting_down then (
+        shutting_down := true;
+        log_info ("Received " ^ sig_name ^ ", flushing data before exit...");
+        (try ignore (Js.Unsafe.meth_call server "close" [||]) with _ -> ());
+        (try
+           Search_index.sync_now search_index ~now:(now_ms ()) (get_live_doc ())
+         with _ -> ());
+        Search_index.close search_index;
+        flush_to_disk h ~force_backup:false;
+        let exited = ref false in
+        let finish () =
+          if not !exited then (
+            exited := true;
+            process_exit 0)
+        in
+        ignore (set_timeout 5000 finish);
+        Automerge_ffi.repo_flush repo ~on_done:finish ~on_err:(fun err ->
+            log_err ("Automerge repo flush failed on shutdown: " ^ err);
+            finish ()))
     in
     on_process_signal "SIGINT" (shutdown "SIGINT");
     on_process_signal "SIGTERM" (shutdown "SIGTERM")

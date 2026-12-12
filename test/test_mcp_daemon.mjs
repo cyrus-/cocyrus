@@ -62,8 +62,13 @@ function startDaemon({ dataDir, port, authToken = "", extraEnv = {} }) {
     proc,
     getLogs: () => logs,
     async stop() {
+      if (proc.exitCode !== null || proc.signalCode !== null) return;
+      const exited = new Promise((resolve) => proc.once("exit", resolve));
       proc.kill("SIGTERM");
-      await new Promise((r) => setTimeout(r, 350));
+      await Promise.race([
+        exited,
+        new Promise((resolve) => setTimeout(resolve, 6000)),
+      ]);
     },
   };
 }
@@ -931,11 +936,21 @@ async function testAtomicEditsIdempotencyAndRelated() {
       "find_related returns grouped_by_page"
     );
 
+    // Write a brand-new page immediately before SIGTERM (0ms delay) to verify
+    // graceful shutdown flushes Automerge repo storage before exiting!
+    const preStopWrite = await tool("create_blocks", {
+      page: "Immediate Shutdown Durability",
+      blocks: [{ content: "Must survive immediate SIGTERM without debounce loss" }],
+    });
+    assert(!preStopWrite.isError, `pre-stop create failed: ${preStopWrite.text}`);
+
     // Stop daemon to test:
-    // (a) orderly restart idempotency replay
-    // (b) crash-window "pending" -> idempotency_in_doubt
-    // (c) deterministic Float32 semantic vector retrieval via search.db!
+    // (a) zero-delay graceful shutdown Automerge durability
+    // (b) orderly restart idempotency replay
+    // (c) crash-window "pending" -> idempotency_in_doubt
+    // (d) deterministic Float32 semantic vector retrieval via search.db!
     await daemon.stop();
+    const d1Logs = daemon.getLogs();
 
     // (b) Inject a simulated mid-crash "pending" record cloned from key-alpha-1 for fresh key "key-crashed"
     const idemStore = JSON.parse(fs.readFileSync(idemPath, "utf8"));
@@ -970,6 +985,19 @@ async function testAtomicEditsIdempotencyAndRelated() {
     // Restart daemon on same tmpDir
     daemon = startDaemon({ dataDir: tmpDir, port, authToken: tok });
     await waitDaemonReady(baseUrl);
+
+    // Verify immediate pre-SIGTERM write survived graceful restart
+    const durabilityPage = await tool("get_page", {
+      page: "Immediate Shutdown Durability",
+      format: "flat",
+    });
+    assert(
+      !durabilityPage.isError &&
+        durabilityPage.json.blocks.some((b) =>
+          b.content.includes("Must survive immediate SIGTERM")
+        ),
+      `pre-SIGTERM write was lost on restart: ${durabilityPage.text}\n--- DAEMON 1 LOGS ---\n${d1Logs}\n--- DAEMON 2 LOGS ---\n${daemon.getLogs()}`
+    );
 
     // Verify orderly restart replay for key-alpha-1
     const afterRestartReplay = await tool("create_blocks", idemPayload);

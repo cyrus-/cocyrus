@@ -18,12 +18,74 @@ import * as GeminiClient from "./gemini_client.mjs";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..");
 
-globalThis.AutomergeVendor = { Automerge, Repo };
+// Wrap NodeFSStorageAdapter with atomic temp-file+rename writes (preventing
+// concurrent O_TRUNC races and partial-write corruption) and pending-op
+// tracking so graceful shutdown drains in-flight throttled saves/compactions
+// before flushing and exiting.
+let atomicTmpSeq = 0;
+const activeStorages = new Set();
+
+class AtomicNodeFSStorageAdapter extends NodeFSStorageAdapter {
+  constructor(baseDirectory) {
+    super(baseDirectory);
+    this._pending = new Set();
+    activeStorages.add(this);
+  }
+  _track(promise) {
+    this._pending.add(promise);
+    const done = () => this._pending.delete(promise);
+    promise.then(done, done);
+    return promise;
+  }
+  save(keyArray, binary) {
+    const p = (async () => {
+      const key = path.join(...keyArray);
+      this.cache[key] = binary;
+      const filePath = this.getFilePath(keyArray);
+      await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+      const tmpPath = path.join(
+        this.baseDirectory,
+        `.tmp-${process.pid}-${++atomicTmpSeq}`
+      );
+      try {
+        await fs.promises.writeFile(tmpPath, binary);
+        await fs.promises.rename(tmpPath, filePath);
+      } catch (err) {
+        try {
+          await fs.promises.unlink(tmpPath);
+        } catch {}
+        throw err;
+      }
+    })();
+    return this._track(p);
+  }
+  remove(keyArray) {
+    return this._track(super.remove(keyArray));
+  }
+  removeRange(keyPrefix) {
+    return this._track(super.removeRange(keyPrefix));
+  }
+  async drain() {
+    while (this._pending.size > 0) {
+      await Promise.allSettled(Array.from(this._pending));
+    }
+  }
+}
+
+class SafeRepo extends Repo {
+  async flush(documents) {
+    for (const s of activeStorages) await s.drain();
+    await super.flush(documents);
+    for (const s of activeStorages) await s.drain();
+  }
+}
+
+globalThis.AutomergeVendor = { Automerge, Repo: SafeRepo };
 globalThis.CocyrusSearchEngine = { createSearchEngine };
 globalThis.CocyrusGemini = GeminiClient;
 globalThis.CycommonNodeDeps = {
   repoRoot,
-  NodeFSStorageAdapter,
+  NodeFSStorageAdapter: AtomicNodeFSStorageAdapter,
   NodeWSServerAdapter,
   WebSocketServer,
   chokidar,
