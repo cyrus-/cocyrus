@@ -192,6 +192,17 @@ let render_mail_setup_card (st : State.t) dispatch =
         append card btns
     | None -> ())
   else (
+    let origin_url =
+      let loc = Dom_html.window##.location in
+      let origin = Js.to_string loc##.origin in
+      let pathname = Js.to_string loc##.pathname in
+      let base_path =
+        match String.rindex_opt pathname '/' with
+        | Some idx -> String.sub pathname 0 (idx + 1)
+        | None -> "/"
+      in
+      origin ^ base_path
+    in
     let steps = div ~cls:"mail-setup-steps" () in
     let mk_ext_link href txt =
       let a = Dom_html.createA doc in
@@ -203,16 +214,37 @@ let render_mail_setup_card (st : State.t) dispatch =
       (a :> Dom_html.element Js.t)
     in
     let step1 = div ~cls:"mail-setup-step" () in
-    append step1 (span ~txt:"1. In " ());
-    append step1 (mk_ext_link "https://console.cloud.google.com/apis/library/gmail.googleapis.com" "Google Cloud Console");
-    append step1 (span ~txt:", enable the Gmail API and open " ());
-    append step1 (mk_ext_link "https://console.cloud.google.com/auth/audience" "Google Auth Platform → Audience");
-    append step1 (span ~txt:" to set External + Publishing Status → In Production (no verification needed for personal use; avoids 7-day token expiry)." ());
+    append step1 (span ~txt:"1. Create or pick a project in " ());
+    append step1 (mk_ext_link "https://console.cloud.google.com/projectcreate" "Google Cloud Console");
+    append step1 (span ~txt:", then enable the " ());
+    append step1 (mk_ext_link "https://console.cloud.google.com/apis/library/gmail.googleapis.com" "Gmail API");
+    append step1 (span ~txt:"." ());
     append steps step1;
+
     let step2 = div ~cls:"mail-setup-step" () in
-    append step2 (span ~txt:"2. In " ());
-    append step2 (mk_ext_link "https://console.cloud.google.com/auth/clients" "Auth Platform → Clients");
-    append step2 (span ~txt:", create a Web Application OAuth client with Authorized Redirect URI: " ());
+    append step2 (span ~txt:"2. Open " ());
+    append step2 (mk_ext_link "https://console.cloud.google.com/auth/overview" "Google Auth Platform → Overview");
+    append step2 (span ~txt:" → click Get Started (App name: cocyrus, Audience: External, your email)." ());
+    append steps step2;
+
+    let step3 = div ~cls:"mail-setup-step" () in
+    append step3 (span ~txt:"3. Open " ());
+    append step3 (mk_ext_link "https://console.cloud.google.com/auth/branding" "Branding");
+    append step3 (span ~txt:", set Application home page & Privacy policy link to " ());
+    append step3 (span ~cls:"mail-setup-code" ~txt:origin_url ());
+    append step3 (span ~txt:" (leave App logo blank), add your domain under Authorized domains, and Save." ());
+    append steps step3;
+
+    let step4 = div ~cls:"mail-setup-step" () in
+    append step4 (span ~txt:"4. Open " ());
+    append step4 (mk_ext_link "https://console.cloud.google.com/auth/audience" "Audience");
+    append step4 (span ~txt:" and click Publish app → In production (no Google verification needed for personal use; prevents 7-day token expiry)." ());
+    append steps step4;
+
+    let step5 = div ~cls:"mail-setup-step" () in
+    append step5 (span ~txt:"5. Open " ());
+    append step5 (mk_ext_link "https://console.cloud.google.com/auth/clients" "Clients");
+    append step5 (span ~txt:" → Create client → Web application with Authorized redirect URI: " ());
     let code_el = span ~cls:"mail-setup-code" ~txt:redirect_uri () in
     let copy_b =
       btn ~cls:"subtle-action-btn mail-copy-btn" ~txt:"Copy"
@@ -221,15 +253,16 @@ let render_mail_setup_card (st : State.t) dispatch =
           st.toast <- Some "Copied Redirect URI")
         ()
     in
-    append step2 code_el;
-    append step2 copy_b;
-    append steps step2;
+    append step5 code_el;
+    append step5 copy_b;
+    append steps step5;
+
     append steps
       (div ~cls:"mail-setup-step"
          ~children:
            [
              span
-               ~txt:"3. Paste your Client ID & Client Secret below (stored locally on the daemon at 0600, never synced), then click Connect Gmail."
+               ~txt:"6. Paste your Client ID & Client Secret (GOCSPX-...) below (stored locally on the daemon at 0600, never synced) and click Connect Gmail. On Google's unverified warning screen, click Advanced → Go to … (unsafe) once."
                ();
            ]
          ());
