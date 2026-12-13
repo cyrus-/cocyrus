@@ -244,13 +244,19 @@ let render_mail_setup_card (st : State.t) dispatch =
           "Client ID saved (" ^ ms.ms_client_id_preview ^ ") — paste to replace"
       | _ -> "Google OAuth Client ID (...apps.googleusercontent.com)");
     set_attr cid_inp "autocomplete" "off";
+    set_attr cid_inp "name" "gmail_oauth_client_id";
+    set_attr cid_inp "data-1p-ignore" "true";
+    set_attr cid_inp "data-lpignore" "true";
 
     let sec_inp = Dom_html.createInput ~_type:(Js.string "password") doc in
     set_classes sec_inp "mail-setup-input";
     set_attr sec_inp "placeholder"
-      (if configured then "Client Secret saved — paste to replace"
+      (if configured then "Client Secret saved — paste GOCSPX-... to replace"
        else "Google OAuth Client Secret (GOCSPX-...)");
-    set_attr sec_inp "autocomplete" "off";
+    set_attr sec_inp "autocomplete" "new-password";
+    set_attr sec_inp "name" "gmail_oauth_client_secret";
+    set_attr sec_inp "data-1p-ignore" "true";
+    set_attr sec_inp "data-lpignore" "true";
 
     append_all form [ (cid_inp :> Dom_html.element Js.t); (sec_inp :> Dom_html.element Js.t) ];
 
@@ -260,7 +266,9 @@ let render_mail_setup_card (st : State.t) dispatch =
         ~on_click:(fun _ ->
           let client_id = String.trim (Js.to_string cid_inp##.value) in
           let client_secret = String.trim (Js.to_string sec_inp##.value) in
-          dispatch (State.Save_mail_config { client_id; client_secret }))
+          dispatch
+            (State.Save_mail_config
+               { client_id; client_secret; then_connect = false }))
         ()
     in
     let conn_b =
@@ -270,8 +278,10 @@ let render_mail_setup_card (st : State.t) dispatch =
           let client_id = String.trim (Js.to_string cid_inp##.value) in
           let client_secret = String.trim (Js.to_string sec_inp##.value) in
           if client_id <> "" || client_secret <> "" then
-            dispatch (State.Save_mail_config { client_id; client_secret });
-          dispatch State.Start_mail_oauth)
+            dispatch
+              (State.Save_mail_config
+                 { client_id; client_secret; then_connect = true })
+          else dispatch State.Start_mail_oauth)
         ()
     in
     append_all btns [ save_b; conn_b ];

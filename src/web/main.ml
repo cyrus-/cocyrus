@@ -2904,12 +2904,13 @@ let boot () =
         st.mail_setup_open <- not st.mail_setup_open;
         render_main_slot ();
         dispatch State.Refresh_mail_status
-    | State.Save_mail_config { client_id; client_secret } ->
+    | State.Save_mail_config { client_id; client_secret; then_connect } ->
         Storage.save_mail_config ~client_id ~client_secret (function
           | Ok ms ->
               st.mail_status <- Some ms;
               render_main_slot ();
-              show_toast "Saved Gmail OAuth credentials"
+              if then_connect then dispatch State.Start_mail_oauth
+              else show_toast "Saved Gmail OAuth credentials"
           | Error err -> show_toast ("Save failed: " ^ err))
     | State.Start_mail_oauth ->
         Storage.start_mail_oauth (function

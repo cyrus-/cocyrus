@@ -383,7 +383,11 @@ type action =
   | Refresh_mail_status
   | Mail_status_loaded of Storage.mail_status
   | Toggle_mail_setup
-  | Save_mail_config of { client_id : string; client_secret : string }
+  | Save_mail_config of {
+      client_id : string;
+      client_secret : string;
+      then_connect : bool;
+    }
   | Start_mail_oauth
   | Disconnect_mail of { clear_credentials : bool }
   | Trigger_mail_sync of { full : bool }
