@@ -2992,33 +2992,80 @@ let boot () =
               caret = `Start;
             };
         save_and_render ()
-    | State.Mail_start_reply { thread_block_id; reply_all } -> (
+    | State.Mail_start_reply { thread_block_id; message_block_id; reply_all } -> (
         match Doc.get_block st.doc thread_block_id with
         | Some ({ mail = Some tm; _ } as tblk) ->
+            let src_m =
+              match message_block_id with
+              | Some mbid -> (
+                  match Doc.get_block st.doc mbid with
+                  | Some { mail = Some mm; _ } -> mm
+                  | _ -> tm)
+              | None -> tm
+            in
             let ensure_re s =
               let low = String.lowercase_ascii (String.trim s) in
               if String.length low >= 3 && String.sub low 0 3 = "re:" then s
               else "Re: " ^ s
             in
             let default_from =
-              if String.trim tm.delivered_to <> "" then tm.delivered_to
+              if String.trim src_m.delivered_to <> "" then src_m.delivered_to
+              else if String.trim tm.delivered_to <> "" then tm.delivered_to
               else
                 match st.mail_status with
                 | Some ms -> ms.ms_email
                 | None -> ""
             in
+            let my_emails =
+              let base =
+                match st.mail_status with
+                | Some ms ->
+                    ms.ms_email
+                    :: List.map (fun a -> a.Storage.sa_email) ms.ms_send_as
+                | None -> []
+              in
+              List.map (fun e -> String.lowercase_ascii (String.trim e)) base
+            in
             let cc_addrs =
-              if reply_all then tm.cc_addrs else ""
+              if not reply_all then ""
+              else
+                let split_addrs raw =
+                  String.split_on_char ',' raw
+                  |> List.map String.trim
+                  |> List.filter (fun s -> s <> "")
+                in
+                let is_self addr =
+                  let low = String.lowercase_ascii addr in
+                  List.exists
+                    (fun me -> me <> "" && Doc.contains_ci ~needle:me low)
+                    my_emails
+                in
+                let to_low = String.lowercase_ascii (String.trim src_m.from_addr) in
+                let combined =
+                  split_addrs src_m.to_addrs @ split_addrs src_m.cc_addrs
+                in
+                let seen = Hashtbl.create 8 in
+                combined
+                |> List.filter (fun a ->
+                       let k = String.lowercase_ascii a in
+                       if
+                         k = "" || k = to_low || is_self a
+                         || Hashtbl.mem seen k
+                       then false
+                       else (
+                         Hashtbl.replace seen k ();
+                         true))
+                |> String.concat ", "
             in
             let draft_meta : Doc.mail_meta =
               {
                 kind = Doc.Mail_draft;
                 thread_id = tm.thread_id;
                 message_id = "";
-                rfc_message_id = tm.rfc_message_id;
-                subject = ensure_re tm.subject;
+                rfc_message_id = src_m.rfc_message_id;
+                subject = ensure_re src_m.subject;
                 from_addr = default_from;
-                to_addrs = tm.from_addr;
+                to_addrs = src_m.from_addr;
                 cc_addrs;
                 delivered_to = default_from;
                 date_ms = now;
@@ -3031,10 +3078,19 @@ let boot () =
             in
             let draft_blk = Ops.make_block ~now ~mail:(Some draft_meta) "" in
             let d1 = Ops.put_block st.doc draft_blk in
+            let next_children =
+              match message_block_id with
+              | Some mbid -> (
+                  match Ops.list_index_of mbid tblk.children with
+                  | Some idx ->
+                      Ops.list_insert_at (idx + 1) draft_blk.id tblk.children
+                  | None -> tblk.children @ [ draft_blk.id ])
+              | None -> tblk.children @ [ draft_blk.id ]
+            in
             let updated_thread =
               {
                 tblk with
-                children = tblk.children @ [ draft_blk.id ];
+                children = next_children;
                 collapsed = false;
                 mail = Some { tm with unread = false };
                 updated_at = now;

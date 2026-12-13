@@ -394,7 +394,11 @@ type action =
   | Set_inbox_filter of [ `All | `Unread ]
   | Inbox_show_more
   | Mail_compose_new
-  | Mail_start_reply of { thread_block_id : Doc.block_id; reply_all : bool }
+  | Mail_start_reply of {
+      thread_block_id : Doc.block_id;
+      message_block_id : Doc.block_id option;
+      reply_all : bool;
+    }
   | Mail_update_draft_meta of {
       block_id : Doc.block_id;
       from_addr : string;

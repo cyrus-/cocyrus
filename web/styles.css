@@ -5242,6 +5242,26 @@ button {
   color: var(--text-primary);
 }
 
+.mail-msg-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.mail-msg-pill-btn:hover {
+  border-color: var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
 .mail-msg-atts {
   display: flex;
   flex-wrap: wrap;

@@ -2529,7 +2529,8 @@ let encode_uri_component (s : string) : string =
   let fn = Js.Unsafe.get Js.Unsafe.global (Js.string "encodeURIComponent") in
   Js.to_string (Js.Unsafe.fun_call fn [| Js.Unsafe.inject (Js.string s) |])
 
-let render_mail_message_header dispatch (m : Doc.mail_meta) =
+let render_mail_message_header (st : State.t) dispatch (blk : Doc.block)
+    (m : Doc.mail_meta) =
   let hdr = div ~cls:"mail-msg-hdr" () in
   let left = div ~cls:"mail-msg-meta" () in
   let from_el =
@@ -2545,6 +2546,42 @@ let render_mail_message_header dispatch (m : Doc.mail_meta) =
     append left to_el);
   let dt = format_mail_full_date m.date_ms in
   if dt <> "" then append left (span ~cls:"mail-msg-date" ~txt:dt ());
+  let thread_bid =
+    match Doc.find_parent st.doc blk.id with
+    | Some (Doc.Block_parent pid) -> pid
+    | _ -> Doc.mail_thread_block_id m.thread_id
+  in
+  let rep_b =
+    btn ~cls:"mail-msg-icon-btn"
+      ~title:("Reply to " ^ short_mail_sender m.from_addr)
+      ~on_click:(fun ev ->
+        Dom_html.stopPropagation ev;
+        dispatch
+          (State.Mail_start_reply
+             {
+               thread_block_id = thread_bid;
+               message_block_id = Some blk.id;
+               reply_all = false;
+             }))
+      ()
+  in
+  append rep_b (svg_icon ~cls:"icon-xxs" Icons.reply);
+  append left rep_b;
+  if m.cc_addrs <> "" || String.contains m.to_addrs ',' then (
+    let rep_all_b =
+      btn ~cls:"mail-msg-pill-btn" ~txt:"All" ~title:"Reply All to this message"
+        ~on_click:(fun ev ->
+          Dom_html.stopPropagation ev;
+          dispatch
+            (State.Mail_start_reply
+               {
+                 thread_block_id = thread_bid;
+                 message_block_id = Some blk.id;
+                 reply_all = true;
+               }))
+        ()
+    in
+    append left rep_all_b);
   if m.has_html && m.message_id <> "" then (
     let html_b =
       btn ~cls:"mail-msg-icon-btn"
@@ -2868,7 +2905,12 @@ let populate_row_actions (st : State.t) dispatch (opts : pane_opts)
           ~on_click:(fun ev ->
             Dom_html.stopPropagation ev;
             dispatch
-              (State.Mail_start_reply { thread_block_id = blk.id; reply_all = false }))
+              (State.Mail_start_reply
+                 {
+                   thread_block_id = blk.id;
+                   message_block_id = None;
+                   reply_all = false;
+                 }))
           ()
       in
       append rep_b (svg_icon ~cls:"icon-xs" Icons.reply);
@@ -2879,7 +2921,12 @@ let populate_row_actions (st : State.t) dispatch (opts : pane_opts)
             ~on_click:(fun ev ->
               Dom_html.stopPropagation ev;
               dispatch
-                (State.Mail_start_reply { thread_block_id = blk.id; reply_all = true }))
+                (State.Mail_start_reply
+                   {
+                     thread_block_id = blk.id;
+                     message_block_id = None;
+                     reply_all = true;
+                   }))
             ()
         in
         append tray rep_all_b);
@@ -3177,7 +3224,7 @@ let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context
   let body_wrap = div ~cls:"block-body" () in
   (match blk.mail with
   | Some ({ kind = Doc.Mail_message; _ } as mm) ->
-      append body_wrap (render_mail_message_header dispatch mm)
+      append body_wrap (render_mail_message_header st dispatch blk mm)
   | Some ({ kind = Doc.Mail_draft; _ } as dm) ->
       append body_wrap (render_mail_draft_header st dispatch blk dm)
   | _ -> ());
