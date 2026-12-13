@@ -5032,6 +5032,12 @@ button {
   color: var(--text-secondary);
 }
 
+.mail-setup-link {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .mail-setup-code {
   display: inline-block;
   font-family: var(--font-mono);

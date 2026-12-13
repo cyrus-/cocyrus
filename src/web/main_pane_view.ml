@@ -193,18 +193,26 @@ let render_mail_setup_card (st : State.t) dispatch =
     | None -> ())
   else (
     let steps = div ~cls:"mail-setup-steps" () in
-    append steps
-      (div ~cls:"mail-setup-step"
-         ~children:
-           [
-             span
-               ~txt:"1. In Google Cloud Console, enable the Gmail API and set OAuth Consent Screen → Audience to External + Publishing Status → In Production (no verification needed for personal use; avoids 7-day token expiry)."
-               ();
-           ]
-         ());
+    let mk_ext_link href txt =
+      let a = Dom_html.createA doc in
+      set_classes a "mail-setup-link";
+      a##.href := Js.string href;
+      set_attr a "target" "_blank";
+      set_attr a "rel" "noopener noreferrer";
+      a##.textContent := Js.some (Js.string txt);
+      (a :> Dom_html.element Js.t)
+    in
+    let step1 = div ~cls:"mail-setup-step" () in
+    append step1 (span ~txt:"1. In " ());
+    append step1 (mk_ext_link "https://console.cloud.google.com/apis/library/gmail.googleapis.com" "Google Cloud Console");
+    append step1 (span ~txt:", enable the Gmail API and open " ());
+    append step1 (mk_ext_link "https://console.cloud.google.com/auth/audience" "Google Auth Platform → Audience");
+    append step1 (span ~txt:" to set External + Publishing Status → In Production (no verification needed for personal use; avoids 7-day token expiry)." ());
+    append steps step1;
     let step2 = div ~cls:"mail-setup-step" () in
-    append step2
-      (span ~txt:"2. Create an OAuth Web Application Client with Authorized Redirect URI: " ());
+    append step2 (span ~txt:"2. In " ());
+    append step2 (mk_ext_link "https://console.cloud.google.com/auth/clients" "Auth Platform → Clients");
+    append step2 (span ~txt:", create a Web Application OAuth client with Authorized Redirect URI: " ());
     let code_el = span ~cls:"mail-setup-code" ~txt:redirect_uri () in
     let copy_b =
       btn ~cls:"subtle-action-btn mail-copy-btn" ~txt:"Copy"
