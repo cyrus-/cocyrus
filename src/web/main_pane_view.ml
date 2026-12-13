@@ -142,6 +142,16 @@ let render_mail_setup_card (st : State.t) dispatch =
     append hdr close_b);
   append card hdr;
 
+  let mk_ext_link href txt =
+    let a = Dom_html.createA doc in
+    set_classes a "mail-setup-link";
+    a##.href := Js.string href;
+    set_attr a "target" "_blank";
+    set_attr a "rel" "noopener noreferrer";
+    a##.textContent := Js.some (Js.string txt);
+    (a :> Dom_html.element Js.t)
+  in
+
   if connected then (
     match ms_opt with
     | Some ms ->
@@ -167,6 +177,23 @@ let render_mail_setup_card (st : State.t) dispatch =
                  span ~cls:"mail-setup-val" ~txt:alias_str ();
                ]
              ());
+        let sync_mode_txt =
+          if ms.ms_watch_active then
+            "Push active (instant via Pub/Sub, auto-renews)"
+          else "Polling every 15s (Push not configured)"
+        in
+        append info
+          (div ~cls:"mail-setup-row"
+             ~children:
+               [
+                 span ~cls:"muted" ~txt:"Sync mode: " ();
+                 span
+                   ~cls:
+                     ("mail-setup-val"
+                     ^ if ms.ms_watch_active then " is-push-active" else "")
+                   ~txt:sync_mode_txt ();
+               ]
+             ());
         (match ms.ms_last_error with
         | Some err ->
             append info
@@ -175,10 +202,103 @@ let render_mail_setup_card (st : State.t) dispatch =
                  ())
         | None -> ());
         append card info;
+
+        (* Instant Push Notifications (Google Cloud Pub/Sub) section *)
+        let push_box = div ~cls:"mail-push-section" () in
+        append push_box
+          (div ~cls:"mail-push-title"
+             ~children:[ span ~txt:"Instant Push Notifications (Google Cloud Pub/Sub)" () ]
+             ());
+        let psteps = div ~cls:"mail-setup-steps" () in
+        let ps1 = div ~cls:"mail-setup-step" () in
+        append ps1 (span ~txt:"1. Enable the " ());
+        append ps1
+          (mk_ext_link
+             "https://console.cloud.google.com/apis/library/pubsub.googleapis.com"
+             "Cloud Pub/Sub API");
+        append ps1 (span ~txt:" in the same Google Cloud project as your Gmail OAuth client." ());
+        append psteps ps1;
+
+        let ps2 = div ~cls:"mail-setup-step" () in
+        append ps2 (span ~txt:"2. Open " ());
+        append ps2
+          (mk_ext_link
+             "https://console.cloud.google.com/cloudpubsub/topic/list"
+             "Pub/Sub → Topics");
+        append ps2 (span ~txt:" → Create topic (e.g. " ());
+        append ps2 (span ~cls:"mail-setup-code" ~txt:"cocyrus-gmail-push" ());
+        append ps2 (span ~txt:"). On the topic's Permissions panel, click Add Principal → " ());
+        append ps2
+          (span ~cls:"mail-setup-code"
+             ~txt:"gmail-api-push@system.gserviceaccount.com" ());
+        append ps2 (span ~txt:" with role " ());
+        append ps2 (span ~cls:"mail-setup-code" ~txt:"Pub/Sub Publisher" ());
+        append ps2 (span ~txt:"." ());
+        append psteps ps2;
+
+        let ps3 = div ~cls:"mail-setup-step" () in
+        append ps3
+          (span
+             ~txt:"3. Create a Push subscription on that topic with Endpoint URL set to: "
+             ());
+        if ms.ms_push_webhook_url <> "" then (
+          append ps3 (span ~cls:"mail-setup-code" ~txt:ms.ms_push_webhook_url ());
+          append ps3
+            (btn ~cls:"subtle-action-btn mail-copy-btn" ~txt:"Copy"
+               ~on_click:(fun _ ->
+                 copy_to_clipboard ms.ms_push_webhook_url;
+                 st.toast <- Some "Copied Push Webhook URL")
+               ()));
+        append psteps ps3;
+
+        let ps4 = div ~cls:"mail-setup-step" () in
+        append ps4
+          (span
+             ~txt:"4. Paste the full topic name (projects/<project-id>/topics/<topic-name>) below and click Enable Push."
+             ());
+        append psteps ps4;
+        append push_box psteps;
+
+        let topic_inp = Dom_html.createInput ~_type:(Js.string "text") doc in
+        set_classes topic_inp "mail-setup-input";
+        topic_inp##.value := Js.string ms.ms_pubsub_topic;
+        set_attr topic_inp "placeholder"
+          "projects/<your-project-id>/topics/cocyrus-gmail-push";
+        set_attr topic_inp "autocomplete" "off";
+        set_attr topic_inp "spellcheck" "false";
+        append push_box (topic_inp :> Dom_html.element Js.t);
+
+        (match ms.ms_watch_error with
+        | Some err ->
+            append push_box
+              (div ~cls:"mail-setup-err"
+                 ~children:[ span ~txt:("Watch error: " ^ err) () ]
+                 ())
+        | None -> ());
+
+        let push_btns = div ~cls:"mail-setup-actions" () in
+        let enable_btn =
+          btn ~cls:"subtle-action-btn is-primary"
+            ~txt:(if ms.ms_watch_active then "Re-register Push" else "Enable Push")
+            ~on_click:(fun _ ->
+              let pubsub_topic = String.trim (Js.to_string topic_inp##.value) in
+              dispatch (State.Save_mail_push_config { pubsub_topic }))
+            ()
+        in
+        append push_btns enable_btn;
+        if ms.ms_pubsub_topic <> "" || ms.ms_watch_active then
+          append push_btns
+            (btn ~cls:"subtle-action-btn" ~txt:"Disable Push"
+               ~on_click:(fun _ ->
+                 dispatch (State.Save_mail_push_config { pubsub_topic = "" }))
+               ());
+        append push_box push_btns;
+        append card push_box;
+
         let btns = div ~cls:"mail-setup-actions" () in
         let full_btn =
           btn ~cls:"subtle-action-btn" ~txt:"Full Resync"
-            ~title:"Reconcile all threads currently in Gmail INBOX"
+            ~title:"Reconcile all threads currently in Gmail Primary INBOX"
             ~on_click:(fun _ -> dispatch (State.Trigger_mail_sync { full = true }))
             ()
         in
@@ -204,15 +324,6 @@ let render_mail_setup_card (st : State.t) dispatch =
       origin ^ base_path
     in
     let steps = div ~cls:"mail-setup-steps" () in
-    let mk_ext_link href txt =
-      let a = Dom_html.createA doc in
-      set_classes a "mail-setup-link";
-      a##.href := Js.string href;
-      set_attr a "target" "_blank";
-      set_attr a "rel" "noopener noreferrer";
-      a##.textContent := Js.some (Js.string txt);
-      (a :> Dom_html.element Js.t)
-    in
     let step1 = div ~cls:"mail-setup-step" () in
     append step1 (span ~txt:"1. Create or pick a project in " ());
     append step1 (mk_ext_link "https://console.cloud.google.com/projectcreate" "Google Cloud Console");

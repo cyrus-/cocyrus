@@ -388,6 +388,7 @@ type action =
       client_secret : string;
       then_connect : bool;
     }
+  | Save_mail_push_config of { pubsub_topic : string }
   | Start_mail_oauth
   | Disconnect_mail of { clear_credentials : bool }
   | Trigger_mail_sync of { full : bool }

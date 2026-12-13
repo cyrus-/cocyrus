@@ -2912,6 +2912,19 @@ let boot () =
               if then_connect then dispatch State.Start_mail_oauth
               else show_toast "Saved Gmail OAuth credentials"
           | Error err -> show_toast ("Save failed: " ^ err))
+    | State.Save_mail_push_config { pubsub_topic } ->
+        Storage.save_mail_push_config ~pubsub_topic (function
+          | Ok ms ->
+              st.mail_status <- Some ms;
+              render_main_slot ();
+              show_toast
+                (if String.trim pubsub_topic = "" then
+                   "Gmail Push disabled (polling every 15s)"
+                 else "Gmail Push active!")
+          | Error (err, st_opt) ->
+              (match st_opt with Some ms -> st.mail_status <- Some ms | None -> ());
+              render_main_slot ();
+              show_toast ("Push setup failed: " ^ err))
     | State.Start_mail_oauth ->
         Storage.start_mail_oauth (function
           | Ok url ->

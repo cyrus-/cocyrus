@@ -377,6 +377,31 @@ function walkMimeParts(part, acc) {
   }
 }
 
+export function parsePubsubPushBody(rawBody) {
+  let outer;
+  try {
+    outer = typeof rawBody === "string" ? JSON.parse(rawBody) : rawBody;
+  } catch {
+    throw new Error("Invalid Pub/Sub JSON payload");
+  }
+  const b64 = outer && outer.message && outer.message.data;
+  if (!b64 || typeof b64 !== "string") {
+    throw new Error("Missing Pub/Sub message.data");
+  }
+  const decodedStr = base64UrlDecode(b64).toString("utf8");
+  let inner;
+  try {
+    inner = JSON.parse(decodedStr);
+  } catch {
+    throw new Error("Invalid base64 Gmail push payload");
+  }
+  return {
+    emailAddress: String((inner && inner.emailAddress) || "").trim(),
+    historyId: String((inner && inner.historyId) || "").trim(),
+    messageId: String((outer && outer.message && outer.message.messageId) || ""),
+  };
+}
+
 export function createGmailClient({ dataDir, logInfo, logErr }) {
   const storePath = path.join(dataDir, "gmail-oauth.json");
   const cacheDir = path.join(dataDir, "mail-cache");
@@ -394,6 +419,11 @@ export function createGmailClient({ dataDir, logInfo, logErr }) {
     lastSyncAt: 0,
     snoozedLabelId: "",
     totalInboxEstimate: 0,
+    pubsubTopic: "",
+    pushToken: "",
+    watchExpiration: 0,
+    lastPushAt: 0,
+    watchError: "",
   };
 
   function loadStore() {
@@ -411,6 +441,10 @@ export function createGmailClient({ dataDir, logInfo, logErr }) {
       }
     } catch (err) {
       if (logErr) logErr(`Failed loading gmail-oauth.json: ${err.message}`);
+    }
+    if (!state.pushToken) {
+      state.pushToken = crypto.randomBytes(24).toString("hex");
+      if (fs.existsSync(storePath)) saveStore();
     }
   }
 
@@ -436,6 +470,14 @@ export function createGmailClient({ dataDir, logInfo, logErr }) {
   }
 
   function status() {
+    if (!state.pushToken) {
+      state.pushToken = crypto.randomBytes(24).toString("hex");
+      saveStore();
+    }
+    const watchExpiration = Number(state.watchExpiration || 0);
+    const watchActive = Boolean(
+      isConnected() && state.pubsubTopic && watchExpiration > Date.now()
+    );
     return {
       configured: isConfigured(),
       connected: isConnected(),
@@ -448,7 +490,52 @@ export function createGmailClient({ dataDir, logInfo, logErr }) {
       historyId: state.historyId || "",
       lastSyncAt: state.lastSyncAt || 0,
       totalInboxEstimate: state.totalInboxEstimate || 0,
+      pubsubTopic: state.pubsubTopic || "",
+      pushToken: state.pushToken || "",
+      watchExpiration,
+      watchActive,
+      lastPushAt: Number(state.lastPushAt || 0),
+      watchError: state.watchError || "",
     };
+  }
+
+  function savePushConfig({ pubsubTopic = "", regenerateToken = false } = {}) {
+    const cleanTopic = String(pubsubTopic || "").trim();
+    if (cleanTopic && !/^projects\/[^/\s]+\/topics\/[^/\s]+$/.test(cleanTopic)) {
+      throw new Error(
+        "Pub/Sub topic must have the format projects/<project-id>/topics/<topic-name>"
+      );
+    }
+    state.pubsubTopic = cleanTopic;
+    state.watchExpiration = 0;
+    state.watchError = "";
+    if (regenerateToken || !state.pushToken) {
+      state.pushToken = crypto.randomBytes(24).toString("hex");
+    }
+    saveStore();
+    return status();
+  }
+
+  function verifyPushToken(candidate) {
+    if (!state.pushToken || typeof candidate !== "string" || !candidate) return false;
+    const a = Buffer.from(state.pushToken, "utf8");
+    const b = Buffer.from(candidate, "utf8");
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  }
+
+  function handlePushPayload(rawBody) {
+    const parsed = parsePubsubPushBody(rawBody);
+    if (
+      state.email &&
+      parsed.emailAddress &&
+      parsed.emailAddress.toLowerCase() !== state.email.toLowerCase()
+    ) {
+      return { ignored: true, reason: "email mismatch", ...parsed };
+    }
+    state.lastPushAt = Date.now();
+    saveStore();
+    return { ignored: false, ...parsed };
   }
 
   function saveCredentials({ clientId, clientSecret }) {
@@ -556,7 +643,26 @@ export function createGmailClient({ dataDir, logInfo, logErr }) {
     return refreshPromise;
   }
 
+  let quotaPauseUntil = 0;
+
+  function isQuotaError(statusCode, bodyText) {
+    if (statusCode === 429) return true;
+    if (statusCode === 403 && bodyText) {
+      const low = bodyText.toLowerCase();
+      return (
+        low.includes("quota exceeded") ||
+        low.includes("ratelimitexceeded") ||
+        low.includes("userratelimitexceeded") ||
+        low.includes("rate limit")
+      );
+    }
+    return false;
+  }
+
   async function gmailFetch(endpoint, opts = {}, attempt = 0) {
+    if (quotaPauseUntil > Date.now()) {
+      await new Promise((r) => setTimeout(r, quotaPauseUntil - Date.now()));
+    }
     const token = await getAccessToken();
     const url = endpoint.startsWith("http") ? endpoint : `${GMAIL_API}${endpoint}`;
     const resp = await fetch(url, {
@@ -572,17 +678,33 @@ export function createGmailClient({ dataDir, logInfo, logErr }) {
       state.accessTokenExpiresAt = 0;
       return gmailFetch(endpoint, opts, 1);
     }
-    if ((resp.status === 429 || resp.status >= 500) && attempt < 4) {
-      const waitMs = Math.min(8000, 400 * Math.pow(2, attempt) + Math.floor(Math.random() * 250));
-      await new Promise((r) => setTimeout(r, waitMs));
-      return gmailFetch(endpoint, opts, attempt + 1);
-    }
     const text = await resp.text();
     let json = null;
     try {
       json = text ? JSON.parse(text) : null;
     } catch {}
     if (!resp.ok) {
+      if (isQuotaError(resp.status, text) && attempt < 5) {
+        const retryAfterHdr = Number(resp.headers.get("retry-after") || 0);
+        const baseWait =
+          retryAfterHdr > 0
+            ? retryAfterHdr * 1000
+            : Math.min(65_000, 12_000 * Math.pow(2, attempt));
+        const waitMs = baseWait + Math.floor(Math.random() * 1500);
+        quotaPauseUntil = Math.max(quotaPauseUntil, Date.now() + waitMs);
+        if (logInfo) {
+          logInfo(
+            `Gmail quota limit hit (HTTP ${resp.status}), pausing ${Math.round(waitMs / 1000)}s (attempt ${attempt + 1}/5)`
+          );
+        }
+        await new Promise((r) => setTimeout(r, waitMs));
+        return gmailFetch(endpoint, opts, attempt + 1);
+      }
+      if (resp.status >= 500 && attempt < 4) {
+        const waitMs = Math.min(8000, 400 * Math.pow(2, attempt) + Math.floor(Math.random() * 250));
+        await new Promise((r) => setTimeout(r, waitMs));
+        return gmailFetch(endpoint, opts, attempt + 1);
+      }
       const err = new Error(
         (json && json.error && json.error.message) || text || `Gmail HTTP ${resp.status}`
       );
@@ -590,6 +712,52 @@ export function createGmailClient({ dataDir, logInfo, logErr }) {
       throw err;
     }
     return json;
+  }
+
+  async function startWatch() {
+    if (!isConnected()) throw new Error("Gmail is not connected.");
+    if (!state.pubsubTopic) throw new Error("No Google Cloud Pub/Sub topic configured.");
+    try {
+      const res = await gmailFetch("/watch", {
+        method: "POST",
+        body: JSON.stringify({
+          topicName: state.pubsubTopic,
+          labelIds: ["INBOX", "SENT"],
+          labelFilterBehavior: "INCLUDE",
+        }),
+      });
+      state.watchExpiration = Number((res && res.expiration) || 0);
+      state.watchError = "";
+      if (!state.historyId && res && res.historyId) {
+        state.historyId = String(res.historyId);
+      }
+      saveStore();
+      if (logInfo) {
+        logInfo(
+          `Gmail push watch active on ${state.pubsubTopic} (expires ${new Date(state.watchExpiration).toISOString()})`
+        );
+      }
+      return status();
+    } catch (err) {
+      state.watchExpiration = 0;
+      state.watchError = err.message || "Failed starting Gmail watch";
+      saveStore();
+      throw err;
+    }
+  }
+
+  async function stopWatch() {
+    if (isConnected()) {
+      try {
+        await gmailFetch("/stop", { method: "POST" });
+      } catch (err) {
+        if (logInfo) logInfo(`Gmail stopWatch ignored error: ${err.message}`);
+      }
+    }
+    state.watchExpiration = 0;
+    state.watchError = "";
+    saveStore();
+    return status();
   }
 
   async function refreshAccountMetadata() {
@@ -662,9 +830,12 @@ export function createGmailClient({ dataDir, logInfo, logErr }) {
     state.lastSyncAt = 0;
     state.snoozedLabelId = "";
     state.totalInboxEstimate = 0;
+    state.watchExpiration = 0;
+    state.watchError = "";
     if (clearCredentials) {
       state.clientId = "";
       state.clientSecret = "";
+      state.pubsubTopic = "";
     }
     saveStore();
     return status();
@@ -839,10 +1010,24 @@ export function createGmailClient({ dataDir, logInfo, logErr }) {
     return parseThread(raw);
   }
 
-  async function fetchThreadsBatch(threadIds, { concurrency = 8, batchSize = 25, onBatch } = {}) {
+  async function fetchThreadsBatch(
+    threadIds,
+    { concurrency = 3, batchSize = 25, minIntervalMs = 110, onBatch } = {}
+  ) {
     const all = [];
     let idx = 0;
+    let failedCount = 0;
     let pendingBatch = [];
+    let nextSlotAt = 0;
+
+    async function paceRequest() {
+      if (minIntervalMs <= 0) return;
+      const now = Date.now();
+      const target = Math.max(now, nextSlotAt);
+      nextSlotAt = target + minIntervalMs;
+      const wait = target - now;
+      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    }
 
     async function flushBatch() {
       if (pendingBatch.length === 0) return;
@@ -856,6 +1041,7 @@ export function createGmailClient({ dataDir, logInfo, logErr }) {
         const myIdx = idx++;
         const tid = threadIds[myIdx];
         try {
+          await paceRequest();
           const parsed = await fetchThread(tid);
           all.push(parsed);
           pendingBatch.push(parsed);
@@ -867,6 +1053,7 @@ export function createGmailClient({ dataDir, logInfo, logErr }) {
             // Thread deleted in Gmail between list and fetch
             continue;
           }
+          failedCount++;
           if (logErr) logErr(`Failed fetching thread ${tid}: ${err.message}`);
         }
       }
@@ -878,7 +1065,7 @@ export function createGmailClient({ dataDir, logInfo, logErr }) {
     }
     await Promise.all(workers);
     await flushBatch();
-    return all;
+    return { fetchedCount: all.length, failedCount };
   }
 
   async function getCurrentProfileHistoryId() {
@@ -1075,6 +1262,11 @@ export function createGmailClient({ dataDir, logInfo, logErr }) {
     isConfigured,
     isConnected,
     saveCredentials,
+    savePushConfig,
+    verifyPushToken,
+    handlePushPayload,
+    startWatch,
+    stopWatch,
     beginOAuth,
     completeOAuth,
     disconnect,

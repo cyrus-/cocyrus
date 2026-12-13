@@ -14,6 +14,7 @@ import {
   stripQuotedReply,
   buildRfc2822Message,
   pickReplyFromAlias,
+  parsePubsubPushBody,
 } from "../sync/gmail_client.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -1159,6 +1160,21 @@ async function testGmailIntegration() {
     "Bcc email from @umich.edu forwarded to gmail should pick comar@umich.edu"
   );
 
+  const samplePush = parsePubsubPushBody(
+    JSON.stringify({
+      message: {
+        data: Buffer.from(
+          JSON.stringify({ emailAddress: "cyology@gmail.com", historyId: 987654 })
+        ).toString("base64"),
+        messageId: "msg-123",
+      },
+    })
+  );
+  assert(
+    samplePush.emailAddress === "cyology@gmail.com" && samplePush.historyId === "987654",
+    `unexpected parsePubsubPushBody: ${JSON.stringify(samplePush)}`
+  );
+
   // 2. Live daemon mail routes + MCP create_email_draft
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cocyrus-test-gmail-"));
   const port = 4316;
@@ -1177,6 +1193,53 @@ async function testGmailIntegration() {
     const st0 = await (await fetch(`${baseUrl}/api/mail/status`, { headers: authHdrs })).json();
     assert(st0.configured === false && st0.connected === false, `unexpected initial mail status: ${JSON.stringify(st0)}`);
     assert(st0.redirectUri.endsWith("/api/mail/oauth/callback"), `unexpected redirectUri: ${st0.redirectUri}`);
+    assert(
+      typeof st0.pushWebhookUrl === "string" &&
+        st0.pushWebhookUrl.includes("/api/mail/push?token="),
+      `missing pushWebhookUrl: ${JSON.stringify(st0)}`
+    );
+
+    // Push webhook rejects invalid token and accepts valid token (without session auth)
+    const badPushResp = await fetch(`${baseUrl}/api/mail/push?token=wrong`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    assert(badPushResp.status === 403, `expected 403 on bad push token, got ${badPushResp.status}`);
+
+    const goodPushResp = await fetch(st0.pushWebhookUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        message: {
+          data: Buffer.from(
+            JSON.stringify({ emailAddress: "cyology@gmail.com", historyId: "424242" })
+          ).toString("base64"),
+          messageId: "m-1",
+        },
+      }),
+    });
+    assert(goodPushResp.status === 200, `expected 200 on valid push token, got ${goodPushResp.status}`);
+
+    // Push config rejects invalid topic syntax and accepts valid topic format
+    const badTopicResp = await fetch(`${baseUrl}/api/mail/push/config`, {
+      method: "POST",
+      headers: authHdrs,
+      body: JSON.stringify({ pubsubTopic: "not-a-valid-topic" }),
+    });
+    assert(badTopicResp.status === 400, `expected 400 on invalid topic, got ${badTopicResp.status}`);
+
+    const goodTopicResp = await fetch(`${baseUrl}/api/mail/push/config`, {
+      method: "POST",
+      headers: authHdrs,
+      body: JSON.stringify({ pubsubTopic: "projects/my-proj/topics/cocyrus-gmail-push" }),
+    });
+    assert(goodTopicResp.status === 200, `expected 200 saving valid topic, got ${goodTopicResp.status}`);
+    const goodTopicJson = await goodTopicResp.json();
+    assert(
+      goodTopicJson.pubsubTopic === "projects/my-proj/topics/cocyrus-gmail-push",
+      `topic not saved: ${JSON.stringify(goodTopicJson)}`
+    );
 
     const cfgRes = await (
       await fetch(`${baseUrl}/api/mail/config`, {

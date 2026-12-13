@@ -1097,16 +1097,17 @@ let main () =
           | "GET", "/api/mail/status" ->
               if not (is_authorized req) then send_unauth res
               else
-                let redirect_uri =
-                  Mcp_oauth.public_base_url req ^ "/api/mail/oauth/callback"
-                in
-                Http.send_json res 200 (Mail.status_json mail ~redirect_uri)
+                let base_url = Mcp_oauth.public_base_url req in
+                let redirect_uri = base_url ^ "/api/mail/oauth/callback" in
+                let push_webhook_base = base_url ^ "/api/mail/push" in
+                Http.send_json res 200
+                  (Mail.status_json mail ~redirect_uri ~push_webhook_base ())
           | "POST", "/api/mail/config" ->
               if not (is_authorized req) then send_unauth res
               else
-                let redirect_uri =
-                  Mcp_oauth.public_base_url req ^ "/api/mail/oauth/callback"
-                in
+                let base_url = Mcp_oauth.public_base_url req in
+                let redirect_uri = base_url ^ "/api/mail/oauth/callback" in
+                let push_webhook_base = base_url ^ "/api/mail/push" in
                 Http.read_body req (fun body ->
                     let j =
                       try Yojson.Safe.from_string body with _ -> `Assoc []
@@ -1115,7 +1116,41 @@ let main () =
                     let client_secret = Mcp.get_str j "clientSecret" "" in
                     Http.send_json res 200
                       (Mail.save_credentials mail ~client_id ~client_secret
-                         ~redirect_uri))
+                         ~redirect_uri ~push_webhook_base ()))
+          | "POST", "/api/mail/push/config" ->
+              if not (is_authorized req) then send_unauth res
+              else
+                let base_url = Mcp_oauth.public_base_url req in
+                let redirect_uri = base_url ^ "/api/mail/oauth/callback" in
+                let push_webhook_base = base_url ^ "/api/mail/push" in
+                Http.read_body req (fun body ->
+                    let j =
+                      try Yojson.Safe.from_string body with _ -> `Assoc []
+                    in
+                    let pubsub_topic = Mcp.get_str j "pubsubTopic" "" in
+                    Mail.save_push_config mail ~pubsub_topic ~redirect_uri
+                      ~push_webhook_base (function
+                      | Ok st_json -> Http.send_json res 200 st_json
+                      | Error (err, st_json) ->
+                          Http.send_json res 400
+                            (`Assoc
+                              [
+                                ("ok", `Bool false);
+                                ("error", `String err);
+                                ("status", st_json);
+                              ])))
+          | "POST", "/api/mail/push" ->
+              let qs = Mcp_oauth.query_params_of_req req in
+              let tok_q = Mcp_oauth.kv_get qs "token" in
+              let tok_h = String.trim (Http.header req "x-cocyrus-push-token") in
+              let token = if tok_q <> "" then tok_q else tok_h in
+              Http.read_body req (fun body ->
+                  match Mail.handle_push mail ~token ~raw_body:body with
+                  | Ok () ->
+                      Http.send_json res 200 (`Assoc [ ("ok", `Bool true) ])
+                  | Error (code, msg) ->
+                      Http.send_json res code
+                        (`Assoc [ ("ok", `Bool false); ("error", `String msg) ]))
           | "POST", "/api/mail/oauth/start" -> (
               if not (is_authorized req) then send_unauth res
               else
@@ -1159,9 +1194,9 @@ let main () =
           | "POST", "/api/mail/disconnect" ->
               if not (is_authorized req) then send_unauth res
               else
-                let redirect_uri =
-                  Mcp_oauth.public_base_url req ^ "/api/mail/oauth/callback"
-                in
+                let base_url = Mcp_oauth.public_base_url req in
+                let redirect_uri = base_url ^ "/api/mail/oauth/callback" in
+                let push_webhook_base = base_url ^ "/api/mail/push" in
                 Http.read_body req (fun body ->
                     let clear_credentials =
                       try
@@ -1174,13 +1209,14 @@ let main () =
                       with _ -> false
                     in
                     Http.send_json res 200
-                      (Mail.disconnect mail ~clear_credentials ~redirect_uri))
+                      (Mail.disconnect mail ~clear_credentials ~redirect_uri
+                         ~push_webhook_base ()))
           | "POST", "/api/mail/sync" ->
               if not (is_authorized req) then send_unauth res
               else
-                let redirect_uri =
-                  Mcp_oauth.public_base_url req ^ "/api/mail/oauth/callback"
-                in
+                let base_url = Mcp_oauth.public_base_url req in
+                let redirect_uri = base_url ^ "/api/mail/oauth/callback" in
+                let push_webhook_base = base_url ^ "/api/mail/push" in
                 Http.read_body req (fun body ->
                     let full =
                       try
@@ -1194,7 +1230,8 @@ let main () =
                     in
                     if full then Mail.sync_full mail ()
                     else Mail.sync_delta mail ();
-                    Http.send_json res 202 (Mail.status_json mail ~redirect_uri))
+                    Http.send_json res 202
+                      (Mail.status_json mail ~redirect_uri ~push_webhook_base ()))
           | "POST", "/api/mail/send" ->
               if not (is_authorized req) then send_unauth res
               else

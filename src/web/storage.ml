@@ -1528,6 +1528,12 @@ type mail_status = {
   ms_synced_count : int;
   ms_total_count : int;
   ms_last_error : string option;
+  ms_pubsub_topic : string;
+  ms_push_webhook_url : string;
+  ms_watch_expiration : float;
+  ms_watch_active : bool;
+  ms_last_push_at : float;
+  ms_watch_error : string option;
 }
 
 let parse_mail_send_as_json = function
@@ -1573,6 +1579,11 @@ let parse_mail_status_json = function
         | Some (`String e) when String.trim e <> "" -> Some e
         | _ -> None
       in
+      let watch_err =
+        match List.assoc_opt "watchError" fs with
+        | Some (`String e) when String.trim e <> "" -> Some e
+        | _ -> None
+      in
       Some
         {
           ms_configured = b "configured";
@@ -1588,6 +1599,12 @@ let parse_mail_status_json = function
           ms_synced_count = i "syncedCount";
           ms_total_count = i "totalCount";
           ms_last_error = last_err;
+          ms_pubsub_topic = s "pubsubTopic";
+          ms_push_webhook_url = s "pushWebhookUrl";
+          ms_watch_expiration = f "watchExpiration";
+          ms_watch_active = b "watchActive";
+          ms_last_push_at = f "lastPushAt";
+          ms_watch_error = watch_err;
         }
   | _ -> None
 
@@ -1630,6 +1647,32 @@ let save_mail_config ~client_id ~client_secret
           | None -> cb (Error "Invalid mail config response")
         with _ -> cb (Error "Invalid mail config response"))
     | Ok (_, body) -> cb (Error (extract_api_err body "Failed saving Gmail config")))
+
+let save_mail_push_config ~pubsub_topic
+    (cb : (mail_status, string * mail_status option) result -> unit) =
+  let payload =
+    Yojson.Safe.to_string (`Assoc [ ("pubsubTopic", `String pubsub_topic) ])
+  in
+  fetch_text ~method_:"POST" ~body:payload "api/mail/push/config" (function
+    | Error e -> cb (Error (e, None))
+    | Ok (200, body) -> (
+        try
+          match parse_mail_status_json (Yojson.Safe.from_string body) with
+          | Some st -> cb (Ok st)
+          | None -> cb (Error ("Invalid push config response", None))
+        with _ -> cb (Error ("Invalid push config response", None)))
+    | Ok (_, body) ->
+        let st_opt =
+          try
+            match Yojson.Safe.from_string body with
+            | `Assoc fs -> (
+                match List.assoc_opt "status" fs with
+                | Some sj -> parse_mail_status_json sj
+                | None -> None)
+            | _ -> None
+          with _ -> None
+        in
+        cb (Error (extract_api_err body "Failed saving Push config", st_opt)))
 
 let start_mail_oauth (cb : (string, string) result -> unit) =
   fetch_text ~method_:"POST" ~body:"{}" "api/mail/oauth/start" (function

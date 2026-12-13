@@ -56,6 +56,9 @@ type t = {
   mutable applying_from_gmail : bool;
   mutable poll_timer : Js.Unsafe.any option;
   mutable wake_timer : Js.Unsafe.any option;
+  mutable watch_timer : Js.Unsafe.any option;
+  mutable push_debounce_timer : Js.Unsafe.any option;
+  mutable pending_push_sync : bool;
 }
 
 let json_of_js (v : Js.Unsafe.any) : Yojson.Safe.t =
@@ -192,13 +195,33 @@ let short_sender (raw : string) : string =
         | None -> s)
   | _ -> s
 
+let sanitize_sender_wikilink (name : string) : string =
+  let buf = Buffer.create (String.length name) in
+  let prev_space = ref true in
+  String.iter
+    (fun c ->
+      let c =
+        match c with
+        | '[' | ']' | '\r' | '\n' | '\t' -> ' '
+        | _ -> c
+      in
+      if c = ' ' then (
+        if not !prev_space then (
+          Buffer.add_char buf ' ';
+          prev_space := true))
+      else (
+        Buffer.add_char buf c;
+        prev_space := false))
+    name;
+  String.trim (Buffer.contents buf)
+
 let thread_default_content (t : parsed_thread) : string =
   let subj =
     let s = String.trim t.t_subject in
     if s = "" then "(No subject)" else s
   in
-  let sender = short_sender t.t_from in
-  if sender = "" then subj else subj ^ " — " ^ sender
+  let sender = sanitize_sender_wikilink (short_sender t.t_from) in
+  if sender = "" then subj else subj ^ " — [[" ^ sender ^ "]]"
 
 let sort_inbox_children (doc : Doc.t) (children : Doc.block_id list) :
     Doc.block_id list =
@@ -441,16 +464,29 @@ let create ~data_dir ~get_doc ~commit_doc : t =
     applying_from_gmail = false;
     poll_timer = None;
     wake_timer = None;
+    watch_timer = None;
+    push_debounce_timer = None;
+    pending_push_sync = false;
   }
 
 let is_connected (t : t) : bool =
   Js.to_bool (Js.Unsafe.meth_call t.client "isConnected" [||])
 
-let status_json (t : t) ~(redirect_uri : string) : Yojson.Safe.t =
+let status_json (t : t) ~(redirect_uri : string) ?(push_webhook_base = "") () :
+    Yojson.Safe.t =
   let base = json_of_js (Js.Unsafe.meth_call t.client "status" [||]) in
+  let push_token =
+    match base with `Assoc fs -> get_str fs "pushToken" "" | _ -> ""
+  in
+  let push_webhook_url =
+    if push_webhook_base <> "" && push_token <> "" then
+      push_webhook_base ^ "?token=" ^ push_token
+    else ""
+  in
   let extra =
     [
       ("redirectUri", `String redirect_uri);
+      ("pushWebhookUrl", `String push_webhook_url);
       ("syncing", `Bool t.syncing);
       ("syncPhase", `String t.sync_phase);
       ("syncedCount", `Int t.synced_count);
@@ -460,11 +496,14 @@ let status_json (t : t) ~(redirect_uri : string) : Yojson.Safe.t =
     ]
   in
   match base with
-  | `Assoc fs -> `Assoc (fs @ extra)
+  | `Assoc fs ->
+      (* Omit raw pushToken from JSON since pushWebhookUrl already embeds it cleanly *)
+      let fs = List.filter (fun (k, _) -> k <> "pushToken") fs in
+      `Assoc (fs @ extra)
   | _ -> `Assoc extra
 
 let save_credentials (t : t) ~client_id ~client_secret ~(redirect_uri : string)
-    : Yojson.Safe.t =
+    ?(push_webhook_base = "") () : Yojson.Safe.t =
   let arg =
     Js.Unsafe.obj
       [|
@@ -473,7 +512,7 @@ let save_credentials (t : t) ~client_id ~client_secret ~(redirect_uri : string)
       |]
   in
   ignore (Js.Unsafe.meth_call t.client "saveCredentials" [| arg |]);
-  status_json t ~redirect_uri
+  status_json t ~redirect_uri ~push_webhook_base ()
 
 let begin_oauth (t : t) ~(redirect_uri : string) : (string, string) result =
   try
@@ -484,15 +523,69 @@ let begin_oauth (t : t) ~(redirect_uri : string) : (string, string) result =
     Ok url
   with exn -> Error (Printexc.to_string exn)
 
-let disconnect (t : t) ~clear_credentials ~(redirect_uri : string) :
-    Yojson.Safe.t =
+let disconnect (t : t) ~clear_credentials ~(redirect_uri : string)
+    ?(push_webhook_base = "") () : Yojson.Safe.t =
   let arg =
     Js.Unsafe.obj
       [| ("clearCredentials", Js.Unsafe.inject (Js.bool clear_credentials)) |]
   in
   ignore (Js.Unsafe.meth_call t.client "disconnect" [| arg |]);
   t.last_error <- None;
-  status_json t ~redirect_uri
+  status_json t ~redirect_uri ~push_webhook_base ()
+
+let is_watch_active (t : t) : bool =
+  match json_of_js (Js.Unsafe.meth_call t.client "status" [||]) with
+  | `Assoc fs -> get_bool fs "watchActive" false
+  | _ -> false
+
+let ensure_watch ?(force = false) (t : t) ?(on_done = fun _ -> ()) () =
+  if not (is_connected t) then on_done (Ok ())
+  else
+    match json_of_js (Js.Unsafe.meth_call t.client "status" [||]) with
+    | `Assoc fs ->
+        let topic = get_str fs "pubsubTopic" "" in
+        let exp = get_float fs "watchExpiration" 0.0 in
+        let renew_threshold = now_ms () +. (24.0 *. 3600.0 *. 1000.0) in
+        if topic = "" then on_done (Ok ())
+        else if (not force) && exp > renew_threshold then on_done (Ok ())
+        else
+          let p = Js.Unsafe.meth_call t.client "startWatch" [||] in
+          promise_then p
+            ~on_ok:(fun _ -> on_done (Ok ()))
+            ~on_err:(fun err ->
+              log_err ("Gmail push watch failed: " ^ err);
+              on_done (Error err))
+    | _ -> on_done (Ok ())
+
+let save_push_config (t : t) ~pubsub_topic ~redirect_uri ~push_webhook_base
+    (cb : (Yojson.Safe.t, string * Yojson.Safe.t) result -> unit) =
+  let topic = String.trim pubsub_topic in
+  let ok_save =
+    try
+      let arg =
+        Js.Unsafe.obj
+          [| ("pubsubTopic", Js.Unsafe.inject (Js.string topic)) |]
+      in
+      ignore (Js.Unsafe.meth_call t.client "savePushConfig" [| arg |]);
+      Ok ()
+    with exn -> Error (Printexc.to_string exn)
+  in
+  match ok_save with
+  | Error err -> cb (Error (err, status_json t ~redirect_uri ~push_webhook_base ()))
+  | Ok () ->
+      if topic = "" then
+        let p = Js.Unsafe.meth_call t.client "stopWatch" [||] in
+        promise_then p
+          ~on_ok:(fun _ -> cb (Ok (status_json t ~redirect_uri ~push_webhook_base ())))
+          ~on_err:(fun _ -> cb (Ok (status_json t ~redirect_uri ~push_webhook_base ())))
+      else if is_connected t then
+        ensure_watch ~force:true t
+          ~on_done:(function
+            | Ok () -> cb (Ok (status_json t ~redirect_uri ~push_webhook_base ()))
+            | Error err ->
+                cb (Error (err, status_json t ~redirect_uri ~push_webhook_base ())))
+          ()
+      else cb (Ok (status_json t ~redirect_uri ~push_webhook_base ()))
 
 let commit_from_gmail (t : t) (f : Doc.t -> Doc.t) =
   let prev = t.get_doc () in
@@ -571,8 +664,9 @@ let sync_full (t : t) ?(on_done = fun _ -> ()) () =
             let opts =
               Js.Unsafe.obj
                 [|
-                  ("concurrency", Js.Unsafe.inject 8);
+                  ("concurrency", Js.Unsafe.inject 3);
                   ("batchSize", Js.Unsafe.inject 25);
+                  ("minIntervalMs", Js.Unsafe.inject 110);
                   ("onBatch", Js.Unsafe.inject on_batch);
                 |]
             in
@@ -587,7 +681,12 @@ let sync_full (t : t) ?(on_done = fun _ -> ()) () =
                 t.last_error <- Some err;
                 log_err ("Gmail batch fetch failed: " ^ err);
                 on_done (Error err))
-              ~on_ok:(fun _ ->
+              ~on_ok:(fun res_js ->
+                let failed_count =
+                  match json_of_js res_js with
+                  | `Assoc fs -> get_int fs "failedCount" 0
+                  | _ -> 0
+                in
                 let id_set = Doc.StringSet.of_list id_list in
                 commit_from_gmail t (fun d ->
                     let now = now_ms () in
@@ -603,26 +702,42 @@ let sync_full (t : t) ?(on_done = fun _ -> ()) () =
                      [| Js.Unsafe.inject (Js.string start_hist) |]);
                 t.syncing <- false;
                 t.sync_phase <- "";
-                t.synced_count <- total;
-                log_info
-                  (Printf.sprintf "Gmail full sync complete (%d INBOX threads)" total);
-                on_done (Ok (Printf.sprintf "Synced %d inbox threads" total))))))
+                if failed_count > 0 then (
+                  let msg =
+                    Printf.sprintf
+                      "%d thread(s) failed to fetch (Gmail quota/network) — click Full Resync to finish"
+                      failed_count
+                  in
+                  t.last_error <- Some msg;
+                  log_err ("Gmail full sync partial: " ^ msg);
+                  on_done (Ok msg))
+                else (
+                  t.synced_count <- total;
+                  log_info
+                    (Printf.sprintf "Gmail full sync complete (%d INBOX threads)" total);
+                  on_done (Ok (Printf.sprintf "Synced %d inbox threads" total)))))))
 
-let sync_delta (t : t) ?(on_done = fun _ -> ()) () =
+let rec sync_delta (t : t) ?(on_done = fun _ -> ()) () =
   if not (is_connected t) then on_done (Error "Gmail is not connected")
   else if t.syncing then on_done (Ok "Sync already in progress")
   else (
     t.syncing <- true;
     t.sync_phase <- "delta";
     t.last_error <- None;
+    let finish_delta res =
+      t.syncing <- false;
+      t.sync_phase <- "";
+      on_done res;
+      if t.pending_push_sync then (
+        t.pending_push_sync <- false;
+        ignore (set_timeout 250 (fun () -> sync_delta t ())))
+    in
     let p = Js.Unsafe.meth_call t.client "fetchHistoryDelta" [||] in
     promise_then p
       ~on_err:(fun err ->
-        t.syncing <- false;
-        t.sync_phase <- "";
         t.last_error <- Some err;
         log_err ("Gmail delta sync error: " ^ err);
-        on_done (Error err))
+        finish_delta (Error err))
       ~on_ok:(fun res_js ->
         match json_of_js res_js with
         | `Assoc fs ->
@@ -641,9 +756,7 @@ let sync_delta (t : t) ?(on_done = fun _ -> ()) () =
               ignore
                 (Js.Unsafe.meth_call t.client "recordSyncComplete"
                    [| Js.Unsafe.inject (Js.string hist_id) |]);
-              t.syncing <- false;
-              t.sync_phase <- "";
-              on_done (Ok "Inbox up to date"))
+              finish_delta (Ok "Inbox up to date"))
             else (
               t.total_count <- List.length tids;
               t.synced_count <- 0;
@@ -663,8 +776,9 @@ let sync_delta (t : t) ?(on_done = fun _ -> ()) () =
               let opts =
                 Js.Unsafe.obj
                   [|
-                    ("concurrency", Js.Unsafe.inject 6);
+                    ("concurrency", Js.Unsafe.inject 3);
                     ("batchSize", Js.Unsafe.inject 20);
+                    ("minIntervalMs", Js.Unsafe.inject 110);
                     ("onBatch", Js.Unsafe.inject on_batch);
                   |]
               in
@@ -674,22 +788,49 @@ let sync_delta (t : t) ?(on_done = fun _ -> ()) () =
               in
               promise_then p_fetch
                 ~on_err:(fun err ->
-                  t.syncing <- false;
-                  t.sync_phase <- "";
                   t.last_error <- Some err;
-                  on_done (Error err))
+                  finish_delta (Error err))
                 ~on_ok:(fun _ ->
                   ignore
                     (Js.Unsafe.meth_call t.client "recordSyncComplete"
                        [| Js.Unsafe.inject (Js.string hist_id) |]);
-                  t.syncing <- false;
-                  t.sync_phase <- "";
-                  on_done
+                  finish_delta
                     (Ok (Printf.sprintf "Updated %d thread(s)" (List.length tids)))))
-        | _ ->
-            t.syncing <- false;
-            t.sync_phase <- "";
-            on_done (Error "Malformed history response")))
+        | _ -> finish_delta (Error "Malformed history response")))
+
+let handle_push (t : t) ~token ~raw_body : (unit, int * string) result =
+  let valid =
+    Js.to_bool
+      (Js.Unsafe.meth_call t.client "verifyPushToken"
+         [| Js.Unsafe.inject (Js.string token) |])
+  in
+  if not valid then Error (403, "Invalid push token")
+  else
+    try
+      let res_js =
+        Js.Unsafe.meth_call t.client "handlePushPayload"
+          [| Js.Unsafe.inject (Js.string raw_body) |]
+      in
+      let ignored =
+        match json_of_js res_js with
+        | `Assoc fs -> get_bool fs "ignored" false
+        | _ -> false
+      in
+      if (not ignored) && is_connected t then (
+        if t.syncing then t.pending_push_sync <- true
+        else (
+          (match t.push_debounce_timer with
+          | Some id -> clear_timeout id
+          | None -> ());
+          t.push_debounce_timer <-
+            Some
+              (set_timeout 700 (fun () ->
+                   t.push_debounce_timer <- None;
+                   if is_connected t then
+                     if t.syncing then t.pending_push_sync <- true
+                     else sync_delta t ()))));
+      Ok ()
+    with exn -> Error (400, Printexc.to_string exn)
 
 let complete_oauth (t : t) ~code ~state_token
     (cb : (unit, string) result -> unit) =
@@ -704,8 +845,11 @@ let complete_oauth (t : t) ~code ~state_token
   promise_then p
     ~on_err:(fun err -> cb (Error err))
     ~on_ok:(fun _ ->
-      (* Kick off full initial INBOX sync in background immediately *)
-      ignore (set_timeout 50 (fun () -> sync_full t ()));
+      (* Kick off full initial INBOX sync and push watch (if configured) in background *)
+      ignore
+        (set_timeout 50 (fun () ->
+             ensure_watch t ();
+             sync_full t ()));
       cb (Ok ()))
 
 (* Bidirectional CRDT -> Gmail propagation when user archives, snoozes, wakes,
@@ -887,20 +1031,81 @@ let get_attachment (t : t) ~message_id ~attachment_id
   in
   promise_then p ~on_err:(fun err -> cb (Error err)) ~on_ok:(fun buf -> cb (Ok buf))
 
+let upgrade_existing_sender_links (t : t) =
+  commit_from_gmail t (fun d ->
+      let now = now_ms () in
+      Doc.StringMap.fold
+        (fun _bid (blk : Doc.block) acc ->
+          match blk.mail with
+          | Some { kind = Doc.Mail_thread; from_addr; _ } when from_addr <> "" ->
+              let raw_sender = short_sender from_addr in
+              let clean_sender = sanitize_sender_wikilink raw_sender in
+              if raw_sender = "" || clean_sender = "" then acc
+              else
+                let plain_needle = " — " ^ raw_sender in
+                let linked_needle = " — [[" ^ clean_sender ^ "]]" in
+                if Doc.contains_ci ~needle:linked_needle blk.content then acc
+                else
+                  let clen = String.length blk.content in
+                  let plen = String.length plain_needle in
+                  (* Find exact " — <sender>" occurrence and wrap it in [[...]] *)
+                  let rec find_pos i =
+                    if i + plen > clen then None
+                    else if String.sub blk.content i plen = plain_needle then
+                      let after = i + plen in
+                      if
+                        after = clen
+                        || blk.content.[after] = ' '
+                        || blk.content.[after] = '\n'
+                      then Some i
+                      else find_pos (i + 1)
+                    else find_pos (i + 1)
+                  in
+                  (match find_pos 0 with
+                  | Some pos ->
+                      let before = String.sub blk.content 0 pos in
+                      let after =
+                        String.sub blk.content (pos + plen) (clen - pos - plen)
+                      in
+                      Ops.put_block acc
+                        {
+                          blk with
+                          content = before ^ linked_needle ^ after;
+                          updated_at = now;
+                        }
+                  | None -> acc)
+          | _ -> acc)
+        d.blocks d)
+
 let start_background_loops (t : t) =
-  (* 1. Initial delta/full sync on daemon startup if already connected *)
+  (* 0. Upgrade any older Mail_thread blocks ("Subject — Sender") to "Subject — [[Sender]]" *)
+  ignore (set_timeout 500 (fun () -> upgrade_existing_sender_links t));
+  (* 1. Initial delta/full sync & push watch registration on daemon startup if already connected *)
   if is_connected t then
-    ignore (set_timeout 1500 (fun () -> sync_delta t ()));
-  (* 2. Poll Gmail history.list every 30 seconds *)
+    ignore
+      (set_timeout 1500 (fun () ->
+           ensure_watch t ();
+           sync_delta t ()));
+  (* 2. Dynamic Gmail history.list poll: 3 min safety net when Pub/Sub push is active, 15s otherwise *)
   let rec schedule_poll () =
+    let interval_ms = if is_watch_active t then 180_000 else 15_000 in
     t.poll_timer <-
       Some
-        (set_timeout 30_000 (fun () ->
+        (set_timeout interval_ms (fun () ->
              if is_connected t && not t.syncing then sync_delta t ();
              schedule_poll ()))
   in
   schedule_poll ();
-  (* 3. Wake expired snoozed items (including snoozed emails!) every 60 seconds *)
+  (* 3. Auto-renew Gmail users.watch every 12 hours (watches expire after 7 days) *)
+  let rec schedule_watch_renew () =
+    t.watch_timer <-
+      Some
+        (set_timeout (12 * 3600 * 1000) (fun () ->
+             ensure_watch t ();
+             schedule_watch_renew ()))
+  in
+  schedule_watch_renew ();
+  (* 4. Wake expired snoozed items (including snoozed emails!) every 60 seconds *)
   let rec schedule_wake () =
     t.wake_timer <-
       Some
@@ -920,5 +1125,9 @@ let start_background_loops (t : t) =
 let stop (t : t) =
   (match t.poll_timer with Some id -> clear_timeout id | None -> ());
   (match t.wake_timer with Some id -> clear_timeout id | None -> ());
+  (match t.watch_timer with Some id -> clear_timeout id | None -> ());
+  (match t.push_debounce_timer with Some id -> clear_timeout id | None -> ());
   t.poll_timer <- None;
-  t.wake_timer <- None
+  t.wake_timer <- None;
+  t.watch_timer <- None;
+  t.push_debounce_timer <- None

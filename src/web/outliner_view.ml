@@ -2529,13 +2529,45 @@ let encode_uri_component (s : string) : string =
   let fn = Js.Unsafe.get Js.Unsafe.global (Js.string "encodeURIComponent") in
   Js.to_string (Js.Unsafe.fun_call fn [| Js.Unsafe.inject (Js.string s) |])
 
-let render_mail_message_header (m : Doc.mail_meta) =
+let sanitize_sender_page_title (s : string) : string =
+  let buf = Buffer.create (String.length s) in
+  let prev_sp = ref true in
+  String.iter
+    (fun c ->
+      let c =
+        match c with '[' | ']' | '\r' | '\n' | '\t' -> ' ' | _ -> c
+      in
+      if c = ' ' then (
+        if not !prev_sp then (
+          Buffer.add_char buf ' ';
+          prev_sp := true))
+      else (
+        Buffer.add_char buf c;
+        prev_sp := false))
+    s;
+  String.trim (Buffer.contents buf)
+
+let render_mail_message_header dispatch (m : Doc.mail_meta) =
   let hdr = div ~cls:"mail-msg-hdr" () in
   let left = div ~cls:"mail-msg-meta" () in
+  let sender_label = short_mail_sender m.from_addr in
+  let sender_title = sanitize_sender_page_title sender_label in
   let from_el =
-    span ~cls:"mail-msg-from" ~txt:(short_mail_sender m.from_addr) ()
+    if sender_title <> "" then
+      (btn ~cls:"mail-msg-from is-link" ~txt:sender_label
+         ~title:
+           (if m.from_addr <> "" then
+              m.from_addr ^ " · Click to open [[" ^ sender_title ^ "]] (Shift+click for right pane)"
+            else "Open [[" ^ sender_title ^ "]]")
+         ~on_click:(fun ev ->
+           Dom_html.stopPropagation ev;
+           pending_blur := None;
+           let in_right_pane = Js.to_bool ev##.shiftKey in
+           dispatch (State.Open_page_by_title { title = sender_title; in_right_pane }))
+         ()
+        :> Dom_html.element Js.t)
+    else span ~cls:"mail-msg-from" ~txt:sender_label ()
   in
-  if m.from_addr <> "" then from_el##.title := Js.string m.from_addr;
   append left from_el;
   if m.to_addrs <> "" then (
     let to_el =
@@ -3224,7 +3256,7 @@ let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context
   let body_wrap = div ~cls:"block-body" () in
   (match blk.mail with
   | Some ({ kind = Doc.Mail_message; _ } as mm) ->
-      append body_wrap (render_mail_message_header mm)
+      append body_wrap (render_mail_message_header dispatch mm)
   | Some ({ kind = Doc.Mail_draft; _ } as dm) ->
       append body_wrap (render_mail_draft_header st dispatch blk dm)
   | _ -> ());
