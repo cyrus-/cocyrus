@@ -1675,9 +1675,27 @@ button {
 }
 
 .block-row:hover > .block-actions button,
+.block-row:hover > .block-actions a,
 .block-actions.has-pinned-pill .block-action-pill,
 .block-actions.has-pinned-pill .archived-date-badge {
   pointer-events: auto;
+}
+
+/* Desktop hover: float action tray as a right-aligned overlay pill so hovering
+   never shrinks the block body or re-wraps long text / email subjects. */
+@media (hover: hover) {
+  .block-actions:not(.has-pinned-pill) {
+    position: absolute;
+    right: 2px;
+    top: 1px;
+    z-index: 4;
+    margin-left: 0;
+    padding: 1px 4px;
+    border-radius: 6px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+  }
 }
 
 .block-actions.has-pinned-pill .block-action-icon {
