@@ -107,6 +107,49 @@ export function htmlToCleanText(html) {
   return s;
 }
 
+export function unwrapPlainTextParagraphs(text) {
+  if (!text) return "";
+  const paragraphs = String(text).split(/\n{2,}/);
+  const isStructuralStart = (line) => {
+    if (!line) return true;
+    if (/^[ \t]{2,}/.test(line)) return true;
+    const t = line.trimStart();
+    if (/^(?:[-*•–—>]|#{1,6}\s|\d+[.)]\s)/.test(t)) return true;
+    if (/^[A-Za-z][A-Za-z0-9 _-]{1,22}:\s/.test(t)) return true;
+    return false;
+  };
+  return paragraphs
+    .map((para) => {
+      const lines = para.split("\n");
+      if (lines.length <= 1) return para.trim();
+      let acc = lines[0].replace(/[ \t]+$/g, "");
+      let prevLen = acc.length;
+      let prevSoft = /[ \t]$/.test(lines[0]);
+      for (let i = 1; i < lines.length; i++) {
+        const rawCur = lines[i];
+        const cur = rawCur.replace(/[ \t]+$/g, "");
+        const curTrim = cur.trimStart();
+        const prevEndsColon = acc.endsWith(":");
+        const shouldJoin =
+          curTrim.length > 0 &&
+          !isStructuralStart(cur) &&
+          !prevEndsColon &&
+          (prevSoft || prevLen >= 52);
+        if (shouldJoin) {
+          acc += " " + curTrim;
+          prevLen = curTrim.length;
+        } else {
+          acc += "\n" + cur;
+          prevLen = cur.length;
+        }
+        prevSoft = /[ \t]$/.test(rawCur);
+      }
+      return acc.trim();
+    })
+    .filter((p) => p.length > 0)
+    .join("\n\n");
+}
+
 export function stripQuotedReply(text) {
   if (!text) return "";
   const lines = String(text).replace(/\r\n?/g, "\n").split("\n");
@@ -142,12 +185,10 @@ export function stripQuotedReply(text) {
   while (out.length > 0 && /^>/.test(out[out.length - 1].trim())) {
     out.pop();
   }
-  // Collapse excessive blank lines and trailing whitespace
-  let cleaned = out
-    .map((l) => l.replace(/[ \t]+$/g, ""))
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  // Collapse excessive blank lines, unwrap RFC 72-col hard wraps, and cap length
+  let cleaned = unwrapPlainTextParagraphs(
+    out.join("\n").replace(/\n{3,}/g, "\n\n").trim()
+  );
   if (cleaned.length > MAX_CLEAN_BODY_CHARS) {
     cleaned =
       cleaned.slice(0, MAX_CLEAN_BODY_CHARS).trimEnd() +

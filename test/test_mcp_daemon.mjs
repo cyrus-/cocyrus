@@ -1076,11 +1076,12 @@ async function testGmailIntegration() {
   );
 
   const stripped = stripQuotedReply(
-    "Sounds great, let's meet Thursday!\n\nOn Sun, Dec 13, 2026 at 2:00 PM Alice <alice@umich.edu> wrote:\n> Can we meet Thursday?\n> Thanks!"
+    "This coming Wednesday, let's continue our discussion on a few faculty\ncandidates, with the goal of having a few Zoom invites out soon. I've\nassigned an initial batch of candidates to various folks.\n\nAll the best,\n- Ang\n\nOn Sun, Dec 13, 2026 at 2:00 PM Alice <alice@umich.edu> wrote:\n> Can we meet Thursday?\n> Thanks!"
   );
   assert(
-    stripped === "Sounds great, let's meet Thursday!",
-    `stripQuotedReply failed: ${JSON.stringify(stripped)}`
+    stripped ===
+      "This coming Wednesday, let's continue our discussion on a few faculty candidates, with the goal of having a few Zoom invites out soon. I've assigned an initial batch of candidates to various folks.\n\nAll the best,\n- Ang",
+    `stripQuotedReply + unwrap failed: ${JSON.stringify(stripped)}`
   );
 
   const rfc = buildRfc2822Message({

@@ -281,11 +281,76 @@ let effective_todo_of_block (st : State.t) (blk : Doc.block) =
       | None -> None)
   | None, None -> None
 
+let unwrap_email_hard_wraps (s : string) : string =
+  if not (String.contains s '\n') then s
+  else
+    let is_structural line =
+      let len = String.length line in
+      if len = 0 then true
+      else if len >= 2 && (line.[0] = ' ' || line.[0] = '\t') && (line.[1] = ' ' || line.[1] = '\t')
+      then true
+      else
+        let t = String.trim line in
+        let tl = String.length t in
+        if tl = 0 then true
+        else
+          match t.[0] with
+          | '-' | '*' | '>' | '#' -> true
+          | '0' .. '9' ->
+              let i = ref 0 in
+              while !i < tl && t.[!i] >= '0' && t.[!i] <= '9' do
+                incr i
+              done;
+              !i < tl && (t.[!i] = '.' || t.[!i] = ')')
+          | _ -> false
+    in
+    let lines = String.split_on_char '\n' s in
+    let buf = Buffer.create (String.length s) in
+    let prev_len = ref 0 in
+    let prev_colon = ref false in
+    let first = ref true in
+    List.iter
+      (fun raw ->
+        let trimmed = String.trim raw in
+        if trimmed = "" then (
+          if not !first then Buffer.add_char buf '\n';
+          prev_len := 0;
+          prev_colon := false;
+          first := false)
+        else if !first then (
+          Buffer.add_string buf trimmed;
+          prev_len := String.length trimmed;
+          prev_colon := trimmed.[String.length trimmed - 1] = ':';
+          first := false)
+        else if !prev_len = 0 then (
+          Buffer.add_char buf '\n';
+          Buffer.add_string buf trimmed;
+          prev_len := String.length trimmed;
+          prev_colon := trimmed.[String.length trimmed - 1] = ':')
+        else if (not !prev_colon) && !prev_len >= 52 && not (is_structural raw)
+        then (
+          Buffer.add_char buf ' ';
+          Buffer.add_string buf trimmed;
+          prev_len := String.length trimmed;
+          prev_colon := trimmed.[String.length trimmed - 1] = ':')
+        else (
+          Buffer.add_char buf '\n';
+          Buffer.add_string buf trimmed;
+          prev_len := String.length trimmed;
+          prev_colon := trimmed.[String.length trimmed - 1] = ':'))
+      lines;
+    Buffer.contents buf
+
 (* Render the complete resting block display node *)
 let render_block_display ?(show_checkbox = true) (st : State.t) dispatch
     ~(pane : State.pane_id) (blk : Doc.block) =
+  let display_content =
+    match blk.mail with
+    | Some { kind = Doc.Mail_message; _ } -> unwrap_email_hard_wraps blk.content
+    | _ -> blk.content
+  in
   let ref_target = Doc.resolved_ref_block st.doc blk in
-  let meta = Syntax.parse_block_meta blk.content in
+  let meta = Syntax.parse_block_meta display_content in
   let eff_todo = effective_todo_of_block st blk in
   let is_done =
     match eff_todo with Some (Syntax.Done, _) -> true | _ -> false
