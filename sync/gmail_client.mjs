@@ -197,6 +197,108 @@ export function stripQuotedReply(text) {
   return cleaned;
 }
 
+const GENERIC_MAIL_DOMAINS = new Set([
+  "gmail.com",
+  "googlemail.com",
+  "yahoo.com",
+  "outlook.com",
+  "hotmail.com",
+  "live.com",
+  "icloud.com",
+  "me.com",
+  "proton.me",
+  "protonmail.com",
+]);
+
+function domainOfEmail(addr) {
+  const s = String(addr || "").trim().toLowerCase();
+  const at = s.lastIndexOf("@");
+  return at >= 0 ? s.slice(at + 1) : "";
+}
+
+function domainMatchesHost(host, aliasDomain) {
+  if (!host || !aliasDomain) return false;
+  return host === aliasDomain || host.endsWith("." + aliasDomain);
+}
+
+export function pickReplyFromAlias({
+  sendAs = [],
+  primaryEmail = "",
+  from = "",
+  to = "",
+  cc = "",
+  deliveredTo = "",
+  xOriginalTo = "",
+  listId = "",
+}) {
+  const aliases = (Array.isArray(sendAs) ? sendAs : [])
+    .filter((a) => a && a.email)
+    .map((a) => ({
+      email: String(a.email).trim(),
+      lower: String(a.email).trim().toLowerCase(),
+      domain: domainOfEmail(a.email),
+      isPrimary: Boolean(a.isPrimary),
+      isDefault: Boolean(a.isDefault),
+    }));
+  const primaryLower = String(primaryEmail || "").trim().toLowerCase();
+  const nonPrimary = aliases.filter((a) => !a.isPrimary && a.lower !== primaryLower);
+
+  // 1. Exact match against a non-primary alias in X-Original-To, To, Cc, Delivered-To
+  const toCcOrig = [
+    ...extractEmailAddresses(xOriginalTo),
+    ...extractEmailAddresses(to),
+    ...extractEmailAddresses(cc),
+  ];
+  const deliveredList = extractEmailAddresses(deliveredTo);
+  for (const c of [...toCcOrig, ...deliveredList]) {
+    const hit = nonPrimary.find((a) => a.lower === c);
+    if (hit) return hit.email;
+  }
+
+  // 2. Organizational/custom domain match (including subdomains like eecs.umich.edu -> umich.edu)
+  //    against recipient headers (X-Original-To, To, Cc, List-Id)
+  const customDomainAliases = aliases.filter(
+    (a) => a.domain && !GENERIC_MAIL_DOMAINS.has(a.domain)
+  );
+  if (customDomainAliases.length > 0) {
+    const listLow = String(listId || "").toLowerCase();
+    for (const a of customDomainAliases) {
+      if (
+        toCcOrig.some((addr) => domainMatchesHost(domainOfEmail(addr), a.domain)) ||
+        (listLow && listLow.includes(a.domain))
+      ) {
+        return a.email;
+      }
+    }
+  }
+
+  // 3. Exact match against any alias (including primary) explicitly in To/Cc
+  for (const c of toCcOrig) {
+    const hit = aliases.find((a) => a.lower === c);
+    if (hit) return hit.email;
+  }
+
+  // 4. Organizational/custom domain match against From (e.g., Bcc'd via org list)
+  if (customDomainAliases.length > 0) {
+    const fromAddrs = extractEmailAddresses(from);
+    for (const a of customDomainAliases) {
+      if (fromAddrs.some((addr) => domainMatchesHost(domainOfEmail(addr), a.domain))) {
+        return a.email;
+      }
+    }
+  }
+
+  // 5. Exact match against any alias in Delivered-To
+  for (const c of deliveredList) {
+    const hit = aliases.find((a) => a.lower === c);
+    if (hit) return hit.email;
+  }
+
+  // 6. Default Send-As alias fallback
+  const def = aliases.find((a) => a.isDefault) || aliases[0];
+  return (def && def.email) || primaryEmail || "";
+}
+
 function getHeader(headers, name) {
   if (!Array.isArray(headers)) return "";
   const target = name.toLowerCase();
@@ -569,19 +671,16 @@ export function createGmailClient({ dataDir, logInfo, logErr }) {
   }
 
   function pickDeliveredAlias(headers) {
-    const aliases = (state.sendAs || []).map((a) => a.email.toLowerCase());
-    const candidates = [
-      ...extractEmailAddresses(getHeader(headers, "X-Original-To")),
-      ...extractEmailAddresses(getHeader(headers, "Delivered-To")),
-      ...extractEmailAddresses(getHeader(headers, "To")),
-      ...extractEmailAddresses(getHeader(headers, "Cc")),
-    ];
-    for (const c of candidates) {
-      if (aliases.includes(c)) return c;
-    }
-    // Fallback: if X-Original-To or Delivered-To differs from primary, still prefer matching alias
-    const def = (state.sendAs || []).find((a) => a.isDefault) || (state.sendAs || [])[0];
-    return (def && def.email) || state.email || "";
+    return pickReplyFromAlias({
+      sendAs: state.sendAs,
+      primaryEmail: state.email,
+      from: getHeader(headers, "From"),
+      to: getHeader(headers, "To"),
+      cc: getHeader(headers, "Cc"),
+      deliveredTo: getHeader(headers, "Delivered-To"),
+      xOriginalTo: getHeader(headers, "X-Original-To"),
+      listId: getHeader(headers, "List-Id"),
+    });
   }
 
   function parseThread(rawThread) {

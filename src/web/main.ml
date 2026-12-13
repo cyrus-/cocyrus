@@ -3009,12 +3009,138 @@ let boot () =
               else "Re: " ^ s
             in
             let default_from =
-              if String.trim src_m.delivered_to <> "" then src_m.delivered_to
-              else if String.trim tm.delivered_to <> "" then tm.delivered_to
-              else
+              let aliases =
                 match st.mail_status with
-                | Some ms -> ms.ms_email
+                | Some ms -> ms.ms_send_as
+                | None -> []
+              in
+              let primary_email =
+                match st.mail_status with
+                | Some ms -> String.lowercase_ascii (String.trim ms.ms_email)
                 | None -> ""
+              in
+              let domain_of s =
+                let low = String.lowercase_ascii (String.trim s) in
+                match String.rindex_opt low '@' with
+                | Some idx -> String.sub low (idx + 1) (String.length low - idx - 1)
+                | None -> ""
+              in
+              let is_generic_domain d =
+                List.mem d
+                  [
+                    "gmail.com";
+                    "googlemail.com";
+                    "yahoo.com";
+                    "outlook.com";
+                    "hotmail.com";
+                    "live.com";
+                    "icloud.com";
+                    "me.com";
+                    "proton.me";
+                    "protonmail.com";
+                  ]
+              in
+              let extract_domains raw =
+                (* Pull domain tokens after '@' in headers like "Alice <a@eecs.umich.edu>, b@umich.edu" *)
+                let low = String.lowercase_ascii raw in
+                let len = String.length low in
+                let acc = ref [] in
+                let i = ref 0 in
+                while !i < len do
+                  if low.[!i] = '@' then (
+                    let j = ref (!i + 1) in
+                    while
+                      !j < len
+                      &&
+                      let c = low.[!j] in
+                      (c >= 'a' && c <= 'z')
+                      || (c >= '0' && c <= '9')
+                      || c = '.' || c = '-'
+                    do
+                      incr j
+                    done;
+                    if !j > !i + 1 then
+                      acc := String.sub low (!i + 1) (!j - !i - 1) :: !acc;
+                    i := !j)
+                  else incr i
+                done;
+                !acc
+              in
+              let host_matches host alias_dom =
+                host = alias_dom
+                || (String.length host > String.length alias_dom + 1
+                   && String.sub host
+                        (String.length host - String.length alias_dom - 1)
+                        (String.length alias_dom + 1)
+                      = "." ^ alias_dom)
+              in
+              let to_cc_blob = src_m.to_addrs ^ " " ^ src_m.cc_addrs in
+              let non_primary =
+                List.filter
+                  (fun (a : Storage.mail_send_as) ->
+                    (not a.sa_is_primary)
+                    && String.lowercase_ascii (String.trim a.sa_email) <> primary_email)
+                  aliases
+              in
+              let find_domain_hit domains =
+                List.find_opt
+                  (fun (a : Storage.mail_send_as) ->
+                    let ad = domain_of a.sa_email in
+                    ad <> ""
+                    && (not (is_generic_domain ad))
+                    && List.exists (fun h -> host_matches h ad) domains)
+                  aliases
+              in
+              (* 1. Exact non-primary alias match in To/Cc/Delivered-To *)
+              let exact_non_primary =
+                List.find_opt
+                  (fun (a : Storage.mail_send_as) ->
+                    Doc.contains_ci ~needle:a.sa_email
+                      (to_cc_blob ^ " " ^ src_m.delivered_to))
+                  non_primary
+              in
+              match exact_non_primary with
+              | Some a -> a.sa_email
+              | None -> (
+                  (* 2. Custom/org domain match in To/Cc (e.g. eecs.umich.edu -> comar@umich.edu) *)
+                  match find_domain_hit (extract_domains to_cc_blob) with
+                  | Some a -> a.sa_email
+                  | None -> (
+                      (* 3. Exact match on any alias (including primary) explicitly in To/Cc *)
+                      let exact_to_cc =
+                        List.find_opt
+                          (fun (a : Storage.mail_send_as) ->
+                            Doc.contains_ci ~needle:a.sa_email to_cc_blob)
+                          aliases
+                      in
+                      match exact_to_cc with
+                      | Some a -> a.sa_email
+                      | None -> (
+                          (* 4. Custom/org domain match in From (e.g. Bcc'd via org list) *)
+                          match find_domain_hit (extract_domains src_m.from_addr) with
+                          | Some a -> a.sa_email
+                          | None -> (
+                              (* 5. Exact match in Delivered-To, then default Send-As fallback *)
+                              let exact_delivered =
+                                List.find_opt
+                                  (fun (a : Storage.mail_send_as) ->
+                                    Doc.contains_ci ~needle:a.sa_email src_m.delivered_to)
+                                  aliases
+                              in
+                              match exact_delivered with
+                              | Some a -> a.sa_email
+                              | None ->
+                                  if String.trim src_m.delivered_to <> "" then src_m.delivered_to
+                                  else if String.trim tm.delivered_to <> "" then tm.delivered_to
+                                  else
+                                    match
+                                      List.find_opt (fun a -> a.Storage.sa_is_default) aliases
+                                    with
+                                    | Some a -> a.sa_email
+                                    | None ->
+                                        (match st.mail_status with
+                                        | Some ms -> ms.ms_email
+                                        | None -> "")))))
             in
             let my_emails =
               let base =

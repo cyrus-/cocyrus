@@ -13,6 +13,7 @@ import {
   htmlToCleanText,
   stripQuotedReply,
   buildRfc2822Message,
+  pickReplyFromAlias,
 } from "../sync/gmail_client.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -1099,6 +1100,63 @@ async function testGmailIntegration() {
       rfc.includes("In-Reply-To: <orig@umich.edu>") &&
       rfc.includes('Content-Type: text/plain; charset="UTF-8"'),
     `buildRfc2822Message missing expected headers: ${rfc}`
+  );
+
+  // Smart Reply From alias matching (subdomain list vs personal gmail)
+  const testSendAs = [
+    { email: "cyology@gmail.com", isPrimary: true, isDefault: false },
+    { email: "comar@umich.edu", isPrimary: false, isDefault: true },
+    { email: "cyrus.omar@gmail.com", isPrimary: false, isDefault: false },
+  ];
+  assert(
+    pickReplyFromAlias({
+      sendAs: testSendAs,
+      primaryEmail: "cyology@gmail.com",
+      from: "Ang Chen <angchen@umich.edu>",
+      to: "systems-faculty@eecs.umich.edu",
+      deliveredTo: "cyology@gmail.com",
+    }) === "comar@umich.edu",
+    "eecs.umich.edu list forwarded to gmail should pick comar@umich.edu"
+  );
+  assert(
+    pickReplyFromAlias({
+      sendAs: testSendAs,
+      primaryEmail: "cyology@gmail.com",
+      from: "Friend <friend@gmail.com>",
+      to: "cyology@gmail.com",
+      deliveredTo: "cyology@gmail.com",
+    }) === "cyology@gmail.com",
+    "personal email to cyology@gmail.com should reply from cyology@gmail.com"
+  );
+  assert(
+    pickReplyFromAlias({
+      sendAs: testSendAs,
+      primaryEmail: "cyology@gmail.com",
+      from: "Recruiter <recruiter@company.com>",
+      to: "cyrus.omar@gmail.com",
+      deliveredTo: "cyology@gmail.com",
+    }) === "cyrus.omar@gmail.com",
+    "email addressed to secondary gmail alias should reply from that alias"
+  );
+  assert(
+    pickReplyFromAlias({
+      sendAs: testSendAs,
+      primaryEmail: "cyology@gmail.com",
+      from: "Colleague <bob@umich.edu>",
+      to: "cyology@gmail.com",
+      deliveredTo: "cyology@gmail.com",
+    }) === "cyology@gmail.com",
+    "email explicitly addressed to cyology@gmail.com should keep cyology@gmail.com even if sender is @umich.edu"
+  );
+  assert(
+    pickReplyFromAlias({
+      sendAs: testSendAs,
+      primaryEmail: "cyology@gmail.com",
+      from: "Dean <dean@umich.edu>",
+      to: "undisclosed-recipients:;",
+      deliveredTo: "cyology@gmail.com",
+    }) === "comar@umich.edu",
+    "Bcc email from @umich.edu forwarded to gmail should pick comar@umich.edu"
   );
 
   // 2. Live daemon mail routes + MCP create_email_draft
