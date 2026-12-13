@@ -64,7 +64,11 @@ let json_of_js (v : Js.Unsafe.any) : Yojson.Safe.t =
 
 let promise_then (p : Js.Unsafe.any) ~(on_ok : Js.Unsafe.any -> unit)
     ~(on_err : string -> unit) =
-  let ok_cb = Js.wrap_callback (fun v -> on_ok v) in
+  let ok_cb =
+    Js.wrap_callback (fun v ->
+        try on_ok v
+        with exn -> on_err ("Internal handler error: " ^ Printexc.to_string exn))
+  in
   let err_cb =
     Js.wrap_callback (fun e ->
         let msg =

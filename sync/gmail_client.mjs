@@ -15,6 +15,12 @@ const GMAIL_SCOPES = [
 ].join(" ");
 const SNOOZED_LABEL_NAME = "cocyrus/snoozed";
 const MAX_CLEAN_BODY_CHARS = 6000;
+const MAX_INBOX_SYNC_THREADS = Math.max(
+  50,
+  Number(process.env.COCYRUS_GMAIL_MAX_THREADS || 2000) || 2000
+);
+const PRIMARY_ONLY =
+  String(process.env.COCYRUS_GMAIL_PRIMARY_ONLY || "true").toLowerCase() !== "false";
 
 function base64UrlDecode(str) {
   if (!str) return Buffer.alloc(0);
@@ -560,7 +566,9 @@ export function createGmailClient({ dataDir, logInfo, logErr }) {
         continue;
       }
       const unread = labels.includes("UNREAD");
-      const inInbox = labels.includes("INBOX");
+      const inInbox =
+        labels.includes("INBOX") &&
+        (!PRIMARY_ONLY || labels.includes("CATEGORY_PERSONAL"));
       if (unread) threadUnread = true;
       if (inInbox) threadInInbox = true;
 
@@ -646,14 +654,25 @@ export function createGmailClient({ dataDir, logInfo, logErr }) {
   }
 
   async function listAllInboxThreadIds() {
+    if (!state.email || !Array.isArray(state.sendAs) || state.sendAs.length === 0) {
+      try {
+        await refreshAccountMetadata();
+      } catch (err) {
+        if (logInfo) logInfo(`Account metadata refresh skipped: ${err.message}`);
+      }
+    }
     const ids = [];
     let pageToken = "";
     let resultSizeEstimate = 0;
     do {
       const qs = new URLSearchParams({
-        labelIds: "INBOX",
         maxResults: "500",
       });
+      if (PRIMARY_ONLY) {
+        qs.set("q", "in:inbox category:primary");
+      } else {
+        qs.set("labelIds", "INBOX");
+      }
       if (pageToken) qs.set("pageToken", pageToken);
       const res = await gmailFetch(`/threads?${qs.toString()}`);
       if (res.resultSizeEstimate && resultSizeEstimate === 0) {
@@ -661,10 +680,14 @@ export function createGmailClient({ dataDir, logInfo, logErr }) {
       }
       if (Array.isArray(res.threads)) {
         for (const t of res.threads) {
-          if (t && t.id) ids.push(String(t.id));
+          if (t && t.id) {
+            ids.push(String(t.id));
+            if (ids.length >= MAX_INBOX_SYNC_THREADS) break;
+          }
         }
       }
-      pageToken = res.nextPageToken || "";
+      pageToken =
+        ids.length >= MAX_INBOX_SYNC_THREADS ? "" : res.nextPageToken || "";
     } while (pageToken);
     state.totalInboxEstimate = ids.length || resultSizeEstimate;
     saveStore();
