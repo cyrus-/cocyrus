@@ -5299,6 +5299,54 @@ button {
   color: var(--accent);
 }
 
+.mail-draft-summary-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 2px 6px;
+  margin-left: -6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+}
+
+.mail-draft-summary-btn:hover {
+  background: var(--bg-canvas);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.mail-draft-summary-txt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mail-draft-summary-chev {
+  color: var(--text-muted);
+  font-size: 10px;
+  flex-shrink: 0;
+}
+
+.mail-draft-fields.is-collapsed {
+  display: none;
+}
+
+.block-node.is-mail-draft .block-display,
+.block-node.is-mail-message .block-display {
+  white-space: pre-wrap;
+}
+
+.block-node.is-mail-draft .block-wysiwyg {
+  min-height: 44px;
+}
+
 .mail-draft-btns {
   display: flex;
   align-items: center;

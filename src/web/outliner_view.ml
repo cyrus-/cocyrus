@@ -1137,19 +1137,25 @@ let render_editor (st : State.t) dispatch (opts : pane_opts)
                     Js._false
                 | "Enter" when meta_or_ctrl ->
                     Dom.preventDefault ev;
-                    dispatch (State.Toggle_todo blk.id);
+                    (match blk.mail with
+                    | Some { kind = Doc.Mail_draft; _ } ->
+                        dispatch (State.Mail_send_draft blk.id)
+                    | _ -> dispatch (State.Toggle_todo blk.id));
                     Js._false
-                | "Enter" when not shift ->
-                    Dom.preventDefault ev;
-                    dispatch
-                      (State.Split_block
-                         {
-                           pane = opts.pane;
-                           embed_host;
-                           block_id = blk.id;
-                           caret_pos = sel_start;
-                         });
-                    Js._false
+                | "Enter" when not shift -> (
+                    match blk.mail with
+                    | Some { kind = Doc.Mail_draft; _ } -> Js._true
+                    | _ ->
+                        Dom.preventDefault ev;
+                        dispatch
+                          (State.Split_block
+                             {
+                               pane = opts.pane;
+                               embed_host;
+                               block_id = blk.id;
+                               caret_pos = sel_start;
+                             });
+                        Js._false)
                 | "Tab" when shift ->
                     Dom.preventDefault ev;
                     dispatch
@@ -1173,18 +1179,21 @@ let render_editor (st : State.t) dispatch (opts : pane_opts)
                            caret_pos = sel_start;
                          });
                     Js._false
-                | "Backspace" when sel_start = 0 && sel_end = 0 ->
-                    Dom.preventDefault ev;
-                    dispatch
-                      (State.Backspace_start
-                         {
-                           pane = opts.pane;
-                           embed_host;
-                           page_id = nav_page_id;
-                           zoom = opts.zoom_block_id;
-                           block_id = blk.id;
-                         });
-                    Js._false
+                | "Backspace" when sel_start = 0 && sel_end = 0 -> (
+                    match blk.mail with
+                    | Some { kind = Doc.Mail_draft; _ } -> Js._true
+                    | _ ->
+                        Dom.preventDefault ev;
+                        dispatch
+                          (State.Backspace_start
+                             {
+                               pane = opts.pane;
+                               embed_host;
+                               page_id = nav_page_id;
+                               zoom = opts.zoom_block_id;
+                               block_id = blk.id;
+                             });
+                        Js._false)
                 | "ArrowUp" when alt ->
                     Dom.preventDefault ev;
                     dispatch
@@ -1685,35 +1694,47 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
                     Js._false
                 | "Enter" when meta_or_ctrl ->
                     Dom.preventDefault ev;
-                    dispatch (State.Toggle_todo blk.id);
+                    (match blk.mail with
+                    | Some { kind = Doc.Mail_draft; _ } ->
+                        dispatch (State.Mail_send_draft blk.id)
+                    | _ -> dispatch (State.Toggle_todo blk.id));
                     Js._false
-                | "Enter" when not shift ->
-                    Dom.preventDefault ev;
-                    let caret_off, sel_len, _, _, _ = get_ci () in
-                    let before_body, after_body =
-                      match clone_editable_split ed with
-                      | Some (b_frag, a_frag) ->
-                          ( Render_inline.serialize_editable_node b_frag,
-                            Render_inline.serialize_editable_node a_frag )
-                      | None -> (Render_inline.serialize_editable_node ed, "")
-                    in
-                    let at_start =
-                      caret_off = 0 && sel_len = 0 && String.trim after_body <> ""
-                    in
-                    let before_content =
-                      Syntax.recompose_wysiwyg { parts with body = before_body }
-                    in
-                    dispatch
-                      (State.Split_block_explicit
-                         {
-                           pane = opts.pane;
-                           embed_host;
-                           block_id = blk.id;
-                           at_start;
-                           before_content;
-                           after_content = after_body;
-                         });
-                    Js._false
+                | "Enter" when not shift -> (
+                    match blk.mail with
+                    | Some { kind = Doc.Mail_draft; _ } ->
+                        Dom.preventDefault ev;
+                        ignore
+                          (Js.Unsafe.meth_call doc "execCommand"
+                             [| Js.Unsafe.inject (Js.string "insertLineBreak") |]);
+                        sync_live_content ();
+                        Js._false
+                    | _ ->
+                        Dom.preventDefault ev;
+                        let caret_off, sel_len, _, _, _ = get_ci () in
+                        let before_body, after_body =
+                          match clone_editable_split ed with
+                          | Some (b_frag, a_frag) ->
+                              ( Render_inline.serialize_editable_node b_frag,
+                                Render_inline.serialize_editable_node a_frag )
+                          | None -> (Render_inline.serialize_editable_node ed, "")
+                        in
+                        let at_start =
+                          caret_off = 0 && sel_len = 0 && String.trim after_body <> ""
+                        in
+                        let before_content =
+                          Syntax.recompose_wysiwyg { parts with body = before_body }
+                        in
+                        dispatch
+                          (State.Split_block_explicit
+                             {
+                               pane = opts.pane;
+                               embed_host;
+                               block_id = blk.id;
+                               at_start;
+                               before_content;
+                               after_content = after_body;
+                             });
+                        Js._false)
                 | "Tab" when shift ->
                     Dom.preventDefault ev;
                     let caret_off, _, _, _, _ = get_ci () in
@@ -1774,22 +1795,25 @@ let render_wysiwyg_editor (st : State.t) dispatch (opts : pane_opts)
                                caret = `Start;
                              })
                       else (
-                        if
-                          Option.is_some parts.todo && total_len = 0
-                          && blk.children = []
-                        then
-                          dispatch
-                            (State.Edit_block_live
-                               { pane = opts.pane; block_id = blk.id; content = "" });
-                        dispatch
-                          (State.Backspace_start
-                             {
-                               pane = opts.pane;
-                               embed_host;
-                               page_id = nav_page_id;
-                               zoom = opts.zoom_block_id;
-                               block_id = blk.id;
-                             }));
+                        match blk.mail with
+                        | Some { kind = Doc.Mail_draft; _ } -> ()
+                        | _ ->
+                            if
+                              Option.is_some parts.todo && total_len = 0
+                              && blk.children = []
+                            then
+                              dispatch
+                                (State.Edit_block_live
+                                   { pane = opts.pane; block_id = blk.id; content = "" });
+                            dispatch
+                              (State.Backspace_start
+                                 {
+                                   pane = opts.pane;
+                                   embed_host;
+                                   page_id = nav_page_id;
+                                   zoom = opts.zoom_block_id;
+                                   block_id = blk.id;
+                                 }));
                       Js._false)
                     else Js._true
                 | "ArrowUp" when alt ->
@@ -2571,6 +2595,8 @@ let render_mail_message_header dispatch (m : Doc.mail_meta) =
     wrap)
   else hdr
 
+let expanded_draft_headers : (Doc.block_id, bool) Hashtbl.t = Hashtbl.create 16
+
 let render_mail_draft_header (st : State.t) dispatch (blk : Doc.block)
     (m : Doc.mail_meta) =
   let card = div ~cls:"mail-draft-hdr" () in
@@ -2595,11 +2621,59 @@ let render_mail_draft_header (st : State.t) dispatch (blk : Doc.block)
          })
   in
 
+  let is_reply = m.thread_id <> "" in
+  let fields_expanded =
+    match Hashtbl.find_opt expanded_draft_headers blk.id with
+    | Some v -> ref v
+    | None -> ref (not is_reply)
+  in
+
   let top = div ~cls:"mail-draft-topbar" () in
-  append top
-    (span ~cls:"mail-draft-badge"
-       ~txt:(if m.thread_id <> "" then "Reply Draft" else "New Email Draft")
-       ());
+  let summary_text () =
+    if not is_reply then "New Email Draft"
+    else
+      let to_short =
+        let s = short_mail_sender !to_ref in
+        if s = "" then "(no recipient)" else s
+      in
+      let cc_note =
+        if String.trim !cc_ref <> "" then " +Cc" else ""
+      in
+      let from_note =
+        if String.trim !from_ref <> "" then " · via " ^ !from_ref else ""
+      in
+      Printf.sprintf "Reply to %s%s%s" to_short cc_note from_note
+  in
+  let summary_lbl = span ~cls:"mail-draft-summary-txt" ~txt:(summary_text ()) () in
+  let summary_chev =
+    span ~cls:"mail-draft-summary-chev"
+      ~txt:(if !fields_expanded then "▴" else "▾")
+      ()
+  in
+  let fields = div ~cls:"mail-draft-fields" () in
+  if not !fields_expanded then
+    fields##.classList##add (Js.string "is-collapsed");
+  let summary_btn =
+    btn ~cls:"mail-draft-summary-btn"
+      ~title:"Click to edit From / To / Cc / Subject"
+      ~on_click:(fun ev ->
+        Dom_html.stopPropagation ev;
+        fields_expanded := not !fields_expanded;
+        Hashtbl.replace expanded_draft_headers blk.id !fields_expanded;
+        if !fields_expanded then (
+          fields##.classList##remove (Js.string "is-collapsed");
+          summary_chev##.textContent := Js.some (Js.string "▴"))
+        else (
+          fields##.classList##add (Js.string "is-collapsed");
+          summary_chev##.textContent := Js.some (Js.string "▾");
+          summary_lbl##.textContent := Js.some (Js.string (summary_text ()))))
+      ()
+  in
+  append summary_btn (svg_icon ~cls:"icon-xxs" (if is_reply then Icons.reply else Icons.edit_compose));
+  append summary_btn summary_lbl;
+  append summary_btn summary_chev;
+  append top summary_btn;
+
   let btns = div ~cls:"mail-draft-btns" () in
   let is_sending =
     match st.pending_send with Some (bid, _) -> bid = blk.id | None -> false
@@ -2609,7 +2683,7 @@ let render_mail_draft_header (st : State.t) dispatch (blk : Doc.block)
       ~cls:
         (Printf.sprintf "mail-draft-send-btn%s"
            (if is_sending then " is-sending" else ""))
-      ~title:"Send email (5-second Undo Send window)"
+      ~title:"Send email (⌘↵ · 5-second Undo Send window)"
       ~on_click:(fun ev ->
         Dom_html.stopPropagation ev;
         commit_meta ();
@@ -2629,8 +2703,6 @@ let render_mail_draft_header (st : State.t) dispatch (blk : Doc.block)
   append_all btns [ send_b; disc_b ];
   append top btns;
   append card top;
-
-  let fields = div ~cls:"mail-draft-fields" () in
   (* From (Send-As selector) *)
   let aliases =
     match st.mail_status with
