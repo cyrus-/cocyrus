@@ -5287,6 +5287,10 @@ button {
 }
 
 /* Inline Reply / Compose Draft card */
+.block-node.is-mail-draft > .block-row > .block-actions {
+  display: none;
+}
+
 .block-node.is-mail-draft > .block-row {
   margin: 8px 0;
   padding: 10px 12px;
