@@ -5202,7 +5202,7 @@ button {
 
 .mail-msg-meta {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 6px;
   flex-wrap: wrap;
   min-width: 0;
@@ -5222,17 +5222,22 @@ button {
   color: var(--text-muted);
 }
 
-.mail-msg-btn {
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-canvas);
-  color: var(--text-secondary);
-  border-radius: 5px;
-  font-size: 11px;
-  padding: 1px 7px;
+.mail-msg-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 4px;
   cursor: pointer;
 }
 
-.mail-msg-btn:hover {
+.mail-msg-icon-btn:hover {
+  border-color: var(--border-subtle);
   background: var(--bg-surface);
   color: var(--text-primary);
 }

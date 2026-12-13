@@ -2521,13 +2521,10 @@ let render_mail_message_header dispatch (m : Doc.mail_meta) =
     append left to_el);
   let dt = format_mail_full_date m.date_ms in
   if dt <> "" then append left (span ~cls:"mail-msg-date" ~txt:dt ());
-  append hdr left;
-
-  let right = div ~cls:"mail-msg-actions" () in
   if m.has_html && m.message_id <> "" then (
     let html_b =
-      btn ~cls:"mail-msg-btn" ~txt:"Original HTML"
-        ~title:"View original formatted HTML email in a safe sandbox"
+      btn ~cls:"mail-msg-icon-btn"
+        ~title:"View original HTML email"
         ~on_click:(fun ev ->
           Dom_html.stopPropagation ev;
           dispatch
@@ -2539,8 +2536,9 @@ let render_mail_message_header dispatch (m : Doc.mail_meta) =
                }))
         ()
     in
-    append right html_b);
-  append hdr right;
+    append html_b (svg_icon ~cls:"icon-xxs" Icons.code_html);
+    append left html_b);
+  append hdr left;
 
   if m.attachments <> [] then (
     let atts = div ~cls:"mail-msg-atts" () in
@@ -2814,14 +2812,16 @@ let populate_row_actions (st : State.t) dispatch (opts : pane_opts)
         in
         append tray rep_all_b);
       let unread_b =
-        btn ~cls:"block-action-pill"
-          ~txt:(if tm.unread then "Read" else "Unread")
+        btn ~cls:"block-action-icon"
           ~title:(if tm.unread then "Mark as read" else "Mark as unread")
           ~on_click:(fun ev ->
             Dom_html.stopPropagation ev;
             dispatch (State.Mail_toggle_unread blk.id))
           ()
       in
+      append unread_b
+        (svg_icon ~cls:"icon-xs"
+           (if tm.unread then Icons.mail_open else Icons.mail));
       append tray unread_b;
       if tm.thread_id <> "" then (
         let ext = Dom_html.createA doc in
