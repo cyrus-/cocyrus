@@ -1250,6 +1250,41 @@ let render_ai_panel (st : State.t) dispatch =
   append panel body;
   panel
 
+let render_mail_html_modal dispatch ~message_id ~subject ~from_addr =
+  let backdrop = div ~cls:"modal-backdrop" () in
+  backdrop##.onclick :=
+    Dom_html.handler (fun ev ->
+        if ev##.target == Js.some (backdrop :> Dom_html.element Js.t) then
+          dispatch State.Close_mail_html;
+        Js._true);
+  let dlg = div ~cls:"modal-dialog mail-html-modal" () in
+  let hdr = div ~cls:"modal-header" () in
+  let titles = div ~cls:"mail-html-titles" () in
+  append titles
+    (span ~cls:"modal-title"
+       ~txt:(if subject = "" then "(No subject)" else subject)
+       ());
+  if from_addr <> "" then
+    append titles (span ~cls:"mail-html-from" ~txt:from_addr ());
+  append hdr titles;
+  let close_b =
+    btn ~cls:"icon-btn" ~title:"Close (Esc)"
+      ~on_click:(fun _ -> dispatch State.Close_mail_html)
+      ()
+  in
+  append close_b (svg_icon ~cls:"icon-xs" Icons.x_mark);
+  append hdr close_b;
+  append dlg hdr;
+
+  let iframe = Dom_html.createIframe doc in
+  set_classes iframe "mail-html-frame";
+  set_attr iframe "sandbox" "allow-same-origin";
+  set_attr iframe "referrerpolicy" "no-referrer";
+  iframe##.src := Js.string ("api/mail/message/" ^ message_id ^ "/html");
+  append dlg iframe;
+  append backdrop dlg;
+  backdrop
+
 let render_overlays (st : State.t) dispatch =
   let frag = div ~cls:"overlays-root" () in
   if st.cmd_palette_open then append frag (render_cmd_palette st dispatch);
@@ -1264,6 +1299,11 @@ let render_overlays (st : State.t) dispatch =
   (match st.streak_modal with
   | Some (key, label, as_of) ->
       append frag (render_streak_modal st dispatch ~key ~label ~as_of)
+  | None -> ());
+  (match st.mail_html_modal with
+  | Some (message_id, subject, from_addr) ->
+      append frag
+        (render_mail_html_modal dispatch ~message_id ~subject ~from_addr)
   | None -> ());
 
   (* Pomodoro completion banner *)
@@ -1289,11 +1329,22 @@ let render_overlays (st : State.t) dispatch =
       append frag banner
   | None -> ());
 
-  (* Subtle toast *)
+  (* Subtle toast (with Undo button during 5-second email Undo Send window) *)
   (match st.toast with
   | Some msg ->
       let t = div ~cls:"toast-pill" () in
-      t##.textContent := Js.some (Js.string msg);
+      append t (span ~txt:msg ());
+      (match st.pending_send with
+      | Some _ ->
+          let undo_b =
+            btn ~cls:"toast-undo-btn" ~txt:"Undo"
+              ~on_click:(fun ev ->
+                Dom_html.stopPropagation ev;
+                dispatch State.Mail_cancel_pending_send)
+              ()
+          in
+          append t undo_b
+      | None -> ());
       append frag t
   | None -> ());
 

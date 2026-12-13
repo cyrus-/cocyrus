@@ -104,6 +104,173 @@ let render_zoom_breadcrumbs (st : State.t) dispatch (page : Doc.page) zoom_id =
   | None -> ());
   trail
 
+let render_mail_setup_card (st : State.t) dispatch =
+  let card = div ~cls:"mail-setup-card" () in
+  let ms_opt = st.mail_status in
+  let connected =
+    match ms_opt with Some ms -> ms.ms_connected | None -> false
+  in
+  let configured =
+    match ms_opt with Some ms -> ms.ms_configured | None -> false
+  in
+  let redirect_uri =
+    match ms_opt with
+    | Some ms when ms.ms_redirect_uri <> "" -> ms.ms_redirect_uri
+    | _ ->
+        let loc = Dom_html.window##.location in
+        let origin = Js.to_string loc##.origin in
+        let pathname = Js.to_string loc##.pathname in
+        let base_path =
+          match String.rindex_opt pathname '/' with
+          | Some idx -> String.sub pathname 0 idx
+          | None -> ""
+        in
+        origin ^ base_path ^ "/api/mail/oauth/callback"
+  in
+  let hdr = div ~cls:"mail-setup-hdr" () in
+  append hdr
+    (span ~cls:"mail-setup-title"
+       ~txt:(if connected then "Gmail Connection" else "Connect Gmail to Inbox")
+       ());
+  if connected then (
+    let close_b =
+      btn ~cls:"icon-btn" ~title:"Hide settings"
+        ~on_click:(fun _ -> dispatch State.Toggle_mail_setup)
+        ()
+    in
+    append close_b (svg_icon ~cls:"icon-xs" Icons.x_mark);
+    append hdr close_b);
+  append card hdr;
+
+  if connected then (
+    match ms_opt with
+    | Some ms ->
+        let info = div ~cls:"mail-setup-info" () in
+        let alias_str =
+          match ms.ms_send_as with
+          | [] -> ms.ms_email
+          | xs -> String.concat ", " (List.map (fun a -> a.Storage.sa_email) xs)
+        in
+        append info
+          (div ~cls:"mail-setup-row"
+             ~children:
+               [
+                 span ~cls:"muted" ~txt:"Account: " ();
+                 span ~cls:"mail-setup-val" ~txt:ms.ms_email ();
+               ]
+             ());
+        append info
+          (div ~cls:"mail-setup-row"
+             ~children:
+               [
+                 span ~cls:"muted" ~txt:"Send-As aliases: " ();
+                 span ~cls:"mail-setup-val" ~txt:alias_str ();
+               ]
+             ());
+        (match ms.ms_last_error with
+        | Some err ->
+            append info
+              (div ~cls:"mail-setup-err"
+                 ~children:[ span ~txt:("Last sync error: " ^ err) () ]
+                 ())
+        | None -> ());
+        append card info;
+        let btns = div ~cls:"mail-setup-actions" () in
+        let full_btn =
+          btn ~cls:"subtle-action-btn" ~txt:"Full Resync"
+            ~title:"Reconcile all threads currently in Gmail INBOX"
+            ~on_click:(fun _ -> dispatch (State.Trigger_mail_sync { full = true }))
+            ()
+        in
+        let disc_btn =
+          btn ~cls:"subtle-action-btn is-danger" ~txt:"Disconnect Gmail"
+            ~on_click:(fun _ ->
+              dispatch (State.Disconnect_mail { clear_credentials = false }))
+            ()
+        in
+        append_all btns [ full_btn; disc_btn ];
+        append card btns
+    | None -> ())
+  else (
+    let steps = div ~cls:"mail-setup-steps" () in
+    append steps
+      (div ~cls:"mail-setup-step"
+         ~children:
+           [
+             span
+               ~txt:"1. In Google Cloud Console, enable the Gmail API and set OAuth Consent Screen → Audience to External + Publishing Status → In Production (no verification needed for personal use; avoids 7-day token expiry)."
+               ();
+           ]
+         ());
+    let step2 = div ~cls:"mail-setup-step" () in
+    append step2
+      (span ~txt:"2. Create an OAuth Web Application Client with Authorized Redirect URI: " ());
+    let code_el = span ~cls:"mail-setup-code" ~txt:redirect_uri () in
+    let copy_b =
+      btn ~cls:"subtle-action-btn mail-copy-btn" ~txt:"Copy"
+        ~on_click:(fun _ ->
+          copy_to_clipboard redirect_uri;
+          st.toast <- Some "Copied Redirect URI")
+        ()
+    in
+    append step2 code_el;
+    append step2 copy_b;
+    append steps step2;
+    append steps
+      (div ~cls:"mail-setup-step"
+         ~children:
+           [
+             span
+               ~txt:"3. Paste your Client ID & Client Secret below (stored locally on the daemon at 0600, never synced), then click Connect Gmail."
+               ();
+           ]
+         ());
+    append card steps;
+
+    let form = div ~cls:"mail-setup-form" () in
+    let cid_inp = Dom_html.createInput ~_type:(Js.string "text") doc in
+    set_classes cid_inp "mail-setup-input";
+    set_attr cid_inp "placeholder"
+      (match ms_opt with
+      | Some ms when ms.ms_client_id_preview <> "" ->
+          "Client ID saved (" ^ ms.ms_client_id_preview ^ ") — paste to replace"
+      | _ -> "Google OAuth Client ID (...apps.googleusercontent.com)");
+    set_attr cid_inp "autocomplete" "off";
+
+    let sec_inp = Dom_html.createInput ~_type:(Js.string "password") doc in
+    set_classes sec_inp "mail-setup-input";
+    set_attr sec_inp "placeholder"
+      (if configured then "Client Secret saved — paste to replace"
+       else "Google OAuth Client Secret (GOCSPX-...)");
+    set_attr sec_inp "autocomplete" "off";
+
+    append_all form [ (cid_inp :> Dom_html.element Js.t); (sec_inp :> Dom_html.element Js.t) ];
+
+    let btns = div ~cls:"mail-setup-actions" () in
+    let save_b =
+      btn ~cls:"subtle-action-btn" ~txt:"Save Credentials"
+        ~on_click:(fun _ ->
+          let client_id = String.trim (Js.to_string cid_inp##.value) in
+          let client_secret = String.trim (Js.to_string sec_inp##.value) in
+          dispatch (State.Save_mail_config { client_id; client_secret }))
+        ()
+    in
+    let conn_b =
+      btn ~cls:"subtle-action-btn is-primary"
+        ~txt:"Connect Gmail"
+        ~on_click:(fun _ ->
+          let client_id = String.trim (Js.to_string cid_inp##.value) in
+          let client_secret = String.trim (Js.to_string sec_inp##.value) in
+          if client_id <> "" || client_secret <> "" then
+            dispatch (State.Save_mail_config { client_id; client_secret });
+          dispatch State.Start_mail_oauth)
+        ()
+    in
+    append_all btns [ save_b; conn_b ];
+    append form btns;
+    append card form);
+  card
+
 let render_page_view (st : State.t) dispatch ~page_id ~zoom_block_id =
   let container = div ~cls:"page-container" () in
   match Doc.get_page st.doc page_id with
@@ -117,6 +284,7 @@ let render_page_view (st : State.t) dispatch ~page_id ~zoom_block_id =
       let is_daily =
         match page.kind with Doc.Daily _ -> true | _ -> false
       in
+      let is_inbox = page.id = Doc.inbox_page_id && zoom_block_id = None in
 
       (* Zoom breadcrumbs if zoomed *)
       (match zoom_block_id with
@@ -141,7 +309,7 @@ let render_page_view (st : State.t) dispatch ~page_id ~zoom_block_id =
                 set_classes h "page-title";
                 h##.textContent := Js.some (Js.string page.title);
                 (h :> Dom_html.element Js.t))
-        | None when not is_daily ->
+        | None when not is_daily && not is_inbox ->
             let inp = Dom_html.createInput ~_type:(Js.string "text") doc in
             set_classes inp "page-title-input";
             inp##.value := Js.string page.title;
@@ -213,7 +381,89 @@ let render_page_view (st : State.t) dispatch ~page_id ~zoom_block_id =
               append_all actions [ prev_b; today_pill; next_b; start_day_btn; md_btn ]
           | None -> ())
       | Doc.Normal | Doc.Template ->
-          if page.kind = Doc.Template then (
+          if is_inbox then (
+            let comp_btn =
+              btn ~cls:"subtle-action-btn is-primary mail-compose-btn"
+                ~title:"Write a new email"
+                ~on_click:(fun _ -> dispatch State.Mail_compose_new)
+                ()
+            in
+            append comp_btn (svg_icon ~cls:"icon-xs" Icons.edit_compose);
+            append comp_btn (span ~txt:"Compose" ());
+            append actions comp_btn;
+
+            let filter_wrap = div ~cls:"mail-filter-group" () in
+            let all_f =
+              btn
+                ~cls:
+                  (Printf.sprintf "mail-filter-btn%s"
+                     (if st.inbox_filter = `All then " is-active" else ""))
+                ~txt:"All"
+                ~on_click:(fun _ -> dispatch (State.Set_inbox_filter `All))
+                ()
+            in
+            let unread_f =
+              btn
+                ~cls:
+                  (Printf.sprintf "mail-filter-btn%s"
+                     (if st.inbox_filter = `Unread then " is-active" else ""))
+                ~txt:"Unread"
+                ~on_click:(fun _ -> dispatch (State.Set_inbox_filter `Unread))
+                ()
+            in
+            append_all filter_wrap [ all_f; unread_f ];
+            append actions filter_wrap;
+
+            (match st.mail_status with
+            | Some ms when ms.ms_connected ->
+                let sync_lbl =
+                  if ms.ms_syncing then
+                    if ms.ms_total_count > 0 then
+                      Printf.sprintf "Syncing %d/%d…" ms.ms_synced_count
+                        ms.ms_total_count
+                    else "Syncing…"
+                  else "Sync"
+                in
+                let sync_b =
+                  btn
+                    ~cls:
+                      (Printf.sprintf "subtle-action-btn%s"
+                         (if ms.ms_syncing then " is-active" else ""))
+                    ~title:"Sync Gmail now"
+                    ~on_click:(fun _ ->
+                      dispatch (State.Trigger_mail_sync { full = false }))
+                    ()
+                in
+                append sync_b (svg_icon ~cls:"icon-xs" Icons.reset);
+                append sync_b (span ~txt:sync_lbl ());
+                append actions sync_b;
+
+                let gear_b =
+                  btn
+                    ~cls:
+                      (Printf.sprintf "subtle-action-btn%s"
+                         (if st.mail_setup_open then " is-active" else ""))
+                    ~title:("Connected: " ^ ms.ms_email)
+                    ~on_click:(fun _ -> dispatch State.Toggle_mail_setup)
+                    ()
+                in
+                append gear_b (svg_icon ~cls:"icon-xs" Icons.mail);
+                append gear_b
+                  (span ~cls:"action-label"
+                     ~txt:(if ms.ms_email <> "" then ms.ms_email else "Gmail")
+                     ());
+                append actions gear_b
+            | _ ->
+                let conn_b =
+                  btn ~cls:"subtle-action-btn"
+                    ~title:"Connect Gmail account"
+                    ~on_click:(fun _ -> dispatch State.Toggle_mail_setup)
+                    ()
+                in
+                append conn_b (svg_icon ~cls:"icon-xs" Icons.mail);
+                append conn_b (span ~txt:"Connect Gmail" ());
+                append actions conn_b))
+          else if page.kind = Doc.Template then (
             let apply_today =
               btn ~cls:"subtle-action-btn" ~txt:"→ Today"
                 ~title:"Insert template into Today"
@@ -297,6 +547,22 @@ let render_page_view (st : State.t) dispatch ~page_id ~zoom_block_id =
         append hdr strip);
 
       append container hdr;
+
+      (* Inbox Gmail setup / connection banner *)
+      if is_inbox then (
+        let connected =
+          match st.mail_status with Some ms -> ms.ms_connected | None -> false
+        in
+        if (not connected) || st.mail_setup_open then
+          append container (render_mail_setup_card st dispatch);
+        let active_cnt, unread_cnt = Doc.inbox_counts ~now_ms:(now_ms ()) st.doc in
+        if active_cnt > 0 || connected then (
+          let sub = div ~cls:"mail-inbox-summary" () in
+          let txt =
+            Printf.sprintf "%d in inbox · %d unread" active_cnt unread_cnt
+          in
+          append sub (span ~cls:"muted" ~txt ());
+          append container sub));
 
       (* Main Outliner Tree *)
       let root_ids =

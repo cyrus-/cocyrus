@@ -167,7 +167,13 @@ let apply_block_diff am d blocks_js bid (pb_opt : Doc.block option)
             (Js.Unsafe.inject nb.created_at);
         if pb.updated_at <> nb.updated_at then
           Js.Unsafe.set existing_js (Js.string "updated_at")
-            (Js.Unsafe.inject nb.updated_at))
+            (Js.Unsafe.inject nb.updated_at);
+        if pb.mail <> nb.mail then (
+          match nb.mail with
+          | Some m ->
+              Js.Unsafe.set existing_js (Js.string "mail")
+                (json_parse (Yojson.Safe.to_string (Codec.json_of_mail_meta m)))
+          | None -> Js.Unsafe.delete existing_js (Js.string "mail")))
       else
         Js.Unsafe.set blocks_js (Js.string bid)
           (json_parse (Yojson.Safe.to_string (Codec.json_of_block nb)))

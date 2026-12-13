@@ -1195,6 +1195,71 @@ TODO Verify benchmarks
     (List.hd (List.hd nested_nodes).children).text
     (List.hd (List.hd reparsed_nested).children).text
 
+let test_mail_schema () =
+  let now = 1796775000000.0 in
+  let doc, inbox = Ops.ensure_inbox_page ~now Doc.empty in
+  Alcotest.(check string) "inbox page id" Doc.inbox_page_id inbox.id;
+  Alcotest.(check int) "inbox starts empty" 0 (List.length inbox.children);
+  let att : Doc.mail_attachment =
+    {
+      att_id = "att_1";
+      filename = "paper.pdf";
+      mime_type = "application/pdf";
+      size = 123456;
+    }
+  in
+  let t_meta : Doc.mail_meta =
+    {
+      kind = Doc.Mail_thread;
+      thread_id = "th_abc";
+      message_id = "msg_2";
+      rfc_message_id = "<m2@example.com>";
+      subject = "Grant review";
+      from_addr = "Alice <alice@umich.edu>";
+      to_addrs = "cyrus@umich.edu";
+      cc_addrs = "bob@umich.edu";
+      delivered_to = "cyrus@umich.edu";
+      date_ms = now;
+      unread = true;
+      in_inbox = true;
+      has_html = true;
+      message_count = 2;
+      attachments = [ att ];
+    }
+  in
+  let tbid = Doc.mail_thread_block_id "th_abc" in
+  let tblk =
+    Ops.make_block ~now ~id:tbid ~collapsed:true ~mail:(Some t_meta)
+      "Grant review — Alice"
+  in
+  let doc = Ops.put_block doc tblk in
+  let doc = Ops.put_page doc { inbox with children = [ tbid ] } in
+  Alcotest.(check int) "1 unread thread" 1 (Doc.inbox_unread_count ~now_ms:now doc);
+  let raw = Codec.to_string doc in
+  let rt =
+    match Codec.of_string raw with
+    | Ok d -> d
+    | Error e -> Alcotest.fail ("Codec roundtrip failed: " ^ e)
+  in
+  let rt_blk = Option.get (Doc.get_block rt tbid) in
+  let rt_m = Option.get rt_blk.mail in
+  Alcotest.(check string) "thread_id roundtrips" "th_abc" rt_m.thread_id;
+  Alcotest.(check string) "delivered_to roundtrips" "cyrus@umich.edu" rt_m.delivered_to;
+  Alcotest.(check int) "attachments roundtrip" 1 (List.length rt_m.attachments);
+  Alcotest.(check string) "attachment filename" "paper.pdf"
+    (List.hd rt_m.attachments).filename;
+  let doc_read = Ops.set_mail_unread ~now rt tbid false in
+  Alcotest.(check int) "0 unread after mark read" 0
+    (Doc.inbox_unread_count ~now_ms:now doc_read);
+  (* Non-mail blocks omit the mail field from serialized JSON *)
+  let plain_blk = Ops.make_block ~now "Ordinary note" in
+  let has_mail_key =
+    match Codec.json_of_block plain_blk with
+    | `Assoc fs -> Option.is_some (List.assoc_opt "mail" fs)
+    | _ -> false
+  in
+  Alcotest.(check bool) "non-mail block omits mail JSON key" false has_mail_key
+
 let () =
   Alcotest.run "cocyrus_core"
     [
@@ -1214,4 +1279,5 @@ let () =
       ("recurrence", [ Alcotest.test_case "recurrence annotations & next dates" `Quick test_recurrence ]);
       ("streaks", [ Alcotest.test_case "daily routine streaks & history" `Quick test_streaks ]);
       ("paste", [ Alcotest.test_case "structured outline cut/copy/paste" `Quick test_outline_paste ]);
+      ("mail", [ Alcotest.test_case "gmail mail metadata schema & inbox counts" `Quick test_mail_schema ]);
     ]

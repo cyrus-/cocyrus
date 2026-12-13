@@ -1,0 +1,933 @@
+// Gmail REST API v1 client, OAuth 2.0 token manager, HTML/quote cleaner,
+// and out-of-band HTML + attachment cache for the cocyrus daemon.
+// Zero extra npm dependencies — uses Node's built-in fetch, fs, path, crypto.
+
+import * as fs from "node:fs";
+import * as path from "node:path";
+import * as crypto from "node:crypto";
+
+const GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me";
+const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
+const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
+const GMAIL_SCOPES = [
+  "https://www.googleapis.com/auth/gmail.modify",
+  "https://www.googleapis.com/auth/gmail.settings.basic",
+].join(" ");
+const SNOOZED_LABEL_NAME = "cocyrus/snoozed";
+const MAX_CLEAN_BODY_CHARS = 6000;
+
+function base64UrlDecode(str) {
+  if (!str) return Buffer.alloc(0);
+  const norm = str.replace(/-/g, "+").replace(/_/g, "/");
+  const pad = norm.length % 4 === 0 ? "" : "=".repeat(4 - (norm.length % 4));
+  return Buffer.from(norm + pad, "base64");
+}
+
+function base64UrlEncode(buf) {
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf), "utf8");
+  return b
+    .toString("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/g, "");
+}
+
+function writeFileAtomic(filePath, content, mode = 0o600) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+  fs.writeFileSync(tmp, content, { mode });
+  fs.renameSync(tmp, filePath);
+  try {
+    fs.chmodSync(filePath, mode);
+  } catch {}
+}
+
+function decodeHtmlEntities(s) {
+  return s
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&mdash;/gi, "—")
+    .replace(/&ndash;/gi, "–")
+    .replace(/&hellip;/gi, "…")
+    .replace(/&#(\d+);/g, (_, n) => {
+      const code = Number(n);
+      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : "";
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => {
+      const code = parseInt(h, 16);
+      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : "";
+    });
+}
+
+export function htmlToCleanText(html) {
+  if (!html) return "";
+  let s = String(html);
+  // Drop head, style, script, and quoted Gmail blocks (<div class="gmail_quote">...)
+  s = s.replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, "");
+  s = s.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "");
+  s = s.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
+  s = s.replace(/<!--[\s\S]*?-->/g, "");
+  // Trim trailing gmail_quote / yahoo_quoted / blockquote reply history
+  const quoteCut = s.search(/<div[^>]+class=["'][^"']*(?:gmail_quote|gmail_extra|yahoo_quoted)[^"']*["']/i);
+  if (quoteCut > 40) {
+    s = s.slice(0, quoteCut);
+  }
+  // Convert links cleanly to Markdown when label is readable and distinct from URL
+  s = s.replace(
+    /<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi,
+    (_, href, inner) => {
+      const label = decodeHtmlEntities(inner.replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
+      const url = decodeHtmlEntities(href).trim();
+      if (!url || url.startsWith("javascript:") || url.startsWith("mailto:")) {
+        return label || url.replace(/^mailto:/i, "");
+      }
+      if (!label || label === url || label.length > 140) return url;
+      return `[${label}](${url})`;
+    }
+  );
+  // Preserve structural breaks
+  s = s.replace(/<br\s*\/?>/gi, "\n");
+  s = s.replace(/<\/(?:p|div|tr|h[1-6]|section|article|header|footer|blockquote)>/gi, "\n");
+  s = s.replace(/<li\b[^>]*>/gi, "\n- ");
+  s = s.replace(/<\/li>/gi, "");
+  s = s.replace(/<\/(?:td|th)>/gi, " | ");
+  // Strip remaining tags
+  s = s.replace(/<[^>]+>/g, "");
+  s = decodeHtmlEntities(s);
+  return s;
+}
+
+export function stripQuotedReply(text) {
+  if (!text) return "";
+  const lines = String(text).replace(/\r\n?/g, "\n").split("\n");
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    // Common quoted-reply headers: "On Mon, Dec 12, 2026 at 3:14 PM Alice <...> wrote:"
+    if (
+      i > 0 &&
+      (/^On\s+.+wrote:\s*$/i.test(trimmed) ||
+        (/^On\s+.{8,}$/i.test(trimmed) &&
+          i + 1 < lines.length &&
+          /wrote:\s*$/i.test(lines[i + 1].trim())) ||
+        /^-{3,}\s*Original Message\s*-{3,}$/i.test(trimmed) ||
+        /^-{3,}\s*Forwarded message\s*-{3,}$/i.test(trimmed) ||
+        /^_{5,}$/.test(trimmed) && i + 1 < lines.length && /^From:\s/i.test(lines[i + 1].trim()))
+    ) {
+      break;
+    }
+    // Outlook-style "From: ... / Sent: ... / To: ..." block
+    if (
+      i > 0 &&
+      /^From:\s.+/.test(trimmed) &&
+      i + 1 < lines.length &&
+      /^(?:Sent|Date):\s.+/.test(lines[i + 1].trim())
+    ) {
+      break;
+    }
+    out.push(line);
+  }
+  // Drop trailing purely-quoted ">" lines
+  while (out.length > 0 && /^>/.test(out[out.length - 1].trim())) {
+    out.pop();
+  }
+  // Collapse excessive blank lines and trailing whitespace
+  let cleaned = out
+    .map((l) => l.replace(/[ \t]+$/g, ""))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  if (cleaned.length > MAX_CLEAN_BODY_CHARS) {
+    cleaned =
+      cleaned.slice(0, MAX_CLEAN_BODY_CHARS).trimEnd() +
+      "\n\n… (truncated — open Original HTML to view full message)";
+  }
+  return cleaned;
+}
+
+function getHeader(headers, name) {
+  if (!Array.isArray(headers)) return "";
+  const target = name.toLowerCase();
+  const h = headers.find((x) => x && String(x.name || "").toLowerCase() === target);
+  return h ? String(h.value || "").trim() : "";
+}
+
+function extractEmailAddresses(headerVal) {
+  if (!headerVal) return [];
+  const matches = String(headerVal).match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g);
+  return matches ? matches.map((m) => m.toLowerCase()) : [];
+}
+
+function encodeRfc2047(str) {
+  if (!str) return "";
+  if (/^[\x20-\x7e]*$/.test(str)) return str;
+  return `=?UTF-8?B?${Buffer.from(str, "utf8").toString("base64")}?=`;
+}
+
+function sanitizeHeaderVal(s) {
+  return String(s || "").replace(/[\r\n]+/g, " ").trim();
+}
+
+export function buildRfc2822Message({
+  from,
+  to,
+  cc,
+  subject,
+  body,
+  inReplyTo,
+  references,
+}) {
+  const headers = [];
+  if (from) headers.push(`From: ${sanitizeHeaderVal(from)}`);
+  headers.push(`To: ${sanitizeHeaderVal(to)}`);
+  if (cc && cc.trim()) headers.push(`Cc: ${sanitizeHeaderVal(cc)}`);
+  headers.push(`Subject: ${encodeRfc2047(sanitizeHeaderVal(subject))}`);
+  if (inReplyTo && inReplyTo.trim()) {
+    headers.push(`In-Reply-To: ${sanitizeHeaderVal(inReplyTo)}`);
+  }
+  if (references && references.trim()) {
+    headers.push(`References: ${sanitizeHeaderVal(references)}`);
+  }
+  headers.push("MIME-Version: 1.0");
+  headers.push('Content-Type: text/plain; charset="UTF-8"');
+  headers.push("Content-Transfer-Encoding: base64");
+  const bodyB64 = Buffer.from(String(body || ""), "utf8")
+    .toString("base64")
+    .replace(/.{76}/g, "$&\r\n");
+  return headers.join("\r\n") + "\r\n\r\n" + bodyB64;
+}
+
+function walkMimeParts(part, acc) {
+  if (!part) return;
+  const mime = String(part.mimeType || "").toLowerCase();
+  const filename = String(part.filename || "").trim();
+  const body = part.body || {};
+
+  if (filename && body.attachmentId) {
+    acc.attachments.push({
+      att_id: String(body.attachmentId),
+      filename,
+      mime_type: mime || "application/octet-stream",
+      size: Number(body.size || 0),
+    });
+  } else if (mime === "text/plain" && body.data) {
+    acc.plainParts.push(base64UrlDecode(body.data).toString("utf8"));
+  } else if (mime === "text/html" && body.data) {
+    acc.htmlParts.push(base64UrlDecode(body.data).toString("utf8"));
+  }
+
+  if (Array.isArray(part.parts)) {
+    for (const child of part.parts) {
+      walkMimeParts(child, acc);
+    }
+  }
+}
+
+export function createGmailClient({ dataDir, logInfo, logErr }) {
+  const storePath = path.join(dataDir, "gmail-oauth.json");
+  const cacheDir = path.join(dataDir, "mail-cache");
+  fs.mkdirSync(cacheDir, { recursive: true });
+
+  let state = {
+    clientId: process.env.COCYRUS_GMAIL_CLIENT_ID || "",
+    clientSecret: process.env.COCYRUS_GMAIL_CLIENT_SECRET || "",
+    refreshToken: "",
+    accessToken: "",
+    accessTokenExpiresAt: 0,
+    email: "",
+    sendAs: [],
+    historyId: "",
+    lastSyncAt: 0,
+    snoozedLabelId: "",
+    totalInboxEstimate: 0,
+  };
+
+  function loadStore() {
+    try {
+      if (fs.existsSync(storePath)) {
+        const raw = JSON.parse(fs.readFileSync(storePath, "utf8"));
+        if (raw && typeof raw === "object") {
+          state = {
+            ...state,
+            ...raw,
+            clientId: raw.clientId || process.env.COCYRUS_GMAIL_CLIENT_ID || "",
+            clientSecret: raw.clientSecret || process.env.COCYRUS_GMAIL_CLIENT_SECRET || "",
+          };
+        }
+      }
+    } catch (err) {
+      if (logErr) logErr(`Failed loading gmail-oauth.json: ${err.message}`);
+    }
+  }
+
+  function saveStore() {
+    try {
+      writeFileAtomic(storePath, JSON.stringify(state, null, 2) + "\n", 0o600);
+    } catch (err) {
+      if (logErr) logErr(`Failed saving gmail-oauth.json: ${err.message}`);
+    }
+  }
+
+  loadStore();
+
+  let refreshPromise = null;
+  const oauthStates = new Map(); // state -> { redirectUri, createdAt }
+
+  function isConfigured() {
+    return Boolean(state.clientId && state.clientSecret);
+  }
+
+  function isConnected() {
+    return Boolean(state.clientId && state.clientSecret && state.refreshToken);
+  }
+
+  function status() {
+    return {
+      configured: isConfigured(),
+      connected: isConnected(),
+      hasClientId: Boolean(state.clientId),
+      clientIdPreview: state.clientId
+        ? state.clientId.slice(0, 12) + "…"
+        : "",
+      email: state.email || "",
+      sendAs: Array.isArray(state.sendAs) ? state.sendAs : [],
+      historyId: state.historyId || "",
+      lastSyncAt: state.lastSyncAt || 0,
+      totalInboxEstimate: state.totalInboxEstimate || 0,
+    };
+  }
+
+  function saveCredentials({ clientId, clientSecret }) {
+    if (typeof clientId === "string" && clientId.trim()) {
+      state.clientId = clientId.trim();
+    }
+    if (typeof clientSecret === "string" && clientSecret.trim()) {
+      state.clientSecret = clientSecret.trim();
+    }
+    saveStore();
+    return status();
+  }
+
+  function beginOAuth({ redirectUri }) {
+    if (!isConfigured()) {
+      throw new Error("Save Google OAuth Client ID and Client Secret first.");
+    }
+    const now = Date.now();
+    for (const [k, v] of oauthStates) {
+      if (now - v.createdAt > 15 * 60 * 1000) oauthStates.delete(k);
+    }
+    const st = crypto.randomBytes(24).toString("hex");
+    oauthStates.set(st, { redirectUri, createdAt: now });
+    const params = new URLSearchParams({
+      client_id: state.clientId,
+      redirect_uri: redirectUri,
+      response_type: "code",
+      scope: GMAIL_SCOPES,
+      access_type: "offline",
+      prompt: "consent",
+      include_granted_scopes: "true",
+      state: st,
+    });
+    return `${GOOGLE_AUTH_URL}?${params.toString()}`;
+  }
+
+  async function completeOAuth({ code, stateToken }) {
+    const entry = oauthStates.get(stateToken);
+    if (!entry) {
+      throw new Error("Invalid or expired OAuth state parameter.");
+    }
+    oauthStates.delete(stateToken);
+    const body = new URLSearchParams({
+      code,
+      client_id: state.clientId,
+      client_secret: state.clientSecret,
+      redirect_uri: entry.redirectUri,
+      grant_type: "authorization_code",
+    });
+    const resp = await fetch(GOOGLE_TOKEN_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: body.toString(),
+    });
+    const data = await resp.json();
+    if (!resp.ok || data.error) {
+      throw new Error(data.error_description || data.error || `Token exchange failed (${resp.status})`);
+    }
+    state.accessToken = data.access_token || "";
+    state.accessTokenExpiresAt = Date.now() + Math.max(60, Number(data.expires_in || 3600)) * 1000;
+    if (data.refresh_token) {
+      state.refreshToken = data.refresh_token;
+    }
+    saveStore();
+
+    // Hydrate profile, Send-As aliases, and snoozed label
+    await refreshAccountMetadata();
+    return status();
+  }
+
+  async function getAccessToken() {
+    if (!isConnected()) throw new Error("Gmail is not connected.");
+    if (state.accessToken && Date.now() < state.accessTokenExpiresAt - 60_000) {
+      return state.accessToken;
+    }
+    if (refreshPromise) return refreshPromise;
+    refreshPromise = (async () => {
+      try {
+        const body = new URLSearchParams({
+          client_id: state.clientId,
+          client_secret: state.clientSecret,
+          refresh_token: state.refreshToken,
+          grant_type: "refresh_token",
+        });
+        const resp = await fetch(GOOGLE_TOKEN_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: body.toString(),
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.error) {
+          throw new Error(
+            data.error_description || data.error || `Token refresh failed (${resp.status})`
+          );
+        }
+        state.accessToken = data.access_token;
+        state.accessTokenExpiresAt =
+          Date.now() + Math.max(60, Number(data.expires_in || 3600)) * 1000;
+        saveStore();
+        return state.accessToken;
+      } finally {
+        refreshPromise = null;
+      }
+    })();
+    return refreshPromise;
+  }
+
+  async function gmailFetch(endpoint, opts = {}, attempt = 0) {
+    const token = await getAccessToken();
+    const url = endpoint.startsWith("http") ? endpoint : `${GMAIL_API}${endpoint}`;
+    const resp = await fetch(url, {
+      ...opts,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(opts.body ? { "Content-Type": "application/json" } : {}),
+        ...(opts.headers || {}),
+      },
+    });
+    if (resp.status === 401 && attempt === 0) {
+      state.accessToken = "";
+      state.accessTokenExpiresAt = 0;
+      return gmailFetch(endpoint, opts, 1);
+    }
+    if ((resp.status === 429 || resp.status >= 500) && attempt < 4) {
+      const waitMs = Math.min(8000, 400 * Math.pow(2, attempt) + Math.floor(Math.random() * 250));
+      await new Promise((r) => setTimeout(r, waitMs));
+      return gmailFetch(endpoint, opts, attempt + 1);
+    }
+    const text = await resp.text();
+    let json = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {}
+    if (!resp.ok) {
+      const err = new Error(
+        (json && json.error && json.error.message) || text || `Gmail HTTP ${resp.status}`
+      );
+      err.status = resp.status;
+      throw err;
+    }
+    return json;
+  }
+
+  async function refreshAccountMetadata() {
+    const prof = await gmailFetch("/profile");
+    state.email = prof.emailAddress || state.email;
+    if (!state.historyId && prof.historyId) {
+      state.historyId = String(prof.historyId);
+    }
+    // Fetch Send-As aliases (optional — fallback to primary email if scope unavailable)
+    try {
+      const sa = await gmailFetch("/settings/sendAs");
+      const list = Array.isArray(sa.sendAs) ? sa.sendAs : [];
+      state.sendAs = list
+        .filter((x) => !x.verificationStatus || x.verificationStatus === "accepted")
+        .map((x) => ({
+          email: String(x.sendAsEmail || ""),
+          displayName: String(x.displayName || ""),
+          isDefault: Boolean(x.isDefault),
+          isPrimary: Boolean(x.isPrimary),
+          replyToAddress: String(x.replyToAddress || ""),
+        }))
+        .filter((x) => x.email);
+    } catch (err) {
+      if (logInfo) logInfo(`Send-As list fallback to primary email: ${err.message}`);
+      if (state.email) {
+        state.sendAs = [
+          {
+            email: state.email,
+            displayName: "",
+            isDefault: true,
+            isPrimary: true,
+            replyToAddress: "",
+          },
+        ];
+      }
+    }
+    // Ensure cocyrus/snoozed label exists
+    try {
+      const labelsRes = await gmailFetch("/labels");
+      const labels = Array.isArray(labelsRes.labels) ? labelsRes.labels : [];
+      const found = labels.find(
+        (l) => String(l.name || "").toLowerCase() === SNOOZED_LABEL_NAME.toLowerCase()
+      );
+      if (found) {
+        state.snoozedLabelId = found.id;
+      } else {
+        const created = await gmailFetch("/labels", {
+          method: "POST",
+          body: JSON.stringify({
+            name: SNOOZED_LABEL_NAME,
+            labelListVisibility: "labelShow",
+            messageListVisibility: "hide",
+          }),
+        });
+        state.snoozedLabelId = created.id || "";
+      }
+    } catch (err) {
+      if (logInfo) logInfo(`Could not ensure ${SNOOZED_LABEL_NAME} label: ${err.message}`);
+    }
+    saveStore();
+  }
+
+  function disconnect({ clearCredentials = false } = {}) {
+    state.refreshToken = "";
+    state.accessToken = "";
+    state.accessTokenExpiresAt = 0;
+    state.email = "";
+    state.sendAs = [];
+    state.historyId = "";
+    state.lastSyncAt = 0;
+    state.snoozedLabelId = "";
+    state.totalInboxEstimate = 0;
+    if (clearCredentials) {
+      state.clientId = "";
+      state.clientSecret = "";
+    }
+    saveStore();
+    return status();
+  }
+
+  function pickDeliveredAlias(headers) {
+    const aliases = (state.sendAs || []).map((a) => a.email.toLowerCase());
+    const candidates = [
+      ...extractEmailAddresses(getHeader(headers, "X-Original-To")),
+      ...extractEmailAddresses(getHeader(headers, "Delivered-To")),
+      ...extractEmailAddresses(getHeader(headers, "To")),
+      ...extractEmailAddresses(getHeader(headers, "Cc")),
+    ];
+    for (const c of candidates) {
+      if (aliases.includes(c)) return c;
+    }
+    // Fallback: if X-Original-To or Delivered-To differs from primary, still prefer matching alias
+    const def = (state.sendAs || []).find((a) => a.isDefault) || (state.sendAs || [])[0];
+    return (def && def.email) || state.email || "";
+  }
+
+  function parseThread(rawThread) {
+    const threadId = String(rawThread.id || "");
+    const rawMsgs = Array.isArray(rawThread.messages) ? rawThread.messages : [];
+    const parsedMsgs = [];
+    let threadUnread = false;
+    let threadInInbox = false;
+    let threadSubject = "";
+    let latestDateMs = 0;
+    let latestFrom = "";
+    let latestTo = "";
+    let latestCc = "";
+    let latestDeliveredTo = "";
+    let latestMsgId = "";
+    let latestRfcMsgId = "";
+    let anyHtml = false;
+
+    for (const m of rawMsgs) {
+      const msgId = String(m.id || "");
+      const labels = Array.isArray(m.labelIds) ? m.labelIds : [];
+      if (labels.includes("TRASH") || labels.includes("SPAM") || labels.includes("DRAFT")) {
+        continue;
+      }
+      const unread = labels.includes("UNREAD");
+      const inInbox = labels.includes("INBOX");
+      if (unread) threadUnread = true;
+      if (inInbox) threadInInbox = true;
+
+      const payload = m.payload || {};
+      const headers = payload.headers || [];
+      const subject = getHeader(headers, "Subject") || "(No subject)";
+      if (!threadSubject) threadSubject = subject;
+      const from = getHeader(headers, "From");
+      const to = getHeader(headers, "To");
+      const cc = getHeader(headers, "Cc");
+      const rfcMsgId = getHeader(headers, "Message-ID");
+      const deliveredTo = pickDeliveredAlias(headers);
+      const internalMs = Number(m.internalDate || 0);
+      const headerDateMs = Date.parse(getHeader(headers, "Date") || "");
+      const dateMs = internalMs > 0 ? internalMs : Number.isFinite(headerDateMs) ? headerDateMs : Date.now();
+
+      const acc = { plainParts: [], htmlParts: [], attachments: [] };
+      walkMimeParts(payload, acc);
+
+      const rawHtml = acc.htmlParts.join("\n").trim();
+      let hasHtml = false;
+      if (rawHtml) {
+        hasHtml = true;
+        anyHtml = true;
+        try {
+          const htmlFile = path.join(cacheDir, `${msgId.replace(/[^a-zA-Z0-9_-]/g, "")}.html`);
+          if (!fs.existsSync(htmlFile)) {
+            writeFileAtomic(htmlFile, rawHtml, 0o600);
+          }
+        } catch {}
+      }
+
+      const rawPlain = acc.plainParts.join("\n").trim();
+      const baseText = rawPlain || (rawHtml ? htmlToCleanText(rawHtml) : String(m.snippet || ""));
+      const cleanBody = stripQuotedReply(baseText) || String(m.snippet || "").trim();
+
+      if (dateMs >= latestDateMs) {
+        latestDateMs = dateMs;
+        latestFrom = from;
+        latestTo = to;
+        latestCc = cc;
+        latestDeliveredTo = deliveredTo;
+        latestMsgId = msgId;
+        latestRfcMsgId = rfcMsgId;
+      }
+
+      parsedMsgs.push({
+        messageId: msgId,
+        rfcMessageId: rfcMsgId,
+        subject,
+        from,
+        to,
+        cc,
+        deliveredTo,
+        dateMs,
+        unread,
+        inInbox,
+        hasHtml,
+        body: cleanBody,
+        attachments: acc.attachments,
+      });
+    }
+
+    parsedMsgs.sort((a, b) => a.dateMs - b.dateMs);
+
+    return {
+      threadId,
+      historyId: String(rawThread.historyId || ""),
+      subject: threadSubject || "(No subject)",
+      from: latestFrom,
+      to: latestTo,
+      cc: latestCc,
+      deliveredTo: latestDeliveredTo,
+      dateMs: latestDateMs,
+      unread: threadUnread,
+      inInbox: threadInInbox,
+      hasHtml: anyHtml,
+      latestMessageId: latestMsgId,
+      latestRfcMessageId: latestRfcMsgId,
+      messageCount: parsedMsgs.length,
+      messages: parsedMsgs,
+    };
+  }
+
+  async function listAllInboxThreadIds() {
+    const ids = [];
+    let pageToken = "";
+    let resultSizeEstimate = 0;
+    do {
+      const qs = new URLSearchParams({
+        labelIds: "INBOX",
+        maxResults: "500",
+      });
+      if (pageToken) qs.set("pageToken", pageToken);
+      const res = await gmailFetch(`/threads?${qs.toString()}`);
+      if (res.resultSizeEstimate && resultSizeEstimate === 0) {
+        resultSizeEstimate = Number(res.resultSizeEstimate);
+      }
+      if (Array.isArray(res.threads)) {
+        for (const t of res.threads) {
+          if (t && t.id) ids.push(String(t.id));
+        }
+      }
+      pageToken = res.nextPageToken || "";
+    } while (pageToken);
+    state.totalInboxEstimate = ids.length || resultSizeEstimate;
+    saveStore();
+    return ids;
+  }
+
+  async function fetchThread(threadId) {
+    const raw = await gmailFetch(`/threads/${encodeURIComponent(threadId)}?format=full`);
+    return parseThread(raw);
+  }
+
+  async function fetchThreadsBatch(threadIds, { concurrency = 8, batchSize = 25, onBatch } = {}) {
+    const all = [];
+    let idx = 0;
+    let pendingBatch = [];
+
+    async function flushBatch() {
+      if (pendingBatch.length === 0) return;
+      const chunk = pendingBatch;
+      pendingBatch = [];
+      if (onBatch) await onBatch(chunk);
+    }
+
+    async function worker() {
+      while (idx < threadIds.length) {
+        const myIdx = idx++;
+        const tid = threadIds[myIdx];
+        try {
+          const parsed = await fetchThread(tid);
+          all.push(parsed);
+          pendingBatch.push(parsed);
+          if (pendingBatch.length >= batchSize) {
+            await flushBatch();
+          }
+        } catch (err) {
+          if (err && err.status === 404) {
+            // Thread deleted in Gmail between list and fetch
+            continue;
+          }
+          if (logErr) logErr(`Failed fetching thread ${tid}: ${err.message}`);
+        }
+      }
+    }
+
+    const workers = [];
+    for (let i = 0; i < Math.min(concurrency, Math.max(1, threadIds.length)); i++) {
+      workers.push(worker());
+    }
+    await Promise.all(workers);
+    await flushBatch();
+    return all;
+  }
+
+  async function getCurrentProfileHistoryId() {
+    const prof = await gmailFetch("/profile");
+    if (prof.emailAddress) state.email = prof.emailAddress;
+    return String(prof.historyId || "");
+  }
+
+  function recordSyncComplete(historyId) {
+    if (historyId) state.historyId = String(historyId);
+    state.lastSyncAt = Date.now();
+    saveStore();
+  }
+
+  async function fetchHistoryDelta() {
+    if (!state.historyId) {
+      return { needFullSync: true, threadIds: [], historyId: "" };
+    }
+    const touched = new Set();
+    let pageToken = "";
+    let latestHistoryId = state.historyId;
+    try {
+      do {
+        const qs = new URLSearchParams({
+          startHistoryId: state.historyId,
+          maxResults: "500",
+        });
+        for (const ht of ["messageAdded", "messageDeleted", "labelAdded", "labelRemoved"]) {
+          qs.append("historyTypes", ht);
+        }
+        if (pageToken) qs.set("pageToken", pageToken);
+        const res = await gmailFetch(`/history?${qs.toString()}`);
+        if (res.historyId) latestHistoryId = String(res.historyId);
+        if (Array.isArray(res.history)) {
+          for (const h of res.history) {
+            for (const key of [
+              "messagesAdded",
+              "messagesDeleted",
+              "labelsAdded",
+              "labelsRemoved",
+            ]) {
+              const arr = h[key];
+              if (Array.isArray(arr)) {
+                for (const item of arr) {
+                  const tid = item && item.message && item.message.threadId;
+                  if (tid) touched.add(String(tid));
+                }
+              }
+            }
+          }
+        }
+        pageToken = res.nextPageToken || "";
+      } while (pageToken);
+      return {
+        needFullSync: false,
+        threadIds: Array.from(touched),
+        historyId: latestHistoryId,
+      };
+    } catch (err) {
+      if (err && err.status === 404) {
+        return { needFullSync: true, threadIds: [], historyId: "" };
+      }
+      throw err;
+    }
+  }
+
+  async function modifyThreadLabels(threadId, { addLabelIds = [], removeLabelIds = [] }) {
+    const body = {};
+    if (addLabelIds.length > 0) body.addLabelIds = addLabelIds;
+    if (removeLabelIds.length > 0) body.removeLabelIds = removeLabelIds;
+    if (Object.keys(body).length === 0) return;
+    await gmailFetch(`/threads/${encodeURIComponent(threadId)}/modify`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  }
+
+  async function archiveThread(threadId) {
+    await modifyThreadLabels(threadId, { removeLabelIds: ["INBOX"] });
+  }
+
+  async function unarchiveThread(threadId) {
+    const removeLabelIds = state.snoozedLabelId ? [state.snoozedLabelId] : [];
+    await modifyThreadLabels(threadId, { addLabelIds: ["INBOX"], removeLabelIds });
+  }
+
+  async function snoozeThread(threadId) {
+    const addLabelIds = state.snoozedLabelId ? [state.snoozedLabelId] : [];
+    await modifyThreadLabels(threadId, { removeLabelIds: ["INBOX"], addLabelIds });
+  }
+
+  async function setThreadUnread(threadId, unread) {
+    if (unread) {
+      await modifyThreadLabels(threadId, { addLabelIds: ["UNREAD"] });
+    } else {
+      await modifyThreadLabels(threadId, { removeLabelIds: ["UNREAD"] });
+    }
+  }
+
+  function formatFromWithSendAs(fromEmail) {
+    const target = String(fromEmail || "").trim().toLowerCase();
+    const list = state.sendAs || [];
+    const match =
+      list.find((a) => a.email.toLowerCase() === target) ||
+      list.find((a) => a.isDefault) ||
+      list[0];
+    if (!match) return fromEmail || state.email || "";
+    if (match.displayName) {
+      const dn = match.displayName.replace(/"/g, '\\"');
+      return `"${dn}" <${match.email}>`;
+    }
+    return match.email;
+  }
+
+  async function sendEmail({
+    from,
+    to,
+    cc,
+    subject,
+    body,
+    threadId,
+    inReplyTo,
+    references,
+  }) {
+    if (!to || !String(to).trim()) {
+      throw new Error("Recipient (To) is required.");
+    }
+    const formattedFrom = formatFromWithSendAs(from);
+    const rfc = buildRfc2822Message({
+      from: formattedFrom,
+      to,
+      cc,
+      subject: subject || "(No subject)",
+      body: body || "",
+      inReplyTo,
+      references,
+    });
+    const payload = { raw: base64UrlEncode(rfc) };
+    if (threadId && String(threadId).trim()) {
+      payload.threadId = String(threadId).trim();
+    }
+    const sent = await gmailFetch("/messages/send", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    let updatedThread = null;
+    if (sent && sent.threadId) {
+      try {
+        updatedThread = await fetchThread(sent.threadId);
+      } catch {}
+    }
+    return {
+      messageId: String((sent && sent.id) || ""),
+      threadId: String((sent && sent.threadId) || threadId || ""),
+      thread: updatedThread,
+    };
+  }
+
+  async function getMessageHtml(messageId) {
+    const safeId = String(messageId || "").replace(/[^a-zA-Z0-9_-]/g, "");
+    if (!safeId) throw new Error("Invalid messageId");
+    const htmlFile = path.join(cacheDir, `${safeId}.html`);
+    if (fs.existsSync(htmlFile)) {
+      return fs.readFileSync(htmlFile, "utf8");
+    }
+    // Cache miss: fetch message directly from Gmail
+    const raw = await gmailFetch(`/messages/${encodeURIComponent(safeId)}?format=full`);
+    const acc = { plainParts: [], htmlParts: [], attachments: [] };
+    walkMimeParts(raw.payload || {}, acc);
+    const html = acc.htmlParts.join("\n").trim();
+    if (html) {
+      try {
+        writeFileAtomic(htmlFile, html, 0o600);
+      } catch {}
+      return html;
+    }
+    const plain = acc.plainParts.join("\n");
+    const esc = plain
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+    return `<!doctype html><html><body style="font-family:system-ui,sans-serif;white-space:pre-wrap;padding:16px;line-height:1.5">${esc}</body></html>`;
+  }
+
+  async function getAttachment(messageId, attachmentId) {
+    const res = await gmailFetch(
+      `/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}`
+    );
+    return base64UrlDecode(res.data || "");
+  }
+
+  return {
+    status,
+    isConfigured,
+    isConnected,
+    saveCredentials,
+    beginOAuth,
+    completeOAuth,
+    disconnect,
+    refreshAccountMetadata,
+    listAllInboxThreadIds,
+    fetchThread,
+    fetchThreadsBatch,
+    getCurrentProfileHistoryId,
+    recordSyncComplete,
+    fetchHistoryDelta,
+    archiveThread,
+    unarchiveThread,
+    snoozeThread,
+    setThreadUnread,
+    sendEmail,
+    getMessageHtml,
+    getAttachment,
+  };
+}

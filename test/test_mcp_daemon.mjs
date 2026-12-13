@@ -9,6 +9,11 @@ import * as path from "node:path";
 import { createRequire } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import {
+  htmlToCleanText,
+  stripQuotedReply,
+  buildRfc2822Message,
+} from "../sync/gmail_client.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
@@ -1054,11 +1059,145 @@ async function testAtomicEditsIdempotencyAndRelated() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Gmail integration tests: HTML/quote/MIME helpers, mail API routes, MCP draft
+// ---------------------------------------------------------------------------
+async function testGmailIntegration() {
+  // 1. Pure JS Gmail helper assertions
+  const cleanHtml = htmlToCleanText(
+    '<html><head><style>.x{color:red}</style></head><body><p>Hello <b>Cyrus</b>, see <a href="https://example.com/paper">the draft</a>.</p><div class="gmail_quote">Old quoted history</div></body></html>'
+  );
+  assert(
+    cleanHtml.includes("Hello Cyrus") &&
+      cleanHtml.includes("[the draft](https://example.com/paper)") &&
+      !cleanHtml.includes("color:red") &&
+      !cleanHtml.includes("Old quoted history"),
+    `htmlToCleanText unexpected output: ${cleanHtml}`
+  );
+
+  const stripped = stripQuotedReply(
+    "Sounds great, let's meet Thursday!\n\nOn Sun, Dec 13, 2026 at 2:00 PM Alice <alice@umich.edu> wrote:\n> Can we meet Thursday?\n> Thanks!"
+  );
+  assert(
+    stripped === "Sounds great, let's meet Thursday!",
+    `stripQuotedReply failed: ${JSON.stringify(stripped)}`
+  );
+
+  const rfc = buildRfc2822Message({
+    from: '"Cyrus Omar" <comar@umich.edu>',
+    to: "alice@umich.edu",
+    cc: "bob@umich.edu",
+    subject: "Re: Café & Paper",
+    body: "See you soon!",
+    inReplyTo: "<orig@umich.edu>",
+    references: "<orig@umich.edu>",
+  });
+  assert(
+    rfc.includes('From: "Cyrus Omar" <comar@umich.edu>') &&
+      rfc.includes("Subject: =?UTF-8?B?") &&
+      rfc.includes("In-Reply-To: <orig@umich.edu>") &&
+      rfc.includes('Content-Type: text/plain; charset="UTF-8"'),
+    `buildRfc2822Message missing expected headers: ${rfc}`
+  );
+
+  // 2. Live daemon mail routes + MCP create_email_draft
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cocyrus-test-gmail-"));
+  const port = 4316;
+  const tok = "gmail-token";
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const daemon = startDaemon({ dataDir: tmpDir, port, authToken: tok });
+  const { tool } = makeClient(baseUrl, tok);
+  const authHdrs = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${tok}`,
+  };
+
+  try {
+    await waitDaemonReady(baseUrl);
+
+    const st0 = await (await fetch(`${baseUrl}/api/mail/status`, { headers: authHdrs })).json();
+    assert(st0.configured === false && st0.connected === false, `unexpected initial mail status: ${JSON.stringify(st0)}`);
+    assert(st0.redirectUri.endsWith("/api/mail/oauth/callback"), `unexpected redirectUri: ${st0.redirectUri}`);
+
+    const cfgRes = await (
+      await fetch(`${baseUrl}/api/mail/config`, {
+        method: "POST",
+        headers: authHdrs,
+        body: JSON.stringify({
+          clientId: "1234567890-test.apps.googleusercontent.com",
+          clientSecret: "GOCSPX-test-secret",
+        }),
+      })
+    ).json();
+    assert(cfgRes.configured === true && !cfgRes.connected, "mail config saved");
+    const oauthPath = path.join(tmpDir, "gmail-oauth.json");
+    assert((fs.statSync(oauthPath).mode & 0o777) === 0o600, "gmail-oauth.json must be 0600");
+
+    const oauthStart = await (
+      await fetch(`${baseUrl}/api/mail/oauth/start`, {
+        method: "POST",
+        headers: authHdrs,
+        body: "{}",
+      })
+    ).json();
+    assert(
+      oauthStart.ok &&
+        oauthStart.authUrl.includes("accounts.google.com/o/oauth2/v2/auth") &&
+        oauthStart.authUrl.includes("gmail.modify") &&
+        oauthStart.authUrl.includes("gmail.settings.basic") &&
+        oauthStart.authUrl.includes("access_type=offline"),
+      `unexpected oauthStart: ${JSON.stringify(oauthStart)}`
+    );
+
+    // MCP create_email_draft creates a human-gated draft block on Inbox & exposes mail metadata on get_page
+    const draft = await tool("create_email_draft", {
+      to: "alice@umich.edu",
+      cc: "bob@umich.edu",
+      from: "comar@umich.edu",
+      subject: "Follow-up on POPL submission",
+      body: "Hi Alice,\n\nThanks for sending the draft!",
+      reason: "Draft follow-up reply for user review",
+    });
+    assert(!draft.isError && draft.json.ok, `create_email_draft failed: ${draft.text}`);
+    assert(
+      draft.json.page_id === "p:inbox" &&
+        draft.json.mail &&
+        draft.json.mail.kind === "draft" &&
+        draft.json.mail.to_addrs === "alice@umich.edu",
+      `unexpected draft receipt: ${draft.text}`
+    );
+
+    const inboxRead = await tool("get_page", { page: "Inbox", format: "flat" });
+    assert(!inboxRead.isError, `get_page Inbox failed: ${inboxRead.text}`);
+    const draftBlk = inboxRead.json.blocks.find((b) => b.block_id === draft.json.block_id);
+    assert(
+      draftBlk && draftBlk.mail && draftBlk.mail.subject === "Follow-up on POPL submission",
+      `Inbox flat read should include mail metadata: ${inboxRead.text}`
+    );
+
+    // Revert removes the AI-created draft cleanly
+    const rev = await fetch(`${baseUrl}/api/agent-edits/revert`, {
+      method: "POST",
+      headers: authHdrs,
+      body: JSON.stringify({ id: draft.json.edit_id }),
+    });
+    assert(rev.status === 200, "revert of create_email_draft succeeded");
+
+    console.log(
+      "[PASS] Gmail integration: HTML/quote/RFC2822 helpers, OAuth config/start (0600), MCP create_email_draft & Inbox mail metadata"
+    );
+  } finally {
+    await daemon.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   await testMultiWriterAndTiming();
   await testReadsOverviewRevisionsAndLinks();
   await testMarkdownImportExport();
   await testAtomicEditsIdempotencyAndRelated();
+  await testGmailIntegration();
   console.log("ALL MCP DAEMON REGRESSION TESTS PASSED!");
   process.exit(0);
 }

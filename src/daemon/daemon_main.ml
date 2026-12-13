@@ -25,6 +25,9 @@ search.db-shm
 models/
 agent-edits.json
 mcp-oauth.json
+mcp-idempotency.json
+gmail-oauth.json
+mail-cache/
 # Raw Roam exports (large, not tracked in backup repo)
 roam-*.json
 roam-*.zip
@@ -276,6 +279,8 @@ let main () =
         "agent-edits.json";
         "mcp-oauth.json";
         "mcp-idempotency.json";
+        "gmail-oauth.json";
+        "mail-cache/";
       ];
   let agents_path = path_join [ data_dir; "AGENTS.md" ] in
   if not (exists_sync agents_path) then
@@ -540,6 +545,9 @@ let main () =
     let get_live_doc () = refresh_live_doc h in
     Search_index.schedule_sync search_index ~delay_ms:50 ~get_doc:get_live_doc ();
 
+    let mail_ref : Mail.t option ref = ref None in
+    let mail_last_doc = ref !last_doc in
+
     let commit_live_doc ?dirty ~prev ~next () =
       if prev == next then ()
       else (
@@ -554,9 +562,33 @@ let main () =
             | _ -> Automerge_ffi.commit_doc_diff ~prev ~next h);
         last_doc := next;
         doc_dirty := false;
+        mail_last_doc := next;
         schedule_flush h;
         Search_index.schedule_sync search_index ~delay_ms:150
-          ~get_doc:get_live_doc ())
+          ~get_doc:get_live_doc ();
+        match !mail_ref with
+        | Some m -> Mail.on_doc_changed m ~prev ~next
+        | None -> ())
+    in
+
+    let mail =
+      Mail.create ~data_dir ~get_doc:get_live_doc ~commit_doc:commit_live_doc
+    in
+    mail_ref := Some mail;
+    Mail.start_background_loops mail;
+
+    let mail_diff_timer : Js.Unsafe.any option ref = ref None in
+    let schedule_mail_diff () =
+      (match !mail_diff_timer with Some tid -> clear_timeout tid | None -> ());
+      mail_diff_timer :=
+        Some
+          (set_timeout 120 (fun () ->
+               mail_diff_timer := None;
+               if Mail.is_connected mail then (
+                 let next = get_live_doc () in
+                 let prev = !mail_last_doc in
+                 mail_last_doc := next;
+                 Mail.on_doc_changed mail ~prev ~next)))
     in
 
     let mcp_idempotency =
@@ -578,7 +610,8 @@ let main () =
           doc_dirty := true;
           schedule_flush h;
           Search_index.schedule_sync search_index ~delay_ms:600
-            ~get_doc:get_live_doc ()));
+            ~get_doc:get_live_doc ();
+          schedule_mail_diff ()));
 
     (* Watch pages/**/*.md for external edits by AI agents or text editors *)
     ignore
@@ -1061,6 +1094,196 @@ let main () =
                         if method_ = "HEAD" then
                           ignore (Js.Unsafe.meth_call res "end" [||])
                         else ignore (Js.Unsafe.meth_call res "end" [| buf |])))
+          | "GET", "/api/mail/status" ->
+              if not (is_authorized req) then send_unauth res
+              else
+                let redirect_uri =
+                  Mcp_oauth.public_base_url req ^ "/api/mail/oauth/callback"
+                in
+                Http.send_json res 200 (Mail.status_json mail ~redirect_uri)
+          | "POST", "/api/mail/config" ->
+              if not (is_authorized req) then send_unauth res
+              else
+                let redirect_uri =
+                  Mcp_oauth.public_base_url req ^ "/api/mail/oauth/callback"
+                in
+                Http.read_body req (fun body ->
+                    let j =
+                      try Yojson.Safe.from_string body with _ -> `Assoc []
+                    in
+                    let client_id = Mcp.get_str j "clientId" "" in
+                    let client_secret = Mcp.get_str j "clientSecret" "" in
+                    Http.send_json res 200
+                      (Mail.save_credentials mail ~client_id ~client_secret
+                         ~redirect_uri))
+          | "POST", "/api/mail/oauth/start" -> (
+              if not (is_authorized req) then send_unauth res
+              else
+                let redirect_uri =
+                  Mcp_oauth.public_base_url req ^ "/api/mail/oauth/callback"
+                in
+                match Mail.begin_oauth mail ~redirect_uri with
+                | Ok auth_url ->
+                    Http.send_json res 200
+                      (`Assoc
+                        [
+                          ("ok", `Bool true);
+                          ("authUrl", `String auth_url);
+                          ("redirectUri", `String redirect_uri);
+                        ])
+                | Error err ->
+                    Http.send_json res 400
+                      (`Assoc [ ("ok", `Bool false); ("error", `String err) ]))
+          | "GET", "/api/mail/oauth/callback" -> (
+              let qs = Mcp_oauth.query_params_of_req req in
+              let code = Mcp_oauth.kv_get qs "code" in
+              let state_tok = Mcp_oauth.kv_get qs "state" in
+              let oauth_err = Mcp_oauth.kv_get qs "error" in
+              let base_url = Mcp_oauth.public_base_url req in
+              if oauth_err <> "" then (
+                Http.write_head res 302
+                  [ ("Location", base_url ^ "/?page=p%3Ainbox&mail_error=" ^ oauth_err) ];
+                ignore (Js.Unsafe.meth_call res "end" [||]))
+              else if code = "" || state_tok = "" then
+                Http.send_text res 400 "text/plain"
+                  "Missing code or state parameter in Gmail OAuth callback."
+              else
+                Mail.complete_oauth mail ~code ~state_token:state_tok (function
+                  | Ok () ->
+                      Http.write_head res 302
+                        [ ("Location", base_url ^ "/?page=p%3Ainbox&mail=connected") ];
+                      ignore (Js.Unsafe.meth_call res "end" [||])
+                  | Error err ->
+                      Http.send_text res 400 "text/plain"
+                        ("Gmail OAuth failed: " ^ err)))
+          | "POST", "/api/mail/disconnect" ->
+              if not (is_authorized req) then send_unauth res
+              else
+                let redirect_uri =
+                  Mcp_oauth.public_base_url req ^ "/api/mail/oauth/callback"
+                in
+                Http.read_body req (fun body ->
+                    let clear_credentials =
+                      try
+                        match Yojson.Safe.from_string body with
+                        | `Assoc fs -> (
+                            match List.assoc_opt "clearCredentials" fs with
+                            | Some (`Bool b) -> b
+                            | _ -> false)
+                        | _ -> false
+                      with _ -> false
+                    in
+                    Http.send_json res 200
+                      (Mail.disconnect mail ~clear_credentials ~redirect_uri))
+          | "POST", "/api/mail/sync" ->
+              if not (is_authorized req) then send_unauth res
+              else
+                let redirect_uri =
+                  Mcp_oauth.public_base_url req ^ "/api/mail/oauth/callback"
+                in
+                Http.read_body req (fun body ->
+                    let full =
+                      try
+                        match Yojson.Safe.from_string body with
+                        | `Assoc fs -> (
+                            match List.assoc_opt "full" fs with
+                            | Some (`Bool b) -> b
+                            | _ -> false)
+                        | _ -> false
+                      with _ -> false
+                    in
+                    if full then Mail.sync_full mail ()
+                    else Mail.sync_delta mail ();
+                    Http.send_json res 202 (Mail.status_json mail ~redirect_uri))
+          | "POST", "/api/mail/send" ->
+              if not (is_authorized req) then send_unauth res
+              else
+                Http.read_body req (fun body ->
+                    let j =
+                      try Yojson.Safe.from_string body with _ -> `Assoc []
+                    in
+                    let draft_block_id = Mcp.get_str j "draftBlockId" "" in
+                    let from_addr = Mcp.get_str j "from" "" in
+                    let to_addrs = Mcp.get_str j "to" "" in
+                    let cc_addrs = Mcp.get_str j "cc" "" in
+                    let subject = Mcp.get_str j "subject" "" in
+                    let text_body = Mcp.get_str j "body" "" in
+                    let thread_id = Mcp.get_str j "threadId" "" in
+                    let in_reply_to = Mcp.get_str j "inReplyTo" "" in
+                    let references = Mcp.get_str j "references" "" in
+                    Mail.send_draft mail ~draft_block_id ~from_addr ~to_addrs
+                      ~cc_addrs ~subject ~body:text_body ~thread_id ~in_reply_to
+                      ~references (function
+                      | Ok res_json -> Http.send_json res 200 res_json
+                      | Error err ->
+                          Http.send_json res 400
+                            (`Assoc
+                              [ ("ok", `Bool false); ("error", `String err) ])))
+          | "GET", p
+            when String.length p > 18 && String.sub p 0 18 = "/api/mail/message/"
+            -> (
+              if not (is_authorized req) then send_unauth res
+              else
+                let rest = String.sub p 18 (String.length p - 18) in
+                match String.split_on_char '/' rest with
+                | [ msg_id; "html" ] ->
+                    Mail.get_message_html mail ~message_id:msg_id (function
+                      | Ok html ->
+                          let buf =
+                            Js.Unsafe.meth_call
+                              (Js.Unsafe.get Js.Unsafe.global (Js.string "Buffer"))
+                              "from"
+                              [|
+                                Js.Unsafe.inject (Js.string html);
+                                Js.Unsafe.inject (Js.string "utf8");
+                              |]
+                          in
+                          let len : int = Js.Unsafe.get buf (Js.string "length") in
+                          Http.write_head res 200
+                            [
+                              ("Content-Type", "text/html; charset=utf-8");
+                              ("Content-Length", string_of_int len);
+                              ( "Content-Security-Policy",
+                                "default-src 'none'; img-src https: http: data:; style-src 'unsafe-inline' https: http:; font-src https: http: data:;"
+                              );
+                              ("X-Content-Type-Options", "nosniff");
+                              ("Cache-Control", "private, max-age=3600");
+                            ];
+                          ignore (Js.Unsafe.meth_call res "end" [| buf |])
+                      | Error err ->
+                          Http.send_text res 404 "text/plain"
+                            ("Could not load HTML: " ^ err))
+                | [ msg_id; "attachment"; att_id ] ->
+                    let qs = Mcp_oauth.query_params_of_req req in
+                    let filename =
+                      let fn = Mcp_oauth.kv_get qs "filename" in
+                      if fn = "" then "attachment"
+                      else
+                        String.map
+                          (fun c -> if c = '"' || c = '\r' || c = '\n' || c = '/' then '_' else c)
+                          fn
+                    in
+                    let mime =
+                      let m = Mcp_oauth.kv_get qs "mime" in
+                      if m = "" then "application/octet-stream" else m
+                    in
+                    Mail.get_attachment mail ~message_id:msg_id
+                      ~attachment_id:att_id (function
+                      | Ok buf ->
+                          let len : int = Js.Unsafe.get buf (Js.string "length") in
+                          Http.write_head res 200
+                            [
+                              ("Content-Type", mime);
+                              ("Content-Length", string_of_int len);
+                              ( "Content-Disposition",
+                                Printf.sprintf "attachment; filename=\"%s\"" filename );
+                              ("X-Content-Type-Options", "nosniff");
+                            ];
+                          ignore (Js.Unsafe.meth_call res "end" [| buf |])
+                      | Error err ->
+                          Http.send_text res 404 "text/plain"
+                            ("Attachment error: " ^ err))
+                | _ -> Http.send_text res 404 "text/plain" "Not found")
           | ("GET" | "HEAD"), _ -> Static.serve ~app_dir req res
           | _ -> Http.send_text res 405 "text/plain" "Method not allowed")
     in
@@ -1081,6 +1304,7 @@ let main () =
       if not !shutting_down then (
         shutting_down := true;
         log_info ("Received " ^ sig_name ^ ", flushing data before exit...");
+        Mail.stop mail;
         (try ignore (Js.Unsafe.meth_call server "close" [||]) with _ -> ());
         (try
            Search_index.sync_now search_index ~now:(now_ms ()) (get_live_doc ())

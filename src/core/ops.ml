@@ -112,7 +112,7 @@ let next_completed_at ~now ~old_content ~new_content prev =
 
 let make_block ~now ?(id = Id.fresh ()) ?(collapsed = false) ?(archived = false)
     ?(archived_at = None) ?completed_at ?(snoozed_until = None) ?(pomo_done = 0)
-    ?(children = []) content =
+    ?(children = []) ?(mail = None) content =
   let completed_at =
     match completed_at with
     | Some c -> c
@@ -135,7 +135,38 @@ let make_block ~now ?(id = Id.fresh ()) ?(collapsed = false) ?(archived = false)
     pomo_done;
     created_at = now;
     updated_at = now;
+    mail;
   }
+
+(* Ensure the special Inbox page (p:inbox) exists without adding a blank placeholder block. *)
+let ensure_inbox_page ~now doc =
+  match get_page doc inbox_page_id with
+  | Some p -> (doc, p)
+  | None ->
+      let page =
+        {
+          id = inbox_page_id;
+          title = inbox_page_title;
+          kind = Normal;
+          children = [];
+          pinned = false;
+          created_at = now;
+        }
+      in
+      (put_page doc page, page)
+
+let set_block_mail ~now doc bid mail_opt =
+  match get_block doc bid with
+  | None -> doc
+  | Some blk ->
+      if blk.mail = mail_opt then doc
+      else put_block doc { blk with mail = mail_opt; updated_at = now }
+
+let set_mail_unread ~now doc bid unread =
+  match get_block doc bid with
+  | Some ({ mail = Some m; _ } as blk) when m.unread <> unread ->
+      put_block doc { blk with mail = Some { m with unread }; updated_at = now }
+  | _ -> doc
 
 (* Ensure a named page exists; create with one empty block if missing *)
 let ensure_page ~now ?(kind = Normal) ?(pinned = false) doc title =

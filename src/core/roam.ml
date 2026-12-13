@@ -418,6 +418,7 @@ let import_yojson ?(config = default_config) ?(now = 1795950000000.0)
             pomo_done;
             created_at = rb.create_time;
             updated_at = rb.edit_time;
+            mail = None;
           }
         in
         blocks_map := StringMap.add bid blk !blocks_map;

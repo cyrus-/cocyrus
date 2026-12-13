@@ -14,6 +14,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { createSearchEngine } from "./search_engine.mjs";
 import * as GeminiClient from "./gemini_client.mjs";
+import { createGmailClient } from "./gmail_client.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..");
@@ -83,6 +84,7 @@ class SafeRepo extends Repo {
 globalThis.AutomergeVendor = { Automerge, Repo: SafeRepo };
 globalThis.CocyrusSearchEngine = { createSearchEngine };
 globalThis.CocyrusGemini = GeminiClient;
+globalThis.CocyrusGmail = { createGmailClient };
 globalThis.CycommonNodeDeps = {
   repoRoot,
   NodeFSStorageAdapter: AtomicNodeFSStorageAdapter,

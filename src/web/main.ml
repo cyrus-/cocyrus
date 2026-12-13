@@ -685,7 +685,7 @@ let boot () =
     Storage.flush_pending_save_async ();
     sync_panes ~preserve_active_editor:false ()
 
-  and show_toast msg =
+  and show_toast ?(duration_ms = 2600.0) msg =
     st.toast <- Some msg;
     render_modals ();
     (match !toast_timer with
@@ -697,7 +697,7 @@ let boot () =
            (Js.wrap_callback (fun () ->
                 st.toast <- None;
                 render_modals ()))
-           (Js.number_of_float 2600.0))
+           (Js.number_of_float duration_ms))
 
   (* General render + post-paint Automerge commit used uniformly by ALL
      structural operations: reconciles both panes via [sync_panes] (falling
@@ -1717,8 +1717,21 @@ let boot () =
         Storage.save_doc st.doc;
         render_modals ()
     | State.Toggle_collapse block_id ->
-        st.doc <- Ops.toggle_collapse st.doc block_id;
-        save_and_render ()
+        let was_collapsed_unread =
+          match Doc.get_block st.doc block_id with
+          | Some { collapsed = true; mail = Some { kind = Doc.Mail_thread; unread = true; _ }; _ } ->
+              true
+          | _ -> false
+        in
+        let d1 = Ops.toggle_collapse st.doc block_id in
+        let d2 =
+          if was_collapsed_unread then
+            Ops.set_mail_unread ~now d1 block_id false
+          else d1
+        in
+        st.doc <- d2;
+        save_and_render ();
+        if was_collapsed_unread then render_left_slot ()
     | State.Toggle_archive block_id ->
         let was_archived, recur_opt =
           match Doc.get_block st.doc block_id with
@@ -2475,10 +2488,11 @@ let boot () =
               | None -> ()))
     | State.Sync_status_changed mode ->
         st.sync_status <- mode;
-        if mode = Storage.Prod_synced then
+        if mode = Storage.Prod_synced then (
           Storage.fetch_agent_edits (function
             | Some res -> dispatch (State.Agent_edits_loaded res)
             | None -> ());
+          dispatch State.Refresh_mail_status);
         if mode = Storage.Prod_auth_required then (
           st.is_loading <- true;
           render_loading_slot ())
@@ -2858,6 +2872,274 @@ let boot () =
             save_and_render ();
             show_toast "Image added")
     | State.Show_toast msg -> show_toast msg
+    | State.Open_inbox ->
+        let d', _ = Ops.ensure_inbox_page ~now st.doc in
+        let created = d' != st.doc in
+        st.doc <- d';
+        st.main_view <-
+          State.Page_view { page_id = Doc.inbox_page_id; zoom_block_id = None };
+        st.focused <- None;
+        st.selection <- None;
+        State.persist_prefs st;
+        if created then Storage.save_doc st.doc;
+        render_all ();
+        dispatch State.Refresh_mail_status
+    | State.Refresh_mail_status ->
+        Storage.fetch_mail_status (function
+          | Some ms -> dispatch (State.Mail_status_loaded ms)
+          | None -> ())
+    | State.Mail_status_loaded ms ->
+        st.mail_status <- Some ms;
+        if
+          match st.main_view with
+          | State.Page_view { page_id; _ } -> page_id = Doc.inbox_page_id
+          | _ -> false
+        then render_main_slot ();
+        if ms.ms_syncing then
+          ignore
+            (win##setTimeout
+               (Js.wrap_callback (fun () -> dispatch State.Refresh_mail_status))
+               (Js.number_of_float 1500.0))
+    | State.Toggle_mail_setup ->
+        st.mail_setup_open <- not st.mail_setup_open;
+        render_main_slot ();
+        dispatch State.Refresh_mail_status
+    | State.Save_mail_config { client_id; client_secret } ->
+        Storage.save_mail_config ~client_id ~client_secret (function
+          | Ok ms ->
+              st.mail_status <- Some ms;
+              render_main_slot ();
+              show_toast "Saved Gmail OAuth credentials"
+          | Error err -> show_toast ("Save failed: " ^ err))
+    | State.Start_mail_oauth ->
+        Storage.start_mail_oauth (function
+          | Ok url ->
+              win##.location##assign (Js.string url)
+          | Error err -> show_toast ("Gmail connect failed: " ^ err))
+    | State.Disconnect_mail { clear_credentials } ->
+        Storage.disconnect_mail ~clear_credentials (function
+          | Ok ms ->
+              st.mail_status <- Some ms;
+              st.mail_setup_open <- true;
+              render_main_slot ();
+              show_toast "Disconnected Gmail"
+          | Error err -> show_toast ("Disconnect failed: " ^ err))
+    | State.Trigger_mail_sync { full } ->
+        Storage.trigger_mail_sync ~full (function
+          | Ok ms ->
+              dispatch (State.Mail_status_loaded ms);
+              show_toast
+                (if full then "Full Gmail inbox sync started"
+                 else "Syncing Gmail…")
+          | Error err -> show_toast ("Sync failed: " ^ err))
+    | State.Set_inbox_filter f ->
+        st.inbox_filter <- f;
+        st.inbox_visible_limit <- 100;
+        render_main_slot ()
+    | State.Inbox_show_more ->
+        st.inbox_visible_limit <- st.inbox_visible_limit + 100;
+        render_main_slot ()
+    | State.Mail_compose_new ->
+        let d1, inbox_p = Ops.ensure_inbox_page ~now st.doc in
+        let default_from =
+          match st.mail_status with
+          | Some ms -> (
+              match
+                List.find_opt (fun a -> a.Storage.sa_is_default) ms.ms_send_as
+                |> Option.fold ~none:(List.nth_opt ms.ms_send_as 0)
+                     ~some:Option.some
+              with
+              | Some a -> a.sa_email
+              | None -> ms.ms_email)
+          | None -> ""
+        in
+        let draft_meta : Doc.mail_meta =
+          {
+            kind = Doc.Mail_draft;
+            thread_id = "";
+            message_id = "";
+            rfc_message_id = "";
+            subject = "";
+            from_addr = default_from;
+            to_addrs = "";
+            cc_addrs = "";
+            delivered_to = default_from;
+            date_ms = now;
+            unread = false;
+            in_inbox = false;
+            has_html = false;
+            message_count = 1;
+            attachments = [];
+          }
+        in
+        let draft_blk = Ops.make_block ~now ~mail:(Some draft_meta) "" in
+        let d2 = Ops.put_block d1 draft_blk in
+        let d3 =
+          Ops.put_page d2
+            { inbox_p with children = draft_blk.id :: inbox_p.children }
+        in
+        st.doc <- d3;
+        st.main_view <-
+          State.Page_view { page_id = Doc.inbox_page_id; zoom_block_id = None };
+        st.focused <-
+          Some
+            {
+              pane = State.Main_pane;
+              embed_host = None;
+              block_id = draft_blk.id;
+              mode = State.Wysiwyg;
+              caret = `Start;
+            };
+        save_and_render ()
+    | State.Mail_start_reply { thread_block_id; reply_all } -> (
+        match Doc.get_block st.doc thread_block_id with
+        | Some ({ mail = Some tm; _ } as tblk) ->
+            let ensure_re s =
+              let low = String.lowercase_ascii (String.trim s) in
+              if String.length low >= 3 && String.sub low 0 3 = "re:" then s
+              else "Re: " ^ s
+            in
+            let default_from =
+              if String.trim tm.delivered_to <> "" then tm.delivered_to
+              else
+                match st.mail_status with
+                | Some ms -> ms.ms_email
+                | None -> ""
+            in
+            let cc_addrs =
+              if reply_all then tm.cc_addrs else ""
+            in
+            let draft_meta : Doc.mail_meta =
+              {
+                kind = Doc.Mail_draft;
+                thread_id = tm.thread_id;
+                message_id = "";
+                rfc_message_id = tm.rfc_message_id;
+                subject = ensure_re tm.subject;
+                from_addr = default_from;
+                to_addrs = tm.from_addr;
+                cc_addrs;
+                delivered_to = default_from;
+                date_ms = now;
+                unread = false;
+                in_inbox = false;
+                has_html = false;
+                message_count = 1;
+                attachments = [];
+              }
+            in
+            let draft_blk = Ops.make_block ~now ~mail:(Some draft_meta) "" in
+            let d1 = Ops.put_block st.doc draft_blk in
+            let updated_thread =
+              {
+                tblk with
+                children = tblk.children @ [ draft_blk.id ];
+                collapsed = false;
+                mail = Some { tm with unread = false };
+                updated_at = now;
+              }
+            in
+            st.doc <- Ops.put_block d1 updated_thread;
+            st.focused <-
+              Some
+                {
+                  pane = State.Main_pane;
+                  embed_host = None;
+                  block_id = draft_blk.id;
+                  mode = State.Wysiwyg;
+                  caret = `Start;
+                };
+            save_and_render ();
+            render_left_slot ()
+        | _ -> ())
+    | State.Mail_update_draft_meta
+        { block_id; from_addr; to_addrs; cc_addrs; subject } -> (
+        match Doc.get_block st.doc block_id with
+        | Some ({ mail = Some ({ kind = Doc.Mail_draft; _ } as dm); _ } as blk) ->
+            let next_m =
+              { dm with from_addr; to_addrs; cc_addrs; subject }
+            in
+            if next_m <> dm then (
+              st.doc <-
+                Ops.put_block st.doc
+                  { blk with mail = Some next_m; updated_at = now };
+              Storage.save_doc st.doc)
+        | _ -> ())
+    | State.Mail_send_draft block_id -> (
+        (* Cancel any prior pending send first *)
+        (match st.pending_send with
+        | Some (_, tid) ->
+            ignore
+              (Js.Unsafe.meth_call win "clearTimeout" [| tid |]);
+            st.pending_send <- None
+        | None -> ());
+        match Doc.get_block st.doc block_id with
+        | Some { mail = Some ({ kind = Doc.Mail_draft; _ } as dm); _ } ->
+            if String.trim dm.to_addrs = "" then
+              show_toast "Add a recipient (To) before sending"
+            else (
+              let tid =
+                win##setTimeout
+                  (Js.wrap_callback (fun () ->
+                       st.pending_send <- None;
+                       match Doc.get_block st.doc block_id with
+                       | Some
+                           ({ mail = Some ({ kind = Doc.Mail_draft; _ } as cur_dm); _ }
+                           as cur_blk) ->
+                           Storage.send_mail_draft ~draft_block_id:block_id
+                             ~from_addr:cur_dm.from_addr ~to_addrs:cur_dm.to_addrs
+                             ~cc_addrs:cur_dm.cc_addrs ~subject:cur_dm.subject
+                             ~body:cur_blk.content ~thread_id:cur_dm.thread_id
+                             ~in_reply_to:cur_dm.rfc_message_id
+                             ~references:cur_dm.rfc_message_id (function
+                             | Ok msg ->
+                                 show_toast msg;
+                                 dispatch State.Refresh_mail_status
+                             | Error err ->
+                                 render_main_slot ();
+                                 show_toast ~duration_ms:4500.0
+                                   ("Send failed: " ^ err))
+                       | _ -> ()))
+                  (Js.number_of_float 5000.0)
+              in
+              st.pending_send <- Some (block_id, Js.Unsafe.inject tid);
+              render_main_slot ();
+              show_toast ~duration_ms:5100.0
+                (Printf.sprintf "Sending to %s in 5s…" dm.to_addrs))
+        | _ -> ())
+    | State.Mail_cancel_pending_send ->
+        (match st.pending_send with
+        | Some (_, tid) ->
+            ignore (Js.Unsafe.meth_call win "clearTimeout" [| tid |]);
+            st.pending_send <- None;
+            render_main_slot ();
+            show_toast "Send cancelled"
+        | None -> ())
+    | State.Mail_discard_draft block_id ->
+        (match st.pending_send with
+        | Some (bid, tid) when bid = block_id ->
+            ignore (Js.Unsafe.meth_call win "clearTimeout" [| tid |]);
+            st.pending_send <- None
+        | _ -> ());
+        State.push_undo st;
+        let d', _ = Ops.delete_block st.doc block_id ~now in
+        st.doc <- d';
+        st.focused <- None;
+        save_and_render ();
+        show_toast "Draft discarded"
+    | State.Mail_toggle_unread block_id -> (
+        match Doc.get_block st.doc block_id with
+        | Some { mail = Some ({ kind = Doc.Mail_thread; unread; _ }); _ } ->
+            st.doc <- Ops.set_mail_unread ~now st.doc block_id (not unread);
+            save_and_render ();
+            render_left_slot ()
+        | _ -> ())
+    | State.Open_mail_html { message_id; subject; from_addr } ->
+        st.mail_html_modal <- Some (message_id, subject, from_addr);
+        render_modals ()
+    | State.Close_mail_html ->
+        st.mail_html_modal <- None;
+        render_modals ()
 
   and apply_url_deep_link () =
     try
@@ -2889,6 +3171,18 @@ let boot () =
         let block_param = get_param "block" in
         let page_param = get_param "page" in
         let panel_param = get_param "panel" in
+        let mail_param = get_param "mail" in
+        let mail_err_param = get_param "mail_error" in
+        (match mail_param with
+        | Some "connected" ->
+            dispatch State.Open_inbox;
+            show_toast ~duration_ms:4000.0 "Gmail connected! Syncing your inbox…"
+        | _ -> ());
+        (match mail_err_param with
+        | Some e ->
+            dispatch State.Open_inbox;
+            show_toast ~duration_ms:4500.0 ("Gmail OAuth error: " ^ e)
+        | None -> ());
         (match block_param with
         | Some bid -> (
             (* Resolve page by live block lineage first so links survive page renames & moves *)
@@ -2983,7 +3277,11 @@ let boot () =
             let shift = Js.to_bool ev##.shiftKey in
             let alt = Js.to_bool ev##.altKey in
             let in_input = is_any_text_input_focused () in
-            if key = "Escape" && Option.is_some st.lightbox_image then (
+            if key = "Escape" && Option.is_some st.mail_html_modal then (
+              Dom.preventDefault ev;
+              dispatch State.Close_mail_html;
+              Js._false)
+            else if key = "Escape" && Option.is_some st.lightbox_image then (
               Dom.preventDefault ev;
               dispatch State.Close_lightbox;
               Js._false)
@@ -3234,7 +3532,8 @@ let boot () =
             else (
               tick_pomo ();
               check_expired_snoozes ();
-              dispatch State.Refresh_agent_edits);
+              dispatch State.Refresh_agent_edits;
+              dispatch State.Refresh_mail_status);
             Js._true))
        Js._false);
 

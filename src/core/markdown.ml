@@ -520,6 +520,7 @@ let reconcile_page_md ~now (doc : Doc.t) ~(rel_path : string) ~(md : string) :
                     pomo_done = 0;
                     created_at = now;
                     updated_at = now;
+                    mail = None;
                   }
             in
             updated_blocks := StringMap.add blk.id blk !updated_blocks;

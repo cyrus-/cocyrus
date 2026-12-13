@@ -107,6 +107,27 @@ let render_left_rail (st : State.t) dispatch =
            ());
     append nav today_btn;
 
+    let is_inbox_active =
+      match st.main_view with
+      | State.Page_view { page_id; _ } -> page_id = Doc.inbox_page_id
+      | _ -> false
+    in
+    let inbox_unread = Doc.inbox_unread_count ~now_ms:(now_ms ()) st.doc in
+    let inbox_btn =
+      btn
+        ~cls:(Printf.sprintf "rail-item%s" (if is_inbox_active then " is-active" else ""))
+        ~on_click:(fun _ -> dispatch State.Open_inbox)
+        ()
+    in
+    append inbox_btn (svg_icon ~cls:"icon-sm" Icons.mail);
+    append inbox_btn (span ~cls:"rail-item-label" ~txt:"Inbox" ());
+    if inbox_unread > 0 then
+      append inbox_btn
+        (span ~cls:"rail-count-badge is-mail-badge"
+           ~txt:(string_of_int inbox_unread)
+           ());
+    append nav inbox_btn;
+
     let all_active = st.main_view = State.All_pages_view in
     let all_btn =
       btn

@@ -261,7 +261,7 @@ let target_is_interactive (ev : Dom_html.mouseEvent Js.t) =
           Js.Opt.test
             (el##closest
                (Js.string
-                  "button, a, .wiki-link, .inline-tag, .inline-pomo, .inline-img-wrap, .block-ref-badge, .query-embed-hdr")))
+                  "button, a, input, select, .wiki-link, .inline-tag, .inline-pomo, .inline-img-wrap, .block-ref-badge, .query-embed-hdr, .mail-draft-hdr, .mail-msg-hdr")))
 
 let attach_selection_mousedown (st : State.t) dispatch
     (row : Dom_html.divElement Js.t) ~(pane : State.pane_id)
@@ -2177,6 +2177,9 @@ type rendered_tree = {
   archived_roots : Doc.block_id list;
   snoozed_open : bool;
   archived_open : bool;
+  inbox_filter : [ `All | `Unread ];
+  inbox_visible_limit : int;
+  inbox_remaining : int;
 }
 
 let node_dom_index : (string, rendered_node) Hashtbl.t = Hashtbl.create 512
@@ -2432,6 +2435,288 @@ let archived_date_info (blk : Doc.block) : (bool * string * float) option =
 (* Single unified hover-actions builder used identically for BOTH normal rows
    and transcluded rows (at every depth!), guaranteeing consistent button order:
    [✓/+ Today | Archived date]  [Snooze]  [Archive/Restore]  [↗ on depth-0 embed] *)
+let format_mail_short_date (ts : float) : string =
+  if ts <= 0.0 then ""
+  else
+    let d = new%js Js.date_fromTimeValue (Js.number_of_float ts) in
+    let now_d = new%js Js.date_now in
+    let same_day =
+      d##getFullYear = now_d##getFullYear
+      && d##getMonth = now_d##getMonth
+      && d##getDate = now_d##getDate
+    in
+    if same_day then
+      let h24 = d##getHours in
+      let m = d##getMinutes in
+      let ampm = if h24 >= 12 then "PM" else "AM" in
+      let h12 =
+        let r = h24 mod 12 in
+        if r = 0 then 12 else r
+      in
+      Printf.sprintf "%d:%02d %s" h12 m ampm
+    else
+      let months =
+        [| "Jan"; "Feb"; "Mar"; "Apr"; "May"; "Jun"; "Jul"; "Aug"; "Sep"; "Oct"; "Nov"; "Dec" |]
+      in
+      let mon = months.(max 0 (min 11 d##getMonth)) in
+      if d##getFullYear = now_d##getFullYear then
+        Printf.sprintf "%s %d" mon d##getDate
+      else Printf.sprintf "%s %d, %d" mon d##getDate d##getFullYear
+
+let format_mail_full_date (ts : float) : string =
+  if ts <= 0.0 then ""
+  else
+    let d = new%js Js.date_fromTimeValue (Js.number_of_float ts) in
+    let months =
+      [| "Jan"; "Feb"; "Mar"; "Apr"; "May"; "Jun"; "Jul"; "Aug"; "Sep"; "Oct"; "Nov"; "Dec" |]
+    in
+    let mon = months.(max 0 (min 11 d##getMonth)) in
+    let h24 = d##getHours in
+    let m = d##getMinutes in
+    let ampm = if h24 >= 12 then "PM" else "AM" in
+    let h12 =
+      let r = h24 mod 12 in
+      if r = 0 then 12 else r
+    in
+    Printf.sprintf "%s %d, %d %d:%02d %s" mon d##getDate d##getFullYear h12 m ampm
+
+let short_mail_sender (raw : string) : string =
+  let s = String.trim raw in
+  match String.index_opt s '<' with
+  | Some idx when idx > 0 ->
+      let name = String.trim (String.sub s 0 idx) in
+      let n = String.length name in
+      let unq =
+        if n >= 2 && name.[0] = '"' && name.[n - 1] = '"' then
+          String.sub name 1 (n - 2)
+        else name
+      in
+      if String.trim unq <> "" then String.trim unq else s
+  | _ -> s
+
+let format_att_size (bytes : int) : string =
+  if bytes >= 1024 * 1024 then
+    Printf.sprintf "%.1f MB" (float_of_int bytes /. 1048576.0)
+  else if bytes >= 1024 then
+    Printf.sprintf "%d KB" (max 1 (bytes / 1024))
+  else Printf.sprintf "%d B" bytes
+
+let encode_uri_component (s : string) : string =
+  let fn = Js.Unsafe.get Js.Unsafe.global (Js.string "encodeURIComponent") in
+  Js.to_string (Js.Unsafe.fun_call fn [| Js.Unsafe.inject (Js.string s) |])
+
+let render_mail_message_header dispatch (m : Doc.mail_meta) =
+  let hdr = div ~cls:"mail-msg-hdr" () in
+  let left = div ~cls:"mail-msg-meta" () in
+  let from_el =
+    span ~cls:"mail-msg-from" ~txt:(short_mail_sender m.from_addr) ()
+  in
+  if m.from_addr <> "" then from_el##.title := Js.string m.from_addr;
+  append left from_el;
+  if m.to_addrs <> "" then (
+    let to_el =
+      span ~cls:"mail-msg-to" ~txt:(" → " ^ short_mail_sender m.to_addrs) ()
+    in
+    to_el##.title := Js.string ("To: " ^ m.to_addrs ^ (if m.cc_addrs <> "" then "\nCc: " ^ m.cc_addrs else ""));
+    append left to_el);
+  let dt = format_mail_full_date m.date_ms in
+  if dt <> "" then append left (span ~cls:"mail-msg-date" ~txt:dt ());
+  append hdr left;
+
+  let right = div ~cls:"mail-msg-actions" () in
+  if m.has_html && m.message_id <> "" then (
+    let html_b =
+      btn ~cls:"mail-msg-btn" ~txt:"Original HTML"
+        ~title:"View original formatted HTML email in a safe sandbox"
+        ~on_click:(fun ev ->
+          Dom_html.stopPropagation ev;
+          dispatch
+            (State.Open_mail_html
+               {
+                 message_id = m.message_id;
+                 subject = m.subject;
+                 from_addr = m.from_addr;
+               }))
+        ()
+    in
+    append right html_b);
+  append hdr right;
+
+  if m.attachments <> [] then (
+    let atts = div ~cls:"mail-msg-atts" () in
+    List.iter
+      (fun (a : Doc.mail_attachment) ->
+        let link = Dom_html.createA doc in
+        set_classes link "mail-att-chip";
+        let url =
+          Printf.sprintf "api/mail/message/%s/attachment/%s?filename=%s&mime=%s"
+            (encode_uri_component m.message_id)
+            (encode_uri_component a.att_id)
+            (encode_uri_component a.filename)
+            (encode_uri_component a.mime_type)
+        in
+        link##.href := Js.string url;
+        set_attr link "download" a.filename;
+        link##.onclick :=
+          Dom_html.handler (fun ev ->
+              Dom_html.stopPropagation ev;
+              Js._true);
+        append link (svg_icon ~cls:"icon-xxs" Icons.paperclip);
+        append link
+          (span
+             ~txt:(Printf.sprintf "%s (%s)" a.filename (format_att_size a.size))
+             ());
+        append atts link)
+      m.attachments;
+    let wrap = div ~cls:"mail-msg-hdr-wrap" () in
+    append_all wrap [ hdr; atts ];
+    wrap)
+  else hdr
+
+let render_mail_draft_header (st : State.t) dispatch (blk : Doc.block)
+    (m : Doc.mail_meta) =
+  let card = div ~cls:"mail-draft-hdr" () in
+  let stop_ev ev = Dom_html.stopPropagation ev in
+  card##.onmousedown := Dom_html.handler (fun ev -> stop_ev ev; Js._true);
+  card##.onclick := Dom_html.handler (fun ev -> stop_ev ev; Js._true);
+
+  let from_ref = ref m.from_addr in
+  let to_ref = ref m.to_addrs in
+  let cc_ref = ref m.cc_addrs in
+  let subj_ref = ref m.subject in
+
+  let commit_meta () =
+    dispatch
+      (State.Mail_update_draft_meta
+         {
+           block_id = blk.id;
+           from_addr = !from_ref;
+           to_addrs = !to_ref;
+           cc_addrs = !cc_ref;
+           subject = !subj_ref;
+         })
+  in
+
+  let top = div ~cls:"mail-draft-topbar" () in
+  append top
+    (span ~cls:"mail-draft-badge"
+       ~txt:(if m.thread_id <> "" then "Reply Draft" else "New Email Draft")
+       ());
+  let btns = div ~cls:"mail-draft-btns" () in
+  let is_sending =
+    match st.pending_send with Some (bid, _) -> bid = blk.id | None -> false
+  in
+  let send_b =
+    btn
+      ~cls:
+        (Printf.sprintf "mail-draft-send-btn%s"
+           (if is_sending then " is-sending" else ""))
+      ~title:"Send email (5-second Undo Send window)"
+      ~on_click:(fun ev ->
+        Dom_html.stopPropagation ev;
+        commit_meta ();
+        dispatch (State.Mail_send_draft blk.id))
+      ()
+  in
+  append send_b (svg_icon ~cls:"icon-xs" Icons.send);
+  append send_b (span ~txt:(if is_sending then "Sending…" else "Send") ());
+  let disc_b =
+    btn ~cls:"mail-draft-discard-btn" ~txt:"Discard"
+      ~title:"Discard this draft"
+      ~on_click:(fun ev ->
+        Dom_html.stopPropagation ev;
+        dispatch (State.Mail_discard_draft blk.id))
+      ()
+  in
+  append_all btns [ send_b; disc_b ];
+  append top btns;
+  append card top;
+
+  let fields = div ~cls:"mail-draft-fields" () in
+  (* From (Send-As selector) *)
+  let aliases =
+    match st.mail_status with
+    | Some ms when ms.ms_send_as <> [] -> ms.ms_send_as
+    | Some ms when ms.ms_email <> "" ->
+        [
+          {
+            Storage.sa_email = ms.ms_email;
+            sa_display_name = "";
+            sa_is_default = true;
+            sa_is_primary = true;
+          };
+        ]
+    | _ -> []
+  in
+  if aliases <> [] then (
+    let row_f = div ~cls:"mail-draft-row" () in
+    append row_f (span ~cls:"mail-draft-lbl" ~txt:"From" ());
+    let sel = Dom_html.createSelect doc in
+    set_classes sel "mail-draft-select";
+    let matched = ref false in
+    List.iter
+      (fun (a : Storage.mail_send_as) ->
+        let opt = Dom_html.createOption doc in
+        opt##.value := Js.string a.sa_email;
+        let lbl =
+          if a.sa_display_name <> "" then
+            Printf.sprintf "%s <%s>" a.sa_display_name a.sa_email
+          else a.sa_email
+        in
+        opt##.textContent := Js.some (Js.string lbl);
+        if
+          String.lowercase_ascii (String.trim a.sa_email)
+          = String.lowercase_ascii (String.trim !from_ref)
+        then (
+          opt##.selected := Js._true;
+          matched := true);
+        append sel opt)
+      aliases;
+    if (not !matched) && !from_ref = "" then (
+      match
+        List.find_opt (fun a -> a.Storage.sa_is_default) aliases
+        |> Option.fold ~none:(List.nth_opt aliases 0) ~some:Option.some
+      with
+      | Some a ->
+          from_ref := a.sa_email;
+          sel##.value := Js.string a.sa_email
+      | None -> ());
+    sel##.onchange :=
+      Dom_html.handler (fun _ ->
+          from_ref := Js.to_string sel##.value;
+          commit_meta ();
+          Js._true);
+    append row_f sel;
+    append fields row_f);
+
+  let mk_input_row lbl placeholder init_val setter =
+    let r = div ~cls:"mail-draft-row" () in
+    append r (span ~cls:"mail-draft-lbl" ~txt:lbl ());
+    let inp = Dom_html.createInput ~_type:(Js.string "text") doc in
+    set_classes inp "mail-draft-input";
+    inp##.value := Js.string init_val;
+    set_attr inp "placeholder" placeholder;
+    inp##.oninput :=
+      Dom_html.handler (fun _ ->
+          setter (Js.to_string inp##.value);
+          Js._true);
+    inp##.onblur :=
+      Dom_html.handler (fun _ ->
+          commit_meta ();
+          Js._true);
+    inp##.onkeydown :=
+      Dom_html.handler (fun ev ->
+          Dom_html.stopPropagation ev;
+          Js._true);
+    append r inp;
+    append fields r
+  in
+  mk_input_row "To" "recipient@example.com" !to_ref (fun v -> to_ref := v);
+  mk_input_row "Cc" "optional cc" !cc_ref (fun v -> cc_ref := v);
+  mk_input_row "Subj" "Subject" !subj_ref (fun v -> subj_ref := v);
+  append card fields;
+  card
+
 let populate_row_actions (st : State.t) dispatch (opts : pane_opts)
     ~(ctx : row_context) ~depth (blk : Doc.block)
     (tray : Dom_html.divElement Js.t) =
@@ -2505,7 +2790,56 @@ let populate_row_actions (st : State.t) dispatch (opts : pane_opts)
       append snz_btn (svg_icon ~cls:"icon-xs" Icons.snooze);
       append tray snz_btn);
 
-    let recur_opt =
+    (* Mail thread quick actions (Reply, Reply All, Mark Read/Unread, Open in Gmail) *)
+  (match blk.mail with
+  | Some ({ kind = Doc.Mail_thread; _ } as tm) ->
+      let rep_b =
+        btn ~cls:"block-action-icon" ~title:"Reply"
+          ~on_click:(fun ev ->
+            Dom_html.stopPropagation ev;
+            dispatch
+              (State.Mail_start_reply { thread_block_id = blk.id; reply_all = false }))
+          ()
+      in
+      append rep_b (svg_icon ~cls:"icon-xs" Icons.reply);
+      append tray rep_b;
+      if tm.cc_addrs <> "" || String.contains tm.to_addrs ',' then (
+        let rep_all_b =
+          btn ~cls:"block-action-pill" ~txt:"All" ~title:"Reply All"
+            ~on_click:(fun ev ->
+              Dom_html.stopPropagation ev;
+              dispatch
+                (State.Mail_start_reply { thread_block_id = blk.id; reply_all = true }))
+            ()
+        in
+        append tray rep_all_b);
+      let unread_b =
+        btn ~cls:"block-action-pill"
+          ~txt:(if tm.unread then "Read" else "Unread")
+          ~title:(if tm.unread then "Mark as read" else "Mark as unread")
+          ~on_click:(fun ev ->
+            Dom_html.stopPropagation ev;
+            dispatch (State.Mail_toggle_unread blk.id))
+          ()
+      in
+      append tray unread_b;
+      if tm.thread_id <> "" then (
+        let ext = Dom_html.createA doc in
+        set_classes ext "block-action-icon";
+        ext##.href :=
+          Js.string ("https://mail.google.com/mail/u/0/#all/" ^ tm.thread_id);
+        set_attr ext "target" "_blank";
+        set_attr ext "rel" "noopener noreferrer";
+        ext##.title := Js.string "Open thread in Gmail";
+        ext##.onclick :=
+          Dom_html.handler (fun ev ->
+              Dom_html.stopPropagation ev;
+              Js._true);
+        append ext (svg_icon ~cls:"icon-xs" Icons.external_link);
+        append tray ext)
+  | _ -> ());
+
+  let recur_opt =
       if blk.archived then None else Syntax.parse_recurrence blk.content
     in
     let arch_cls, arch_title, arch_icon =
@@ -2647,10 +2981,19 @@ let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context
     && is_block_selected st ~pane:opts.pane ~embed_host blk.id
   in
   let meta = Syntax.parse_block_meta blk.content in
+  let mail_cls =
+    match blk.mail with
+    | Some { kind = Doc.Mail_thread; unread = true; _ } ->
+        " is-mail-thread is-mail-unread"
+    | Some { kind = Doc.Mail_thread; _ } -> " is-mail-thread"
+    | Some { kind = Doc.Mail_message; _ } -> " is-mail-message"
+    | Some { kind = Doc.Mail_draft; _ } -> " is-mail-draft"
+    | None -> ""
+  in
   (match ctx with
   | Normal_row ->
       set_classes node_el
-        (Printf.sprintf "block-node%s%s%s%s%s%s%s%s%s"
+        (Printf.sprintf "block-node%s%s%s%s%s%s%s%s%s%s"
            (if is_editing then " is-editing" else "")
            (if is_raw_editing then " is-raw-editing" else "")
            (if is_pomo_active then " is-pomo-active" else "")
@@ -2659,7 +3002,8 @@ let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context
            (if is_toc then " is-toc-node" else "")
            (if is_sel then " is-selected" else "")
            (if blk.archived then " is-archived" else "")
-           (if is_snz then " is-snoozed" else ""));
+           (if is_snz then " is-snoozed" else "")
+           mail_cls);
       set_attr node_el "data-block-id" blk.id;
       set_attr node_el "data-node-pane" (pane_attr opts.pane);
       set_attr node_el "data-node-depth" (string_of_int depth)
@@ -2759,6 +3103,12 @@ let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context
   attach_drag_and_drop st dispatch node_el row drag_handle blk;
 
   let body_wrap = div ~cls:"block-body" () in
+  (match blk.mail with
+  | Some ({ kind = Doc.Mail_message; _ } as mm) ->
+      append body_wrap (render_mail_message_header dispatch mm)
+  | Some ({ kind = Doc.Mail_draft; _ } as dm) ->
+      append body_wrap (render_mail_draft_header st dispatch blk dm)
+  | _ -> ());
   let show_snz_pill = snoozed_count > 0 && not is_widget in
   let show_arch_pill = archived_count > 0 && not is_widget in
   let make_snooze_until_badge () =
@@ -2876,6 +3226,24 @@ let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context
                 | None -> append display el)
             | None -> append display el
           in
+          (match blk.mail with
+          | Some ({ kind = Doc.Mail_thread; _ } as tm) ->
+              if tm.message_count > 1 then
+                append_inline_chip
+                  (span ~cls:"mail-count-pill"
+                     ~txt:(string_of_int tm.message_count)
+                     ());
+              if tm.attachments <> [] then (
+                let att_i = span ~cls:"mail-att-ind" () in
+                att_i##.title :=
+                  Js.string
+                    (Printf.sprintf "%d attachment(s)" (List.length tm.attachments));
+                append att_i (svg_icon ~cls:"icon-xxs" Icons.paperclip);
+                append_inline_chip att_i);
+              let dt = format_mail_short_date tm.date_ms in
+              if dt <> "" then
+                append_inline_chip (span ~cls:"mail-date-pill" ~txt:dt ())
+          | _ -> ());
           (match make_streak_badge () with
           | Some badge -> append_inline_chip badge
           | None -> ());
@@ -3577,6 +3945,37 @@ let reconcile_pane (st : State.t) dispatch (opts : pane_opts)
         let active_roots, snoozed_roots, archived_roots =
           Doc.partition_children ~now_ms:now st.doc root_ids
         in
+        let is_inbox_root =
+          opts.page_id = Doc.inbox_page_id && opts.zoom_block_id = None
+        in
+        let filtered_active =
+          if is_inbox_root && st.inbox_filter = `Unread then
+            List.filter
+              (fun bid ->
+                match Doc.get_block st.doc bid with
+                | Some { mail = Some { kind = Doc.Mail_draft; _ }; _ } -> true
+                | Some { mail = Some { kind = Doc.Mail_thread; unread = true; _ }; _ } ->
+                    true
+                | _ -> false)
+              active_roots
+          else active_roots
+        in
+        let take_n n xs =
+          let rec go k acc = function
+            | [] -> List.rev acc
+            | _ when k <= 0 -> List.rev acc
+            | x :: r -> go (k - 1) (x :: acc) r
+          in
+          go n [] xs
+        in
+        let visible_active, inbox_remaining =
+          if is_inbox_root then
+            let total = List.length filtered_active in
+            if total > st.inbox_visible_limit then
+              (take_n st.inbox_visible_limit filtered_active, total - st.inbox_visible_limit)
+            else (filtered_active, 0)
+          else (filtered_active, 0)
+        in
         let drawer_key =
           match opts.zoom_block_id with
           | Some zid -> zid
@@ -3593,6 +3992,10 @@ let reconcile_pane (st : State.t) dispatch (opts : pane_opts)
           || prev.archived_roots <> archived_roots
           || prev.snoozed_open <> snoozed_open
           || prev.archived_open <> archived_open
+          || (is_inbox_root
+             && (prev.inbox_filter <> st.inbox_filter
+                || prev.inbox_visible_limit <> st.inbox_visible_limit
+                || prev.inbox_remaining <> inbox_remaining))
         then false
         else (
           let tail_anchor =
@@ -3613,7 +4016,7 @@ let reconcile_pane (st : State.t) dispatch (opts : pane_opts)
             !found
           in
           reconcile_block_list st dispatch opts ~now ~preserve_active_editor
-            ~parent_el:prev.container ~tail_anchor ~depth:0 active_roots;
+            ~parent_el:prev.container ~tail_anchor ~depth:0 visible_active;
           if snoozed_open then
             List.iter
               (fun bid ->
@@ -3642,6 +4045,37 @@ let render_tree (st : State.t) dispatch (opts : pane_opts) root_ids =
   let active_roots, snoozed_roots, archived_roots =
     Doc.partition_children ~now_ms:(now_ms ()) st.doc root_ids
   in
+  let is_inbox_root =
+    opts.page_id = Doc.inbox_page_id && opts.zoom_block_id = None
+  in
+  let filtered_active =
+    if is_inbox_root && st.inbox_filter = `Unread then
+      List.filter
+        (fun bid ->
+          match Doc.get_block st.doc bid with
+          | Some { mail = Some { kind = Doc.Mail_draft; _ }; _ } -> true
+          | Some { mail = Some { kind = Doc.Mail_thread; unread = true; _ }; _ } ->
+              true
+          | _ -> false)
+        active_roots
+    else active_roots
+  in
+  let take_n n xs =
+    let rec go k acc = function
+      | [] -> List.rev acc
+      | _ when k <= 0 -> List.rev acc
+      | x :: r -> go (k - 1) (x :: acc) r
+    in
+    go n [] xs
+  in
+  let visible_active, inbox_remaining =
+    if is_inbox_root then
+      let total = List.length filtered_active in
+      if total > st.inbox_visible_limit then
+        (take_n st.inbox_visible_limit filtered_active, total - st.inbox_visible_limit)
+      else (filtered_active, 0)
+    else (filtered_active, 0)
+  in
   let drawer_key =
     match opts.zoom_block_id with
     | Some zid -> zid
@@ -3658,6 +4092,9 @@ let render_tree (st : State.t) dispatch (opts : pane_opts) root_ids =
         snoozed_roots <> [] && Doc.StringSet.mem drawer_key st.expanded_snoozed;
       archived_open =
         archived_roots <> [] && Doc.StringSet.mem drawer_key st.expanded_archives;
+      inbox_filter = st.inbox_filter;
+      inbox_visible_limit = st.inbox_visible_limit;
+      inbox_remaining;
     };
   List.iter
     (fun bid ->
@@ -3665,7 +4102,17 @@ let render_tree (st : State.t) dispatch (opts : pane_opts) root_ids =
       | None -> ()
       | Some blk ->
           append container (render_block_node st dispatch opts ~depth:0 blk))
-    active_roots;
+    visible_active;
+  if is_inbox_root && inbox_remaining > 0 then (
+    let more_wrap = div ~cls:"mail-show-more-wrap" () in
+    let more_b =
+      btn ~cls:"subtle-action-btn mail-show-more-btn"
+        ~txt:(Printf.sprintf "Show 100 more (%d remaining)" inbox_remaining)
+        ~on_click:(fun _ -> dispatch State.Inbox_show_more)
+        ()
+    in
+    append more_wrap more_b;
+    append container more_wrap);
   if snoozed_roots <> [] || archived_roots <> [] then (
     let drawer_key =
       match opts.zoom_block_id with

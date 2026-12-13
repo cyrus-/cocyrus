@@ -151,6 +151,12 @@ type t = {
   mutable sync_status : Storage.sync_mode;
   mutable expanded_archives : Doc.StringSet.t;
   mutable expanded_snoozed : Doc.StringSet.t;
+  mutable mail_status : Storage.mail_status option;
+  mutable mail_setup_open : bool;
+  mutable mail_html_modal : (string * string * string) option;
+  mutable inbox_filter : [ `All | `Unread ];
+  mutable inbox_visible_limit : int;
+  mutable pending_send : (Doc.block_id * Js_of_ocaml.Js.Unsafe.any) option;
   pomo : pomo_runtime;
 }
 
@@ -373,6 +379,31 @@ type action =
   | Smart_add_commit
   | Smart_add_commit_done of (Storage.smart_add_commit_result, string) result
   | Jump_to_heading of { pane : pane_id; block_id : Doc.block_id }
+  | Open_inbox
+  | Refresh_mail_status
+  | Mail_status_loaded of Storage.mail_status
+  | Toggle_mail_setup
+  | Save_mail_config of { client_id : string; client_secret : string }
+  | Start_mail_oauth
+  | Disconnect_mail of { clear_credentials : bool }
+  | Trigger_mail_sync of { full : bool }
+  | Set_inbox_filter of [ `All | `Unread ]
+  | Inbox_show_more
+  | Mail_compose_new
+  | Mail_start_reply of { thread_block_id : Doc.block_id; reply_all : bool }
+  | Mail_update_draft_meta of {
+      block_id : Doc.block_id;
+      from_addr : string;
+      to_addrs : string;
+      cc_addrs : string;
+      subject : string;
+    }
+  | Mail_send_draft of Doc.block_id
+  | Mail_cancel_pending_send
+  | Mail_discard_draft of Doc.block_id
+  | Mail_toggle_unread of Doc.block_id
+  | Open_mail_html of { message_id : string; subject : string; from_addr : string }
+  | Close_mail_html
   | Append_image_to_block of { block_id : Doc.block_id; alt : string; url : string }
   | Show_toast of string
 
@@ -473,6 +504,12 @@ let init ?(loading = false) ~(doc : Doc.t) ~prefs ~today () =
       (if loading then Storage.Prod_connecting else Storage.Dev_local);
     expanded_archives = Doc.StringSet.empty;
     expanded_snoozed = Doc.StringSet.empty;
+    mail_status = None;
+    mail_setup_open = false;
+    mail_html_modal = None;
+    inbox_filter = `All;
+    inbox_visible_limit = 100;
+    pending_send = None;
     pomo;
   }
 

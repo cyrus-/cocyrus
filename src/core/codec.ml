@@ -13,24 +13,68 @@ let page_kind_of_json = function
   | `String "template" -> Template
   | _ -> Normal
 
-let json_of_block (b : block) : Yojson.Safe.t =
+let json_of_mail_kind = function
+  | Mail_thread -> `String "thread"
+  | Mail_message -> `String "message"
+  | Mail_draft -> `String "draft"
+
+let mail_kind_of_string = function
+  | "thread" -> Some Mail_thread
+  | "message" -> Some Mail_message
+  | "draft" -> Some Mail_draft
+  | _ -> None
+
+let json_of_mail_attachment (a : mail_attachment) : Yojson.Safe.t =
   `Assoc
     [
-      ("id", `String b.id);
-      ("content", `String b.content);
-      ("children", `List (List.map (fun s -> `String s) b.children));
-      ("collapsed", `Bool b.collapsed);
-      ("archived", `Bool b.archived);
-      ( "archived_at",
-        match b.archived_at with Some ts -> `Float ts | None -> `Null );
-      ( "completed_at",
-        match b.completed_at with Some ts -> `Float ts | None -> `Null );
-      ( "snoozed_until",
-        match b.snoozed_until with Some ts -> `Float ts | None -> `Null );
-      ("pomo_done", `Int b.pomo_done);
-      ("created_at", `Float b.created_at);
-      ("updated_at", `Float b.updated_at);
+      ("att_id", `String a.att_id);
+      ("filename", `String a.filename);
+      ("mime_type", `String a.mime_type);
+      ("size", `Int a.size);
     ]
+
+let json_of_mail_meta (m : mail_meta) : Yojson.Safe.t =
+  `Assoc
+    [
+      ("kind", json_of_mail_kind m.kind);
+      ("thread_id", `String m.thread_id);
+      ("message_id", `String m.message_id);
+      ("rfc_message_id", `String m.rfc_message_id);
+      ("subject", `String m.subject);
+      ("from_addr", `String m.from_addr);
+      ("to_addrs", `String m.to_addrs);
+      ("cc_addrs", `String m.cc_addrs);
+      ("delivered_to", `String m.delivered_to);
+      ("date_ms", `Float m.date_ms);
+      ("unread", `Bool m.unread);
+      ("in_inbox", `Bool m.in_inbox);
+      ("has_html", `Bool m.has_html);
+      ("message_count", `Int m.message_count);
+      ("attachments", `List (List.map json_of_mail_attachment m.attachments));
+    ]
+
+let json_of_block (b : block) : Yojson.Safe.t =
+  `Assoc
+    ([
+       ("id", `String b.id);
+       ("content", `String b.content);
+       ("children", `List (List.map (fun s -> `String s) b.children));
+       ("collapsed", `Bool b.collapsed);
+       ("archived", `Bool b.archived);
+       ( "archived_at",
+         match b.archived_at with Some ts -> `Float ts | None -> `Null );
+       ( "completed_at",
+         match b.completed_at with Some ts -> `Float ts | None -> `Null );
+       ( "snoozed_until",
+         match b.snoozed_until with Some ts -> `Float ts | None -> `Null );
+       ("pomo_done", `Int b.pomo_done);
+       ("created_at", `Float b.created_at);
+       ("updated_at", `Float b.updated_at);
+     ]
+    @
+    match b.mail with
+    | Some m -> [ ("mail", json_of_mail_meta m) ]
+    | None -> [])
 
 let string_field obj key default =
   match List.assoc_opt key obj with Some (`String s) -> s | _ -> default
@@ -70,11 +114,61 @@ let float_opt_field obj key =
       | _ -> None)
   | None -> None
 
+let mail_attachment_of_json = function
+  | `Assoc fs ->
+      let att_id = string_field fs "att_id" "" in
+      let filename = string_field fs "filename" "attachment" in
+      if att_id = "" then None
+      else
+        Some
+          {
+            att_id;
+            filename;
+            mime_type = string_field fs "mime_type" "application/octet-stream";
+            size = int_field fs "size" 0;
+          }
+  | _ -> None
+
+let mail_meta_of_json = function
+  | `Assoc fs -> (
+      match mail_kind_of_string (string_field fs "kind" "") with
+      | None -> None
+      | Some kind ->
+          let attachments =
+            match List.assoc_opt "attachments" fs with
+            | Some (`List xs) -> List.filter_map mail_attachment_of_json xs
+            | _ -> []
+          in
+          Some
+            {
+              kind;
+              thread_id = string_field fs "thread_id" "";
+              message_id = string_field fs "message_id" "";
+              rfc_message_id = string_field fs "rfc_message_id" "";
+              subject = string_field fs "subject" "";
+              from_addr = string_field fs "from_addr" "";
+              to_addrs = string_field fs "to_addrs" "";
+              cc_addrs = string_field fs "cc_addrs" "";
+              delivered_to = string_field fs "delivered_to" "";
+              date_ms = float_field fs "date_ms" 0.0;
+              unread = bool_field fs "unread" false;
+              in_inbox = bool_field fs "in_inbox" false;
+              has_html = bool_field fs "has_html" false;
+              message_count = int_field fs "message_count" 1;
+              attachments;
+            })
+  | _ -> None
+
 let block_of_json = function
   | `Assoc fields ->
       let id = string_field fields "id" "" in
       if id = "" then None
       else
+        let mail =
+          match List.assoc_opt "mail" fields with
+          | Some j -> mail_meta_of_json j
+          | None -> None
+        in
         Some
           {
             id;
@@ -88,6 +182,7 @@ let block_of_json = function
             pomo_done = int_field fields "pomo_done" 0;
             created_at = float_field fields "created_at" 0.0;
             updated_at = float_field fields "updated_at" 0.0;
+            mail;
           }
   | _ -> None
 

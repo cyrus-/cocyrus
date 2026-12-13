@@ -17,6 +17,36 @@ type page_kind =
   | Normal
   | Template
 
+type mail_kind =
+  | Mail_thread
+  | Mail_message
+  | Mail_draft
+
+type mail_attachment = {
+  att_id : string;
+  filename : string;
+  mime_type : string;
+  size : int;
+}
+
+type mail_meta = {
+  kind : mail_kind;
+  thread_id : string;
+  message_id : string;
+  rfc_message_id : string;
+  subject : string;
+  from_addr : string;
+  to_addrs : string;
+  cc_addrs : string;
+  delivered_to : string;
+  date_ms : float;
+  unread : bool;
+  in_inbox : bool;
+  has_html : bool;
+  message_count : int;
+  attachments : mail_attachment list;
+}
+
 type block = {
   id : block_id;
   content : string;
@@ -29,6 +59,7 @@ type block = {
   pomo_done : int;
   created_at : float;
   updated_at : float;
+  mail : mail_meta option;
 }
 
 type page = {
@@ -80,6 +111,11 @@ type t = {
 
 let default_daily_template_title = "Daily Template"
 let default_backlog_title = "Long-Term Todos"
+let inbox_page_title = "Inbox"
+let inbox_page_id = Id.page_id_of_title inbox_page_title
+
+let mail_thread_block_id (thread_id : string) : block_id = "mt_" ^ thread_id
+let mail_message_block_id (msg_id : string) : block_id = "mm_" ^ msg_id
 
 let default_settings =
   {
@@ -469,6 +505,24 @@ let is_block_snoozed ~now_ms (b : block) =
 
 let is_block_hidden ~now_ms (b : block) =
   b.archived || is_block_snoozed ~now_ms b
+
+let inbox_counts ~now_ms doc =
+  match get_page doc inbox_page_id with
+  | None -> (0, 0)
+  | Some p ->
+      List.fold_left
+        (fun (active, unread) bid ->
+          match get_block doc bid with
+          | Some b when not (is_block_hidden ~now_ms b) -> (
+              match b.mail with
+              | Some { kind = Mail_thread; unread = true; _ } ->
+                  (active + 1, unread + 1)
+              | Some { kind = Mail_thread; _ } -> (active + 1, unread)
+              | _ -> (active, unread))
+          | _ -> (active, unread))
+        (0, 0) p.children
+
+let inbox_unread_count ~now_ms doc = snd (inbox_counts ~now_ms doc)
 
 let partition_children ~now_ms doc child_ids =
   let active, snoozed, archived =

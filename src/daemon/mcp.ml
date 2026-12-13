@@ -670,6 +670,11 @@ let render_slice_outline ~now (doc : Doc.t) (slice : trav_node list) : string =
       let flags = ref [] in
       if blk.archived then flags := "archived" :: !flags;
       if Doc.is_block_snoozed ~now_ms:now blk then flags := "snoozed" :: !flags;
+      (match blk.mail with
+      | Some { kind = Doc.Mail_thread; unread = true; _ } ->
+          flags := "unread" :: !flags
+      | Some { kind = Doc.Mail_draft; _ } -> flags := "draft" :: !flags
+      | _ -> ());
       if blk.pomo_done > 0 then
         flags := Printf.sprintf "pomo_done:%d" blk.pomo_done :: !flags;
       if !flags <> [] then (
@@ -704,25 +709,29 @@ let render_slice_flat ~now (doc : Doc.t) (slice : trav_node list) :
                 n.t_visible_child_ids
          in
          `Assoc
-           [
-             ("block_id", `String blk.id);
-             ( "parent_id",
-               match n.t_parent_id with Some p -> `String p | None -> `Null );
-             ("position", `Int n.t_position);
-             ("depth", `Int n.t_depth);
-             ("content", `String blk.content);
-             ( "todo_status",
-               match todo_status_of_content blk.content with
-               | Some s -> `String s
-               | None -> `Null );
-             ("archived", `Bool blk.archived);
-             ("snoozed", `Bool (Doc.is_block_snoozed ~now_ms:now blk));
-             ("pomo_done", `Int blk.pomo_done);
-             ("revision", `String (block_revision doc blk));
-             ("child_count", `Int child_count);
-             ("children_omitted", `Bool n.t_depth_omitted);
-             ("children_truncated", `Bool children_truncated);
-           ])
+           ([
+              ("block_id", `String blk.id);
+              ( "parent_id",
+                match n.t_parent_id with Some p -> `String p | None -> `Null );
+              ("position", `Int n.t_position);
+              ("depth", `Int n.t_depth);
+              ("content", `String blk.content);
+              ( "todo_status",
+                match todo_status_of_content blk.content with
+                | Some s -> `String s
+                | None -> `Null );
+              ("archived", `Bool blk.archived);
+              ("snoozed", `Bool (Doc.is_block_snoozed ~now_ms:now blk));
+              ("pomo_done", `Int blk.pomo_done);
+              ("revision", `String (block_revision doc blk));
+              ("child_count", `Int child_count);
+              ("children_omitted", `Bool n.t_depth_omitted);
+              ("children_truncated", `Bool children_truncated);
+            ]
+           @
+           match blk.mail with
+           | Some m -> [ ("mail", Codec.json_of_mail_meta m) ]
+           | None -> []))
        slice)
 
 let render_slice_tree ~now (doc : Doc.t) (slice : trav_node list) :
@@ -752,26 +761,30 @@ let render_slice_tree ~now (doc : Doc.t) (slice : trav_node list) :
            n.t_visible_child_ids
     in
     `Assoc
-      [
-        ("block_id", `String blk.id);
-        ( "parent_id",
-          match n.t_parent_id with Some p -> `String p | None -> `Null );
-        ("position", `Int n.t_position);
-        ("depth", `Int n.t_depth);
-        ("content", `String blk.content);
-        ( "todo_status",
-          match todo_status_of_content blk.content with
-          | Some s -> `String s
-          | None -> `Null );
-        ("archived", `Bool blk.archived);
-        ("snoozed", `Bool (Doc.is_block_snoozed ~now_ms:now blk));
-        ("pomo_done", `Int blk.pomo_done);
-        ("revision", `String (block_revision doc blk));
-        ("child_count", `Int child_count);
-        ("children_omitted", `Bool n.t_depth_omitted);
-        ("children_truncated", `Bool children_truncated);
-        ("children", `List (List.map build_node kids));
-      ]
+      ([
+         ("block_id", `String blk.id);
+         ( "parent_id",
+           match n.t_parent_id with Some p -> `String p | None -> `Null );
+         ("position", `Int n.t_position);
+         ("depth", `Int n.t_depth);
+         ("content", `String blk.content);
+         ( "todo_status",
+           match todo_status_of_content blk.content with
+           | Some s -> `String s
+           | None -> `Null );
+         ("archived", `Bool blk.archived);
+         ("snoozed", `Bool (Doc.is_block_snoozed ~now_ms:now blk));
+         ("pomo_done", `Int blk.pomo_done);
+         ("revision", `String (block_revision doc blk));
+         ("child_count", `Int child_count);
+         ("children_omitted", `Bool n.t_depth_omitted);
+         ("children_truncated", `Bool children_truncated);
+         ("children", `List (List.map build_node kids));
+       ]
+      @
+      match blk.mail with
+      | Some m -> [ ("mail", Codec.json_of_mail_meta m) ]
+      | None -> [])
   in
   `List (List.map build_node (List.rev !roots))
 
@@ -1256,6 +1269,32 @@ let tools_list_json : Yojson.Safe.t =
             ("max_depth", prop_int "Max nesting depth (default: 12).");
           ]
         ();
+      tool_def ~name:"create_email_draft"
+        ~description:
+          "Create an email draft block in Inbox (or as a reply draft under an existing Gmail thread block) for the user to review and manually click Send. Never sends email directly."
+        ~properties:
+          [
+            ( "thread_block_id",
+              prop_str
+                "Optional Mail_thread block_id to reply under (auto-populates To, Subject, From Send-As alias, and threading headers)."
+            );
+            ( "reply_all",
+              prop_bool
+                "When replying to thread_block_id, include Cc/other recipients (default: false)."
+            );
+            ("to", prop_str "Recipient email address(es). Required for new emails; overrides auto-filled To on replies.");
+            ("cc", prop_str "Optional Cc address(es).");
+            ("from", prop_str "Optional Send-As From email address (defaults to thread's delivered_to alias).");
+            ("subject", prop_str "Email subject (auto-prefixed with 'Re: ' on replies if omitted).");
+            ("body", prop_str "Draft email body text.");
+            ( "idempotency_key",
+              prop_str "Optional idempotency key (24h persistent retention)." );
+            ( "reason",
+              prop_str
+                "Short human-readable explanation shown in the user's Recent AI Edits panel."
+            );
+          ]
+        ~required:[ "body" ] ();
     ]
 
 (* ---------- Tool execution ---------- *)
@@ -3494,6 +3533,154 @@ and call_tool_inner ~(tm : timing) ?public_origin (ctx : ctx) ~(name : string)
                          ?block_id:(if primary_bid <> "" then Some primary_bid else None)
                          ?root_ids:(if root_ids <> [] then Some root_ids else None)
                          ())))))
+  | "create_email_draft" -> (
+      let body_txt = get_str args "body" "" in
+      let thread_bid_opt =
+        match get_str_opt args "thread_block_id" with
+        | Some s when String.trim s <> "" -> Some (String.trim s)
+        | _ -> None
+      in
+      let reply_all = Option.value (get_bool_opt args "reply_all") ~default:false in
+      let to_override = String.trim (get_str args "to" "") in
+      let cc_override = String.trim (get_str args "cc" "") in
+      let from_override = String.trim (get_str args "from" "") in
+      let subj_override = String.trim (get_str args "subject" "") in
+      let ensure_re s =
+        let low = String.lowercase_ascii (String.trim s) in
+        if String.length low >= 3 && String.sub low 0 3 = "re:" then s
+        else "Re: " ^ s
+      in
+      let setup_res =
+        match thread_bid_opt with
+        | Some tbid -> (
+            match Doc.get_block doc tbid with
+            | Some ({ mail = Some tm; _ } as _tblk) ->
+                let to_addrs =
+                  if to_override <> "" then to_override else tm.from_addr
+                in
+                let cc_addrs =
+                  if cc_override <> "" then cc_override
+                  else if reply_all then tm.cc_addrs
+                  else ""
+                in
+                let from_addr =
+                  if from_override <> "" then from_override else tm.delivered_to
+                in
+                let subject =
+                  if subj_override <> "" then subj_override
+                  else ensure_re tm.subject
+                in
+                Ok
+                  ( Some tbid,
+                    {
+                      Doc.kind = Doc.Mail_draft;
+                      thread_id = tm.thread_id;
+                      message_id = "";
+                      rfc_message_id = tm.rfc_message_id;
+                      subject;
+                      from_addr;
+                      to_addrs;
+                      cc_addrs;
+                      delivered_to = tm.delivered_to;
+                      date_ms = now;
+                      unread = false;
+                      in_inbox = false;
+                      has_html = false;
+                      message_count = 1;
+                      attachments = [];
+                    } )
+            | Some _ -> Error ("Block is not an email thread: " ^ tbid)
+            | None -> Error ("Thread block not found: " ^ tbid))
+        | None ->
+            if to_override = "" then
+              Error "Provide either thread_block_id or \"to\" for create_email_draft."
+            else
+              Ok
+                ( None,
+                  {
+                    Doc.kind = Doc.Mail_draft;
+                    thread_id = "";
+                    message_id = "";
+                    rfc_message_id = "";
+                    subject =
+                      (if subj_override <> "" then subj_override else "(No subject)");
+                    from_addr = from_override;
+                    to_addrs = to_override;
+                    cc_addrs = cc_override;
+                    delivered_to = from_override;
+                    date_ms = now;
+                    unread = false;
+                    in_inbox = false;
+                    has_html = false;
+                    message_count = 1;
+                    attachments = [];
+                  } )
+      in
+      match setup_res with
+      | Error msg -> cb (tool_err msg)
+      | Ok (parent_tbid_opt, draft_meta) ->
+          let t_mut0 = perf_now_ms () in
+          let (next_doc, draft_bid, pid, ptitle, crumb), dirty =
+            Doc.track_mutations (fun () ->
+                let draft_blk =
+                  Ops.make_block ~now ~mail:(Some draft_meta) body_txt
+                in
+                match parent_tbid_opt with
+                | Some tbid ->
+                    let d1 = Ops.put_block doc draft_blk in
+                    let d2 =
+                      match Doc.get_block d1 tbid with
+                      | Some tb ->
+                          Ops.put_block d1
+                            {
+                              tb with
+                              children = tb.children @ [ draft_blk.id ];
+                              collapsed = false;
+                              updated_at = now;
+                            }
+                      | None -> d1
+                    in
+                    let pid, ptitle, crumb = breadcrumb_of_block d2 draft_blk.id in
+                    (d2, draft_blk.id, pid, ptitle, crumb)
+                | None ->
+                    let d1, inbox_p = Ops.ensure_inbox_page ~now doc in
+                    let d2 = Ops.put_block d1 draft_blk in
+                    let d3 =
+                      Ops.put_page d2
+                        { inbox_p with children = draft_blk.id :: inbox_p.children }
+                    in
+                    (d3, draft_blk.id, inbox_p.id, inbox_p.title, ""))
+          in
+          tm.mutation_ms <- tm.mutation_ms +. (perf_now_ms () -. t_mut0);
+          let t_c0 = perf_now_ms () in
+          ctx.commit_doc ~dirty ~prev:doc ~next:next_doc ();
+          tm.commit_ms <- tm.commit_ms +. (perf_now_ms () -. t_c0);
+          let reason = String.trim (get_str args "reason" "") in
+          let summary =
+            if reason <> "" then reason
+            else Printf.sprintf "Draft email to %s: %s" draft_meta.to_addrs draft_meta.subject
+          in
+          let entry =
+            Agent_log.record ctx.agent_log ~tool:"create_email_draft"
+              ~action:"Created email draft" ~summary ~page_id:pid
+              ~page_title:ptitle ~block_id:draft_bid ~breadcrumb:crumb
+              ~created_block_ids:[ draft_bid ]
+              ~undo_ops:[ Agent_log.Undo_delete_blocks [ draft_bid ] ]
+              ()
+          in
+          cb
+            (tool_ok
+               (`Assoc
+                 ([
+                    ("ok", `Bool true);
+                    ("edit_id", `String entry.id);
+                    ("block_id", `String draft_bid);
+                    ("page_id", `String pid);
+                    ("page_title", `String ptitle);
+                    ("mail", Codec.json_of_mail_meta draft_meta);
+                  ]
+                 @ receipt_url_fields ~public_origin ~page_id:pid
+                     ~block_id:draft_bid ()))))
   | other -> cb (tool_err ("Unknown tool: " ^ other))
 
 (* ---------- Revert an agent edit (used by UI /api/agent-edits/revert) ---------- *)

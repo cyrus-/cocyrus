@@ -1504,3 +1504,194 @@ let upload_image (file : Js.Unsafe.any) (cb : (string, string) result -> unit) =
                       cb (Error "Image upload failed (offline?)")));
              |])
       with _ -> cb (Error "Image upload unavailable"))
+
+(* ---------- Gmail Integration Client API ---------- *)
+
+type mail_send_as = {
+  sa_email : string;
+  sa_display_name : string;
+  sa_is_default : bool;
+  sa_is_primary : bool;
+}
+
+type mail_status = {
+  ms_configured : bool;
+  ms_connected : bool;
+  ms_client_id_preview : string;
+  ms_email : string;
+  ms_send_as : mail_send_as list;
+  ms_last_sync_at : float;
+  ms_total_inbox_estimate : int;
+  ms_redirect_uri : string;
+  ms_syncing : bool;
+  ms_sync_phase : string;
+  ms_synced_count : int;
+  ms_total_count : int;
+  ms_last_error : string option;
+}
+
+let parse_mail_send_as_json = function
+  | `Assoc fs ->
+      let s k = match List.assoc_opt k fs with Some (`String v) -> v | _ -> "" in
+      let b k = match List.assoc_opt k fs with Some (`Bool v) -> v | _ -> false in
+      let email = s "email" in
+      if email = "" then None
+      else
+        Some
+          {
+            sa_email = email;
+            sa_display_name = s "displayName";
+            sa_is_default = b "isDefault";
+            sa_is_primary = b "isPrimary";
+          }
+  | _ -> None
+
+let parse_mail_status_json = function
+  | `Assoc fs ->
+      let s k = match List.assoc_opt k fs with Some (`String v) -> v | _ -> "" in
+      let b k = match List.assoc_opt k fs with Some (`Bool v) -> v | _ -> false in
+      let i k =
+        match List.assoc_opt k fs with
+        | Some (`Int v) -> v
+        | Some (`Float f) -> int_of_float f
+        | _ -> 0
+      in
+      let f k =
+        match List.assoc_opt k fs with
+        | Some (`Float v) -> v
+        | Some (`Int v) -> float_of_int v
+        | Some (`Intlit str) -> (try float_of_string str with _ -> 0.0)
+        | _ -> 0.0
+      in
+      let sa =
+        match List.assoc_opt "sendAs" fs with
+        | Some (`List xs) -> List.filter_map parse_mail_send_as_json xs
+        | _ -> []
+      in
+      let last_err =
+        match List.assoc_opt "lastError" fs with
+        | Some (`String e) when String.trim e <> "" -> Some e
+        | _ -> None
+      in
+      Some
+        {
+          ms_configured = b "configured";
+          ms_connected = b "connected";
+          ms_client_id_preview = s "clientIdPreview";
+          ms_email = s "email";
+          ms_send_as = sa;
+          ms_last_sync_at = f "lastSyncAt";
+          ms_total_inbox_estimate = i "totalInboxEstimate";
+          ms_redirect_uri = s "redirectUri";
+          ms_syncing = b "syncing";
+          ms_sync_phase = s "syncPhase";
+          ms_synced_count = i "syncedCount";
+          ms_total_count = i "totalCount";
+          ms_last_error = last_err;
+        }
+  | _ -> None
+
+let extract_api_err body fallback =
+  try
+    match Yojson.Safe.from_string body with
+    | `Assoc fs -> (
+        match List.assoc_opt "error" fs with
+        | Some (`String e) when String.trim e <> "" -> e
+        | _ -> fallback)
+    | _ -> fallback
+  with _ -> fallback
+
+let fetch_mail_status (cb : mail_status option -> unit) =
+  match !current_mode with
+  | Dev_local -> cb None
+  | _ ->
+      fetch_text "api/mail/status" (function
+        | Ok (200, body) -> (
+            try cb (parse_mail_status_json (Yojson.Safe.from_string body))
+            with _ -> cb None)
+        | _ -> cb None)
+
+let save_mail_config ~client_id ~client_secret
+    (cb : (mail_status, string) result -> unit) =
+  let payload =
+    Yojson.Safe.to_string
+      (`Assoc
+        [
+          ("clientId", `String client_id);
+          ("clientSecret", `String client_secret);
+        ])
+  in
+  fetch_text ~method_:"POST" ~body:payload "api/mail/config" (function
+    | Error e -> cb (Error e)
+    | Ok (200, body) -> (
+        try
+          match parse_mail_status_json (Yojson.Safe.from_string body) with
+          | Some st -> cb (Ok st)
+          | None -> cb (Error "Invalid mail config response")
+        with _ -> cb (Error "Invalid mail config response"))
+    | Ok (_, body) -> cb (Error (extract_api_err body "Failed saving Gmail config")))
+
+let start_mail_oauth (cb : (string, string) result -> unit) =
+  fetch_text ~method_:"POST" ~body:"{}" "api/mail/oauth/start" (function
+    | Error e -> cb (Error e)
+    | Ok (200, body) -> (
+        try
+          match Yojson.Safe.from_string body with
+          | `Assoc fs -> (
+              match List.assoc_opt "authUrl" fs with
+              | Some (`String u) when u <> "" -> cb (Ok u)
+              | _ -> cb (Error "Missing authUrl"))
+          | _ -> cb (Error "Invalid OAuth start response")
+        with _ -> cb (Error "Invalid OAuth start response"))
+    | Ok (_, body) -> cb (Error (extract_api_err body "Could not start Gmail OAuth")))
+
+let disconnect_mail ~clear_credentials
+    (cb : (mail_status, string) result -> unit) =
+  let payload =
+    Yojson.Safe.to_string
+      (`Assoc [ ("clearCredentials", `Bool clear_credentials) ])
+  in
+  fetch_text ~method_:"POST" ~body:payload "api/mail/disconnect" (function
+    | Error e -> cb (Error e)
+    | Ok (200, body) -> (
+        try
+          match parse_mail_status_json (Yojson.Safe.from_string body) with
+          | Some st -> cb (Ok st)
+          | None -> cb (Error "Invalid disconnect response")
+        with _ -> cb (Error "Invalid disconnect response"))
+    | Ok (_, body) -> cb (Error (extract_api_err body "Failed to disconnect Gmail")))
+
+let trigger_mail_sync ~full (cb : (mail_status, string) result -> unit) =
+  let payload = Yojson.Safe.to_string (`Assoc [ ("full", `Bool full) ]) in
+  fetch_text ~method_:"POST" ~body:payload "api/mail/sync" (function
+    | Error e -> cb (Error e)
+    | Ok ((200 | 202), body) -> (
+        try
+          match parse_mail_status_json (Yojson.Safe.from_string body) with
+          | Some st -> cb (Ok st)
+          | None -> cb (Error "Invalid sync response")
+        with _ -> cb (Error "Invalid sync response"))
+    | Ok (_, body) -> cb (Error (extract_api_err body "Failed to trigger sync")))
+
+let send_mail_draft ~draft_block_id ~from_addr ~to_addrs ~cc_addrs ~subject
+    ~body ~thread_id ~in_reply_to ~references
+    (cb : (string, string) result -> unit) =
+  let payload =
+    Yojson.Safe.to_string
+      (`Assoc
+        [
+          ("draftBlockId", `String draft_block_id);
+          ("from", `String from_addr);
+          ("to", `String to_addrs);
+          ("cc", `String cc_addrs);
+          ("subject", `String subject);
+          ("body", `String body);
+          ("threadId", `String thread_id);
+          ("inReplyTo", `String in_reply_to);
+          ("references", `String references);
+        ])
+  in
+  fetch_text ~method_:"POST" ~body:payload "api/mail/send" (function
+    | Error e -> cb (Error e)
+    | Ok (200, _) -> cb (Ok "Email sent")
+    | Ok (_, body) -> cb (Error (extract_api_err body "Failed to send email")))

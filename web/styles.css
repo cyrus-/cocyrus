@@ -4951,3 +4951,449 @@ button {
   line-height: 1.5;
   white-space: pre-line;
 }
+
+/* ---------- Gmail Inbox, Threads, Messages, Drafts & HTML Viewer ---------- */
+
+.rail-count-badge.is-mail-badge {
+  background: var(--accent-soft, rgba(59, 130, 246, 0.16));
+  color: var(--accent);
+}
+
+.mail-filter-group {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+.mail-filter-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+
+.mail-filter-btn.is-active {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.mail-compose-btn.is-primary {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+}
+
+.mail-compose-btn.is-primary:hover {
+  filter: brightness(1.06);
+}
+
+.mail-inbox-summary {
+  font-size: 12px;
+  margin: -4px 0 10px 4px;
+}
+
+.mail-setup-card {
+  margin: 0 0 16px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mail-setup-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mail-setup-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.mail-setup-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.mail-setup-code {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  margin: 0 6px;
+  word-break: break-all;
+}
+
+.mail-copy-btn {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
+.mail-setup-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mail-setup-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.mail-setup-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mail-setup-actions .is-primary {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+}
+
+.mail-setup-actions .is-danger {
+  color: var(--danger, #e5534b);
+}
+
+.mail-setup-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+}
+
+.mail-setup-val {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.mail-setup-err {
+  font-size: 12px;
+  color: var(--danger, #e5534b);
+}
+
+/* Unread thread visual indicator */
+.block-node.is-mail-thread.is-mail-unread > .block-row .block-bullet-dot {
+  background: var(--accent);
+  width: 7px;
+  height: 7px;
+}
+
+.block-node.is-mail-thread.is-mail-unread > .block-row .block-display {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.mail-count-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: 6px;
+  padding: 0 5px;
+  height: 17px;
+  border-radius: 99px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  vertical-align: middle;
+}
+
+.mail-att-ind {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 5px;
+  color: var(--text-muted);
+  vertical-align: middle;
+}
+
+.mail-date-pill {
+  margin-left: 8px;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+/* Flat message blocks underneath a thread */
+.block-node.is-mail-message > .block-row {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--border-subtle);
+}
+
+.mail-msg-hdr-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+
+.mail-msg-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 3px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.mail-msg-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.mail-msg-from {
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.mail-msg-to {
+  color: var(--text-muted);
+}
+
+.mail-msg-date {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.mail-msg-btn {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  color: var(--text-secondary);
+  border-radius: 5px;
+  font-size: 11px;
+  padding: 1px 7px;
+  cursor: pointer;
+}
+
+.mail-msg-btn:hover {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.mail-msg-atts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mail-att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11px;
+  text-decoration: none;
+}
+
+.mail-att-chip:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+/* Inline Reply / Compose Draft card */
+.block-node.is-mail-draft > .block-row {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--accent);
+  background: var(--bg-surface);
+}
+
+.mail-draft-hdr {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.mail-draft-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mail-draft-badge {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--accent);
+}
+
+.mail-draft-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mail-draft-send-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 11px;
+  border-radius: 6px;
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mail-draft-send-btn.is-sending {
+  opacity: 0.7;
+}
+
+.mail-draft-discard-btn {
+  padding: 4px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.mail-draft-discard-btn:hover {
+  color: var(--danger, #e5534b);
+  border-color: var(--danger, #e5534b);
+}
+
+.mail-draft-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mail-draft-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mail-draft-lbl {
+  width: 34px;
+  flex-shrink: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.mail-draft-input,
+.mail-draft-select {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-family: inherit;
+}
+
+.mail-show-more-wrap {
+  display: flex;
+  justify-content: center;
+  padding: 12px 0;
+}
+
+/* Sandboxed HTML viewer modal */
+.mail-html-modal {
+  width: min(880px, 94vw);
+  height: min(82vh, 760px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.mail-html-titles {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mail-html-from {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mail-html-frame {
+  flex: 1;
+  width: 100%;
+  border: none;
+  background: #ffffff;
+  border-radius: 0 0 10px 10px;
+}
+
+/* Undo Send toast button */
+.toast-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.toast-undo-btn {
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  background: rgba(255, 255, 255, 0.14);
+  color: inherit;
+  border-radius: 5px;
+  padding: 2px 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.toast-undo-btn:hover {
+  background: rgba(255, 255, 255, 0.25);
+}
