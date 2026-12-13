@@ -5074,6 +5074,10 @@ button {
   font-size: 12px;
 }
 
+.mail-setup-input.is-secret-input {
+  -webkit-text-security: disc;
+}
+
 .mail-setup-actions {
   display: flex;
   align-items: center;

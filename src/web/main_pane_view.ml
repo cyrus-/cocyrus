@@ -281,12 +281,13 @@ let render_mail_setup_card (st : State.t) dispatch =
     set_attr cid_inp "data-1p-ignore" "true";
     set_attr cid_inp "data-lpignore" "true";
 
-    let sec_inp = Dom_html.createInput ~_type:(Js.string "password") doc in
-    set_classes sec_inp "mail-setup-input";
+    let sec_inp = Dom_html.createInput ~_type:(Js.string "text") doc in
+    set_classes sec_inp "mail-setup-input is-secret-input";
     set_attr sec_inp "placeholder"
       (if configured then "Client Secret saved — paste GOCSPX-... to replace"
        else "Google OAuth Client Secret (GOCSPX-...)");
-    set_attr sec_inp "autocomplete" "new-password";
+    set_attr sec_inp "autocomplete" "off";
+    set_attr sec_inp "spellcheck" "false";
     set_attr sec_inp "name" "gmail_oauth_client_secret";
     set_attr sec_inp "data-1p-ignore" "true";
     set_attr sec_inp "data-lpignore" "true";
