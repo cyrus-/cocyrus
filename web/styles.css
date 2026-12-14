@@ -5157,6 +5157,10 @@ button {
   height: 7px;
 }
 
+.block-node.is-mail-thread > .block-row .block-display {
+  cursor: pointer;
+}
+
 .block-node.is-mail-thread.is-mail-unread > .block-row .block-display {
   font-weight: 600;
   color: var(--text-primary);

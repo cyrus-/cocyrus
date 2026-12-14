@@ -3094,6 +3094,49 @@ let render_row_actions (st : State.t) dispatch (opts : pane_opts)
 (* Unified row & subtree renderer shared by BOTH normal outline nodes and
    transcluded {{query: ...}} nodes so layout, shortcuts, checkboxes, archiving,
    and hover buttons stay 100% consistent everywhere. *)
+let scroll_thread_to_bottom ~(pane : State.pane_id) (block_id : Doc.block_id) =
+  let run () =
+    try
+      let scroll_id =
+        match pane with
+        | State.Main_pane -> "main-pane-scroll"
+        | State.Right_pane -> "right-pane-scroll"
+      in
+      let sel =
+        Printf.sprintf {|.block-node[data-node-pane="%s"][data-block-id="%s"]|}
+          (pane_attr pane) block_id
+      in
+      match
+        ( Js.Opt.to_option (doc##getElementById (Js.string scroll_id)),
+          Js.Opt.to_option (doc##querySelector (Js.string sel)) )
+      with
+      | Some scroller, Some target ->
+          let sc_rect = scroller##getBoundingClientRect in
+          let tg_rect = target##getBoundingClientRect in
+          let sc_bottom = Js.to_float sc_rect##.bottom in
+          let tg_bottom = Js.to_float tg_rect##.bottom in
+          let pad = 28.0 in
+          if tg_bottom > sc_bottom -. pad then (
+            let cur_top = Js.float_of_number scroller##.scrollTop in
+            let next_top = max 0.0 (cur_top +. (tg_bottom -. sc_bottom) +. pad) in
+            let opts =
+              Js.Unsafe.obj
+                [|
+                  ("top", Js.Unsafe.inject next_top);
+                  ("behavior", Js.Unsafe.inject (Js.string "smooth"));
+                |]
+            in
+            ignore (Js.Unsafe.meth_call scroller "scrollTo" [| opts |]))
+      | _ -> ()
+    with _ -> ()
+  in
+  ignore
+    (Dom_html.window##requestAnimationFrame
+       (Js.wrap_callback (fun _ ->
+            ignore
+              (Dom_html.window##requestAnimationFrame
+                 (Js.wrap_callback (fun _ -> run ()))))))
+
 let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context)
     ~depth ~(node_el : Dom_html.divElement Js.t) (blk : Doc.block) =
   let embed_host, nav_page_id, sel_zoom =
@@ -3420,25 +3463,36 @@ let rec build_row (st : State.t) dispatch (opts : pane_opts) ~(ctx : row_context
               then Js._false
               else (
                 pending_blur := None;
-                let cx = Js.float_of_number ev##.clientX in
-                let cy = Js.float_of_number ev##.clientY in
-                if is_point_past_text_end display cx cy then
-                  last_margin_click :=
-                    Some (opts.pane, embed_host, blk.id, now_ms (), cx, cy)
-                else last_margin_click := None;
-                let r = display##getBoundingClientRect in
-                let dx = cx -. Js.to_float r##.left in
-                let dy = cy -. Js.to_float r##.top in
-                dispatch
-                  (State.Focus_block
-                     {
-                       pane = opts.pane;
-                       embed_host;
-                       block_id = blk.id;
-                       mode = State.Wysiwyg;
-                       caret = `Point (dx, dy);
-                     });
-                Js._false))
+                let is_mail_thread =
+                  match blk.mail with
+                  | Some { kind = Doc.Mail_thread; _ } -> true
+                  | _ -> false
+                in
+                if is_mail_thread && not (Js.to_bool ev##.altKey) then (
+                  if blk.collapsed && has_children then
+                    dispatch (State.Toggle_collapse blk.id);
+                  scroll_thread_to_bottom ~pane:opts.pane blk.id;
+                  Js._false)
+                else (
+                  let cx = Js.float_of_number ev##.clientX in
+                  let cy = Js.float_of_number ev##.clientY in
+                  if is_point_past_text_end display cx cy then
+                    last_margin_click :=
+                      Some (opts.pane, embed_host, blk.id, now_ms (), cx, cy)
+                  else last_margin_click := None;
+                  let r = display##getBoundingClientRect in
+                  let dx = cx -. Js.to_float r##.left in
+                  let dy = cy -. Js.to_float r##.top in
+                  dispatch
+                    (State.Focus_block
+                       {
+                         pane = opts.pane;
+                         embed_host;
+                         block_id = blk.id;
+                         mode = State.Wysiwyg;
+                         caret = `Point (dx, dy);
+                       });
+                  Js._false)))
           in
           row##.onclick := Dom_html.handler handle_resting_click;
           append body_wrap display));
