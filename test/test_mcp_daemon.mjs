@@ -71,14 +71,86 @@ function startDaemon({ dataDir, port, authToken = "", extraEnv = {} }) {
     getLogs: () => logs,
     async stop() {
       if (proc.exitCode !== null || proc.signalCode !== null) return;
-      const exited = new Promise((resolve) => proc.once("exit", resolve));
-      proc.kill("SIGTERM");
-      await Promise.race([
-        exited,
-        new Promise((resolve) => setTimeout(resolve, 6000)),
-      ]);
+      const waitForExit = (signal, timeoutMs) =>
+        new Promise((resolve, reject) => {
+          const finish = (err) => {
+            clearTimeout(timer);
+            proc.removeListener("exit", onExit);
+            if (err) reject(err);
+            else resolve();
+          };
+          const onExit = () => finish();
+          const timer = setTimeout(
+            () => finish(new Error(`daemon did not exit after ${signal} within ${timeoutMs}ms`)),
+            timeoutMs
+          );
+          proc.once("exit", onExit);
+          proc.kill(signal);
+        });
+      try {
+        await waitForExit("SIGTERM", 6000);
+      } catch (err) {
+        try {
+          if (proc.exitCode === null && proc.signalCode === null)
+            await waitForExit("SIGKILL", 2000);
+        } catch (killError) {
+          throw new AggregateError([err, killError], `Daemon termination failed\n--- DAEMON LOGS ---\n${logs}`);
+        }
+        throw new Error(`${err.message}\n--- DAEMON LOGS ---\n${logs}`, { cause: err });
+      }
     },
   };
+}
+
+// Keep the assertion failure if stopping the daemon or removing its data also fails.
+async function cleanupDaemon(daemon, tmpDir, primaryError) {
+  const errors = [];
+  try {
+    await daemon.stop();
+  } catch (err) {
+    errors.push(err);
+  }
+  // Never remove storage that may still be in use by a live child.
+  if (daemon.proc.exitCode !== null || daemon.proc.signalCode !== null) {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch (err) {
+      errors.push(err);
+    }
+  } else {
+    errors.push(new Error(`daemon still running; retained temporary data at ${tmpDir}`));
+  }
+  if (errors.length) {
+    if (primaryError) errors.unshift(primaryError);
+    throw new AggregateError(errors, "Daemon test cleanup failed");
+  }
+}
+
+// Diagnostic only: a single bounded request, never a readiness gate or retry.
+async function daemonStatus(baseUrl, authToken) {
+  try {
+    const headers = authToken ? { Authorization: `Bearer ${authToken}` } : {};
+    const response = await fetch(`${baseUrl}/api/status`, {
+      headers, signal: AbortSignal.timeout(2000),
+    });
+    const body = await response.text();
+    if (!response.ok) return `HTTP ${response.status}: ${body.slice(0, 1000)}`;
+    let status;
+    try {
+      status = JSON.parse(body);
+      if (!status || typeof status !== "object" || Array.isArray(status))
+        throw new Error("expected a status object");
+    } catch (err) {
+      return `HTTP ${response.status}: invalid status JSON (${err.message}): ${body.slice(0, 1000)}`;
+    }
+    return JSON.stringify({
+      httpStatus: response.status, ok: status.ok, docUrl: status.docUrl,
+      pages: status.pages, blocks: status.blocks, lastSyncAt: status.lastSyncAt,
+      searchIndex: status.searchIndex,
+    });
+  } catch (err) {
+    return `unavailable: ${err.message}`;
+  }
 }
 
 async function waitDaemonReady(baseUrl) {
@@ -101,7 +173,18 @@ function makeClient(baseUrl, authToken) {
       headers,
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     });
-    const j = await r.json();
+    const raw = await r.text();
+    let j;
+    try {
+      j = JSON.parse(raw);
+      if (!j || typeof j !== "object" || Array.isArray(j))
+        throw new Error("expected a JSON-RPC object");
+    } catch (err) {
+      throw new Error(
+        `MCP ${method}: invalid JSON-RPC response, HTTP ${r.status}, trace=${r.headers.get("x-trace-id")}, body=${raw.slice(0, 1000)}`,
+        { cause: err }
+      );
+    }
     return {
       status: r.status,
       traceId: r.headers.get("x-trace-id"),
@@ -120,6 +203,9 @@ function makeClient(baseUrl, authToken) {
     } catch {}
     return {
       isError: Boolean(out?.isError),
+      status: res.status,
+      rpcError: res.body.error,
+      hasResult: Boolean(out),
       text,
       json,
       traceId: res.traceId,
@@ -128,6 +214,22 @@ function makeClient(baseUrl, authToken) {
   }
 
   return { rpc, tool };
+}
+
+function requireToolJson(result, label) {
+  assert(
+    result.status === 200 && result.hasResult && !result.rpcError &&
+      !result.isError && result.json !== null && typeof result.json === "object" &&
+      !Array.isArray(result.json),
+    `${label}: HTTP ${result.status}, trace=${result.traceId}, RPC error=${JSON.stringify(result.rpcError)}, result=${result.text}`
+  );
+  return result.json;
+}
+
+function requirePageBlocks(result, label) {
+  const page = requireToolJson(result, label);
+  assert(Array.isArray(page.blocks), `${label}: missing blocks array: ${result.text}`);
+  return page.blocks;
 }
 
 async function connectAutomergePeer(wsUrl, docUrl) {
@@ -159,6 +261,7 @@ async function testMultiWriterAndTiming() {
   let peer1 = null;
   let peer2 = null;
 
+  let primaryError;
   try {
     await waitDaemonReady(baseUrl);
 
@@ -280,11 +383,13 @@ async function testMultiWriterAndTiming() {
     assert(logs.includes("trace=tr-warm"), "trace_id logged in timing lines");
 
     console.log("[PASS] PR #12: multi-writer sync (Peer1 <-> MCP <-> Peer2), timing headers, zero-PII logs, compact instructions");
+  } catch (err) {
+    primaryError = err;
+    throw err;
   } finally {
     if (peer1) peer1.close();
     if (peer2) peer2.close();
-    await daemon.stop();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await cleanupDaemon(daemon, tmpDir, primaryError);
   }
 }
 
@@ -304,6 +409,7 @@ async function testReadsOverviewRevisionsAndLinks() {
   const daemon = startDaemon({ dataDir: tmpDir, port, authToken: tok });
   const { tool } = makeClient(baseUrl, tok);
 
+  let primaryError;
   try {
     await waitDaemonReady(baseUrl);
 
@@ -517,9 +623,11 @@ async function testReadsOverviewRevisionsAndLinks() {
     console.log(
       "[PASS] PR #13: paginated tree reassembly, containers, clickable URLs, revision & children_revision guards"
     );
+  } catch (err) {
+    primaryError = err;
+    throw err;
   } finally {
-    await daemon.stop();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await cleanupDaemon(daemon, tmpDir, primaryError);
   }
 }
 
@@ -534,6 +642,7 @@ async function testMarkdownImportExport() {
   const daemon = startDaemon({ dataDir: tmpDir, port, authToken: tok });
   const { tool } = makeClient(baseUrl, tok);
 
+  let primaryError;
   try {
     await waitDaemonReady(baseUrl);
 
@@ -615,9 +724,11 @@ async function testMarkdownImportExport() {
     assert(afterRev.isError, "imported root deleted after revert");
 
     console.log("[PASS] PR #14: Markdown import/export (outline, table_mode=list, raw), shared fixture, single-edit revert");
+  } catch (err) {
+    primaryError = err;
+    throw err;
   } finally {
-    await daemon.stop();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await cleanupDaemon(daemon, tmpDir, primaryError);
   }
 }
 
@@ -630,6 +741,7 @@ async function testAtomicEditsIdempotencyAndRelated() {
   const tok = "pr15-token";
   const baseUrl = `http://127.0.0.1:${port}`;
   let daemon = startDaemon({ dataDir: tmpDir, port, authToken: tok });
+  let firstDaemonLogs = "";
   const { tool } = makeClient(baseUrl, tok);
 
   async function postRevert(id, force = false) {
@@ -641,6 +753,7 @@ async function testAtomicEditsIdempotencyAndRelated() {
     return { status: r.status, json: await r.json() };
   }
 
+  let primaryError;
   try {
     await waitDaemonReady(baseUrl);
 
@@ -959,6 +1072,11 @@ async function testAtomicEditsIdempotencyAndRelated() {
     // (d) deterministic Float32 semantic vector retrieval via search.db!
     await daemon.stop();
     const d1Logs = daemon.getLogs();
+    firstDaemonLogs = d1Logs;
+    assert(
+      daemon.proc.exitCode === 0 && daemon.proc.signalCode === null,
+      `first daemon did not exit cleanly: code=${daemon.proc.exitCode}, signal=${daemon.proc.signalCode}\n${d1Logs}`
+    );
 
     // (b) Inject a simulated mid-crash "pending" record cloned from key-alpha-1 for fresh key "key-crashed"
     const idemStore = JSON.parse(fs.readFileSync(idemPath, "utf8"));
@@ -1000,36 +1118,43 @@ async function testAtomicEditsIdempotencyAndRelated() {
       format: "flat",
     });
     assert(
-      !durabilityPage.isError &&
-        durabilityPage.json.blocks.some((b) =>
-          b.content.includes("Must survive immediate SIGTERM")
-        ),
+      requirePageBlocks(durabilityPage, "post-restart durability page").some((b) =>
+        b.block_id === preStopWrite.json.root_block_ids[0] &&
+        b.content.includes("Must survive immediate SIGTERM")
+      ),
       `pre-SIGTERM write was lost on restart: ${durabilityPage.text}\n--- DAEMON 1 LOGS ---\n${d1Logs}\n--- DAEMON 2 LOGS ---\n${daemon.getLogs()}`
     );
 
     // Verify orderly restart replay for key-alpha-1
     const afterRestartReplay = await tool("create_blocks", idemPayload);
     assert(
-      !afterRestartReplay.isError &&
-        afterRestartReplay.json.idempotent_replay === true &&
-        afterRestartReplay.json.root_block_ids[0] === firstWrite.json.root_block_ids[0],
+      requireToolJson(afterRestartReplay, "post-restart receipt").idempotent_replay === true &&
+        afterRestartReplay.json.root_block_ids?.[0] === firstWrite.json.root_block_ids[0],
       `restart replay failed: ${afterRestartReplay.text}`
     );
 
     // Verify simulated crash-window "pending" record returns idempotency_in_doubt without duplicating!
     const idemLabBefore = await tool("get_page", { page: "Idempotency Lab", format: "flat" });
+    const beforeBlocks = requirePageBlocks(idemLabBefore, "Idempotency Lab before pending replay");
+    assert(
+      beforeBlocks.filter((b) => b.block_id === firstWrite.json.root_block_ids[0] &&
+        b.content === idemPayload.blocks[0].content).length === 1,
+      `completed receipt must identify exactly one persisted block: ${idemLabBefore.text}`
+    );
     const inDoubt = await tool("create_blocks", {
       ...idemPayload,
       idempotency_key: "key-crashed",
     });
     assert(
-      inDoubt.isError && inDoubt.json.error === "idempotency_in_doubt",
+      inDoubt.status === 200 && inDoubt.hasResult && !inDoubt.rpcError &&
+        inDoubt.isError && inDoubt.json?.error === "idempotency_in_doubt",
       `expected idempotency_in_doubt on stale pending record, got ${inDoubt.text}`
     );
     const idemLabAfter = await tool("get_page", { page: "Idempotency Lab", format: "flat" });
     assert(
-      idemLabAfter.json.blocks.length === idemLabBefore.json.blocks.length,
-      "idempotency_in_doubt must not create duplicate blocks"
+      JSON.stringify(requirePageBlocks(idemLabAfter, "Idempotency Lab after pending replay").map((b) => b.block_id)) ===
+        JSON.stringify(beforeBlocks.map((b) => b.block_id)),
+      `idempotency_in_doubt must preserve block identities: before=${idemLabBefore.text}, after=${idemLabAfter.text}`
     );
 
     // Verify deterministic semantic retrieval ranks zero-lexical-overlap paraphrase via cosine similarity!
@@ -1038,7 +1163,7 @@ async function testAtomicEditsIdempotencyAndRelated() {
       include_semantic: true,
       limit: 10,
     });
-    assert(!relSemantic.isError, `semantic find_related failed: ${relSemantic.text}`);
+    requireToolJson(relSemantic, "post-restart semantic find_related");
     assert(
       relSemantic.json.semantic_mode_used === "semantic" &&
         relSemantic.json.semantic_fallback_reason === null,
@@ -1046,7 +1171,7 @@ async function testAtomicEditsIdempotencyAndRelated() {
     );
     const semHits = relSemantic.json.semantic_matches;
     assert(
-      semHits.length === 1 &&
+      Array.isArray(semHits) && semHits.length === 1 &&
         semHits[0].block_id === paraphraseId &&
         semHits[0].match_type === "semantic" &&
         semHits[0].score >= 0.95,
@@ -1056,9 +1181,13 @@ async function testAtomicEditsIdempotencyAndRelated() {
     console.log(
       "[PASS] PR #15: apply_edits + safe conflict/rescue undo, two-phase crash-safe idempotency, find_related + deterministic semantic retrieval"
     );
+  } catch (err) {
+    primaryError = err;
+    console.error(`--- FIRST DAEMON LOGS ---\n${firstDaemonLogs}\n--- CURRENT DAEMON LOGS ---\n${daemon.getLogs()}`);
+    console.error(`--- DAEMON STATUS ---\n${await daemonStatus(baseUrl, tok)}`);
+    throw err;
   } finally {
-    await daemon.stop();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await cleanupDaemon(daemon, tmpDir, primaryError);
   }
 }
 
