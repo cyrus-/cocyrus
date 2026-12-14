@@ -247,7 +247,8 @@ let sort_inbox_children (doc : Doc.t) (children : Doc.block_id list) :
   in
   List.rev drafts @ sorted_threads @ List.rev others
 
-let apply_parsed_thread ~now (doc : Doc.t) (pt : parsed_thread) : Doc.t =
+let apply_parsed_thread ?(defer_sort = false) ~now (doc : Doc.t)
+    (pt : parsed_thread) : Doc.t =
   if pt.t_messages = [] && not pt.t_in_inbox then doc
   else
     let doc, inbox_page = Ops.ensure_inbox_page ~now doc in
@@ -414,12 +415,14 @@ let apply_parsed_thread ~now (doc : Doc.t) (pt : parsed_thread) : Doc.t =
             let cur_inbox =
               Option.value (Doc.get_page doc Doc.inbox_page_id) ~default:inbox_page
             in
+            let next_children = tbid :: Ops.list_remove tbid cur_inbox.children in
             let children' =
-              sort_inbox_children doc (tbid :: Ops.list_remove tbid cur_inbox.children)
+              if defer_sort then next_children
+              else sort_inbox_children doc next_children
             in
             Ops.put_page doc { cur_inbox with children = children' }
         | Some (Doc.Page_root pid) when pid = Doc.inbox_page_id ->
-            if pt.t_date_ms > prev_date_ms then
+            if (not defer_sort) && pt.t_date_ms > prev_date_ms then
               let cur_inbox =
                 Option.value (Doc.get_page doc Doc.inbox_page_id) ~default:inbox_page
               in
@@ -671,7 +674,7 @@ let sync_full (t : t) ?(on_done = fun _ -> ()) () =
                       let n = List.length parsed in
                       commit_from_gmail t (fun d ->
                           let now = now_ms () in
-                          List.fold_left (apply_parsed_thread ~now) d parsed);
+                          List.fold_left (apply_parsed_thread ~defer_sort:true ~now) d parsed);
                       t.synced_count <- min t.total_count (t.synced_count + n)
                   | _ -> ())
             in
@@ -908,42 +911,50 @@ let reconcile_pending_local_actions (t : t) =
       | Some p -> Doc.StringSet.of_list p.children
       | None -> Doc.StringSet.empty
     in
+    let dispatched = ref 0 in
+    let max_per_tick = 5 in
     Doc.StringMap.iter
       (fun bid (blk : Doc.block) ->
+        if !dispatched >= max_per_tick then ()
+        else
         match blk.mail with
         | Some ({ kind = Doc.Mail_thread; thread_id; in_inbox; _ })
           when thread_id <> "" ->
             let is_snz = Doc.is_block_snoozed ~now_ms:now blk in
             let on_inbox = Doc.StringSet.mem bid inbox_set in
-            if blk.archived && in_inbox then
+            if blk.archived && in_inbox then (
+              incr dispatched;
               run_gmail_op_dedup t ~key:("archive:" ^ thread_id)
                 ~label:("reconcile archive " ^ thread_id)
                 (fun () ->
                   Js.Unsafe.meth_call t.client "archiveThread"
                     [| Js.Unsafe.inject (Js.string thread_id) |])
-                ~on_ok:(fun () -> set_in_inbox_flag t bid false)
-            else if is_snz && in_inbox then
+                ~on_ok:(fun () -> set_in_inbox_flag t bid false))
+            else if is_snz && in_inbox then (
+              incr dispatched;
               run_gmail_op_dedup t ~key:("snooze:" ^ thread_id)
                 ~label:("reconcile snooze " ^ thread_id)
                 (fun () ->
                   Js.Unsafe.meth_call t.client "snoozeThread"
                     [| Js.Unsafe.inject (Js.string thread_id) |])
-                ~on_ok:(fun () -> set_in_inbox_flag t bid false)
-            else if (not on_inbox) && in_inbox then
+                ~on_ok:(fun () -> set_in_inbox_flag t bid false))
+            else if (not on_inbox) && in_inbox then (
+              incr dispatched;
               run_gmail_op_dedup t ~key:("file:" ^ thread_id)
                 ~label:("reconcile file " ^ thread_id)
                 (fun () ->
                   Js.Unsafe.meth_call t.client "archiveThread"
                     [| Js.Unsafe.inject (Js.string thread_id) |])
-                ~on_ok:(fun () -> set_in_inbox_flag t bid false)
+                ~on_ok:(fun () -> set_in_inbox_flag t bid false))
             else if on_inbox && (not blk.archived) && (not is_snz) && not in_inbox
-            then
+            then (
+              incr dispatched;
               run_gmail_op_dedup t ~key:("unarchive:" ^ thread_id)
                 ~label:("reconcile unarchive " ^ thread_id)
                 (fun () ->
                   Js.Unsafe.meth_call t.client "unarchiveThread"
                     [| Js.Unsafe.inject (Js.string thread_id) |])
-                ~on_ok:(fun () -> set_in_inbox_flag t bid true)
+                ~on_ok:(fun () -> set_in_inbox_flag t bid true))
         | _ -> ())
       doc.blocks
 
