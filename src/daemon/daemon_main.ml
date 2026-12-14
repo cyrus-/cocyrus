@@ -551,6 +551,14 @@ let main () =
     let commit_live_doc ?dirty ~prev ~next () =
       if prev == next then ()
       else (
+        (* Flush any pending peer CRDT changes before updating mail_last_doc so
+           concurrent daemon commits (e.g. Gmail sync) never swallow a browser archive/snooze. *)
+        (match !mail_ref with
+        | Some m when prev != !mail_last_doc ->
+            let pending_prev = !mail_last_doc in
+            mail_last_doc := prev;
+            Mail.on_doc_changed m ~prev:pending_prev ~next:prev
+        | _ -> ());
         self_committing := true;
         Fun.protect
           ~finally:(fun () -> self_committing := false)

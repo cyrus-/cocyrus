@@ -59,6 +59,7 @@ type t = {
   mutable watch_timer : Js.Unsafe.any option;
   mutable push_debounce_timer : Js.Unsafe.any option;
   mutable pending_push_sync : bool;
+  in_flight_ops : (string, float) Hashtbl.t;
 }
 
 let json_of_js (v : Js.Unsafe.any) : Yojson.Safe.t =
@@ -339,11 +340,21 @@ let apply_parsed_thread ~now (doc : Doc.t) (pt : parsed_thread) : Doc.t =
                 existing.children
             in
             let merged_children = msg_ids @ extra_children in
+            let prev_in_inbox =
+              match existing.mail with Some m -> m.in_inbox | None -> false
+            in
             let is_direct_inbox_child = List.mem tbid inbox_page.children in
             let is_snoozed = Doc.is_block_snoozed ~now_ms:now existing in
+            let has_newer_msg = pt.t_date_ms > prev_date +. 1000.0 in
+            let pending_local_archive_or_snooze =
+              (existing.archived || is_snoozed) && prev_in_inbox && not has_newer_msg
+            in
             let next_archived, next_archived_at, next_snoozed =
-              if pt.t_in_inbox then
-                (* In Gmail INBOX -> active (unarchive & unsnooze if a new reply arrived) *)
+              if pending_local_archive_or_snooze then
+                (* Keep pending local archive/snooze until CRDT->Gmail push finishes *)
+                (existing.archived, existing.archived_at, existing.snoozed_until)
+              else if pt.t_in_inbox then
+                (* In Gmail INBOX -> active (unarchive & unsnooze if a new reply arrived or unarchived in Gmail) *)
                 if existing.archived || is_snoozed then (false, None, None)
                 else (existing.archived, existing.archived_at, existing.snoozed_until)
               else if is_direct_inbox_child && not is_snoozed && not existing.archived
@@ -352,6 +363,11 @@ let apply_parsed_thread ~now (doc : Doc.t) (pt : parsed_thread) : Doc.t =
                 (true, Some now, None)
               else (existing.archived, existing.archived_at, existing.snoozed_until)
             in
+            let next_mail =
+              if pending_local_archive_or_snooze then
+                { thread_meta with in_inbox = true }
+              else thread_meta
+            in
             let updated =
               {
                 existing with
@@ -359,12 +375,12 @@ let apply_parsed_thread ~now (doc : Doc.t) (pt : parsed_thread) : Doc.t =
                 archived = next_archived;
                 archived_at = next_archived_at;
                 snoozed_until = next_snoozed;
-                mail = Some thread_meta;
+                mail = Some next_mail;
                 updated_at =
                   (if
                      existing.children <> merged_children
                      || existing.archived <> next_archived
-                     || existing.mail <> Some thread_meta
+                     || existing.mail <> Some next_mail
                    then now
                    else existing.updated_at);
               }
@@ -467,6 +483,7 @@ let create ~data_dir ~get_doc ~commit_doc : t =
     watch_timer = None;
     push_debounce_timer = None;
     pending_push_sync = false;
+    in_flight_ops = Hashtbl.create 32;
   }
 
 let is_connected (t : t) : bool =
@@ -852,6 +869,84 @@ let complete_oauth (t : t) ~code ~state_token
              sync_full t ()));
       cb (Ok ()))
 
+let run_gmail_op_dedup (t : t) ~key ~label (p_fn : unit -> Js.Unsafe.any)
+    ~on_ok =
+  let now = now_ms () in
+  let already_running =
+    match Hashtbl.find_opt t.in_flight_ops key with
+    | Some started when now -. started < 60_000.0 -> true
+    | _ -> false
+  in
+  if already_running then ()
+  else (
+    Hashtbl.replace t.in_flight_ops key now;
+    promise_then (p_fn ())
+      ~on_ok:(fun _ ->
+        Hashtbl.remove t.in_flight_ops key;
+        on_ok ())
+      ~on_err:(fun err ->
+        Hashtbl.remove t.in_flight_ops key;
+        log_err (Printf.sprintf "Gmail %s failed: %s" label err)))
+
+let set_in_inbox_flag (t : t) bid flag =
+  commit_from_gmail t (fun d ->
+      match Doc.get_block d bid with
+      | Some ({ mail = Some m; _ } as blk) when m.in_inbox <> flag ->
+          Ops.put_block d { blk with mail = Some { m with in_inbox = flag } }
+      | _ -> d)
+
+(* Level-triggered CRDT -> Gmail reconciliation: guarantees that any local archive,
+   snooze, wake, unarchive, or file-out-of-Inbox eventually reaches Gmail even if an
+   edge transition raced with a daemon commit, failed transiently, or happened offline. *)
+let reconcile_pending_local_actions (t : t) =
+  if not (is_connected t) then ()
+  else
+    let doc = t.get_doc () in
+    let now = now_ms () in
+    let inbox_set =
+      match Doc.get_page doc Doc.inbox_page_id with
+      | Some p -> Doc.StringSet.of_list p.children
+      | None -> Doc.StringSet.empty
+    in
+    Doc.StringMap.iter
+      (fun bid (blk : Doc.block) ->
+        match blk.mail with
+        | Some ({ kind = Doc.Mail_thread; thread_id; in_inbox; _ })
+          when thread_id <> "" ->
+            let is_snz = Doc.is_block_snoozed ~now_ms:now blk in
+            let on_inbox = Doc.StringSet.mem bid inbox_set in
+            if blk.archived && in_inbox then
+              run_gmail_op_dedup t ~key:("archive:" ^ thread_id)
+                ~label:("reconcile archive " ^ thread_id)
+                (fun () ->
+                  Js.Unsafe.meth_call t.client "archiveThread"
+                    [| Js.Unsafe.inject (Js.string thread_id) |])
+                ~on_ok:(fun () -> set_in_inbox_flag t bid false)
+            else if is_snz && in_inbox then
+              run_gmail_op_dedup t ~key:("snooze:" ^ thread_id)
+                ~label:("reconcile snooze " ^ thread_id)
+                (fun () ->
+                  Js.Unsafe.meth_call t.client "snoozeThread"
+                    [| Js.Unsafe.inject (Js.string thread_id) |])
+                ~on_ok:(fun () -> set_in_inbox_flag t bid false)
+            else if (not on_inbox) && in_inbox then
+              run_gmail_op_dedup t ~key:("file:" ^ thread_id)
+                ~label:("reconcile file " ^ thread_id)
+                (fun () ->
+                  Js.Unsafe.meth_call t.client "archiveThread"
+                    [| Js.Unsafe.inject (Js.string thread_id) |])
+                ~on_ok:(fun () -> set_in_inbox_flag t bid false)
+            else if on_inbox && (not blk.archived) && (not is_snz) && not in_inbox
+            then
+              run_gmail_op_dedup t ~key:("unarchive:" ^ thread_id)
+                ~label:("reconcile unarchive " ^ thread_id)
+                (fun () ->
+                  Js.Unsafe.meth_call t.client "unarchiveThread"
+                    [| Js.Unsafe.inject (Js.string thread_id) |])
+                ~on_ok:(fun () -> set_in_inbox_flag t bid true)
+        | _ -> ())
+      doc.blocks
+
 (* Bidirectional CRDT -> Gmail propagation when user archives, snoozes, wakes,
    reads/unreads, or files a thread out of Inbox! *)
 let on_doc_changed (t : t) ~(prev : Doc.t) ~(next : Doc.t) : unit =
@@ -868,17 +963,6 @@ let on_doc_changed (t : t) ~(prev : Doc.t) ~(next : Doc.t) : unit =
       | Some p -> Doc.StringSet.of_list p.children
       | None -> Doc.StringSet.empty
     in
-    let run_gmail_op label p ~on_ok =
-      promise_then p ~on_ok:(fun _ -> on_ok ()) ~on_err:(fun err ->
-          log_err (Printf.sprintf "Gmail %s failed: %s" label err))
-    in
-    let set_in_inbox_flag bid flag =
-      commit_from_gmail t (fun d ->
-          match Doc.get_block d bid with
-          | Some ({ mail = Some m; _ } as blk) when m.in_inbox <> flag ->
-              Ops.put_block d { blk with mail = Some { m with in_inbox = flag } }
-          | _ -> d)
-    in
     (* Walk only blocks whose physical pointer changed between prev and next *)
     let check_block bid (pb_opt : Doc.block option) (nb_opt : Doc.block option) =
       match (pb_opt, nb_opt) with
@@ -891,46 +975,58 @@ let on_doc_changed (t : t) ~(prev : Doc.t) ~(next : Doc.t) : unit =
           let next_snz = Doc.is_block_snoozed ~now_ms:now nb in
           (* 1. Archive / unarchive *)
           if (not pb.archived) && nb.archived && nm.in_inbox then
-            run_gmail_op ("archive " ^ tid)
-              (Js.Unsafe.meth_call t.client "archiveThread"
-                 [| Js.Unsafe.inject (Js.string tid) |])
-              ~on_ok:(fun () -> set_in_inbox_flag bid false)
+            run_gmail_op_dedup t ~key:("archive:" ^ tid)
+              ~label:("archive " ^ tid)
+              (fun () ->
+                Js.Unsafe.meth_call t.client "archiveThread"
+                  [| Js.Unsafe.inject (Js.string tid) |])
+              ~on_ok:(fun () -> set_in_inbox_flag t bid false)
           else if pb.archived && (not nb.archived) && not nm.in_inbox then
-            run_gmail_op ("unarchive " ^ tid)
-              (Js.Unsafe.meth_call t.client "unarchiveThread"
-                 [| Js.Unsafe.inject (Js.string tid) |])
-              ~on_ok:(fun () -> set_in_inbox_flag bid true)
+            run_gmail_op_dedup t ~key:("unarchive:" ^ tid)
+              ~label:("unarchive " ^ tid)
+              (fun () ->
+                Js.Unsafe.meth_call t.client "unarchiveThread"
+                  [| Js.Unsafe.inject (Js.string tid) |])
+              ~on_ok:(fun () -> set_in_inbox_flag t bid true)
           (* 2. Snooze / wake *)
           else if (not prev_snz) && next_snz && nm.in_inbox then
-            run_gmail_op ("snooze " ^ tid)
-              (Js.Unsafe.meth_call t.client "snoozeThread"
-                 [| Js.Unsafe.inject (Js.string tid) |])
-              ~on_ok:(fun () -> set_in_inbox_flag bid false)
+            run_gmail_op_dedup t ~key:("snooze:" ^ tid)
+              ~label:("snooze " ^ tid)
+              (fun () ->
+                Js.Unsafe.meth_call t.client "snoozeThread"
+                  [| Js.Unsafe.inject (Js.string tid) |])
+              ~on_ok:(fun () -> set_in_inbox_flag t bid false)
           else if prev_snz && (not next_snz) && (not nb.archived) && not nm.in_inbox
           then
-            run_gmail_op ("wake " ^ tid)
-              (Js.Unsafe.meth_call t.client "unarchiveThread"
-                 [| Js.Unsafe.inject (Js.string tid) |])
-              ~on_ok:(fun () -> set_in_inbox_flag bid true)
+            run_gmail_op_dedup t ~key:("unarchive:" ^ tid)
+              ~label:("wake " ^ tid)
+              (fun () ->
+                Js.Unsafe.meth_call t.client "unarchiveThread"
+                  [| Js.Unsafe.inject (Js.string tid) |])
+              ~on_ok:(fun () -> set_in_inbox_flag t bid true)
           (* 3. Filed out of Inbox into another page *)
           else if
             Doc.StringSet.mem bid prev_inbox_set
             && (not (Doc.StringSet.mem bid next_inbox_set))
             && nm.in_inbox
           then
-            run_gmail_op ("file " ^ tid)
-              (Js.Unsafe.meth_call t.client "archiveThread"
-                 [| Js.Unsafe.inject (Js.string tid) |])
-              ~on_ok:(fun () -> set_in_inbox_flag bid false);
+            run_gmail_op_dedup t ~key:("file:" ^ tid)
+              ~label:("file " ^ tid)
+              (fun () ->
+                Js.Unsafe.meth_call t.client "archiveThread"
+                  [| Js.Unsafe.inject (Js.string tid) |])
+              ~on_ok:(fun () -> set_in_inbox_flag t bid false);
           (* 4. Read / unread toggle *)
           if pm.unread <> nm.unread then
-            run_gmail_op
-              (Printf.sprintf "setUnread(%b) %s" nm.unread tid)
-              (Js.Unsafe.meth_call t.client "setThreadUnread"
-                 [|
-                   Js.Unsafe.inject (Js.string tid);
-                   Js.Unsafe.inject (Js.bool nm.unread);
-                 |])
+            run_gmail_op_dedup t
+              ~key:(Printf.sprintf "unread:%b:%s" nm.unread tid)
+              ~label:(Printf.sprintf "setUnread(%b) %s" nm.unread tid)
+              (fun () ->
+                Js.Unsafe.meth_call t.client "setThreadUnread"
+                  [|
+                    Js.Unsafe.inject (Js.string tid);
+                    Js.Unsafe.inject (Js.bool nm.unread);
+                  |])
               ~on_ok:(fun () -> ())
       | _ -> ()
     in
@@ -949,10 +1045,12 @@ let on_doc_changed (t : t) ~(prev : Doc.t) ~(next : Doc.t) : unit =
             match Doc.get_block next bid with
             | Some { mail = Some ({ kind = Doc.Mail_thread; in_inbox = true; thread_id; _ }); _ }
               when thread_id <> "" ->
-                run_gmail_op ("file " ^ thread_id)
-                  (Js.Unsafe.meth_call t.client "archiveThread"
-                     [| Js.Unsafe.inject (Js.string thread_id) |])
-                  ~on_ok:(fun () -> set_in_inbox_flag bid false)
+                run_gmail_op_dedup t ~key:("file:" ^ thread_id)
+                  ~label:("file " ^ thread_id)
+                  (fun () ->
+                    Js.Unsafe.meth_call t.client "archiveThread"
+                      [| Js.Unsafe.inject (Js.string thread_id) |])
+                  ~on_ok:(fun () -> set_in_inbox_flag t bid false)
             | _ -> ())
         prev_inbox_set
 
@@ -1080,10 +1178,11 @@ let upgrade_existing_sender_links (t : t) =
 let start_background_loops (t : t) =
   (* 0. Upgrade any older Mail_thread blocks ("Subject — Sender") to "Subject — [[Sender]]" *)
   ignore (set_timeout 500 (fun () -> upgrade_existing_sender_links t));
-  (* 1. Initial delta/full sync & push watch registration on daemon startup if already connected *)
+  (* 1. Initial reconciliation, delta/full sync & push watch registration on daemon startup *)
   if is_connected t then
     ignore
       (set_timeout 1500 (fun () ->
+           reconcile_pending_local_actions t;
            ensure_watch t ();
            sync_delta t ()));
   (* 2. Dynamic Gmail history.list poll: 3 min safety net when Pub/Sub push is active, 15s otherwise *)
@@ -1092,7 +1191,9 @@ let start_background_loops (t : t) =
     t.poll_timer <-
       Some
         (set_timeout interval_ms (fun () ->
-             if is_connected t && not t.syncing then sync_delta t ();
+             if is_connected t then (
+               reconcile_pending_local_actions t;
+               if not t.syncing then sync_delta t ());
              schedule_poll ()))
   in
   schedule_poll ();

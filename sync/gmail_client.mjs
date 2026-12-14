@@ -377,6 +377,21 @@ function walkMimeParts(part, acc) {
   }
 }
 
+export function isPrimaryInboxLabels(labels) {
+  if (!Array.isArray(labels)) return false;
+  if (!labels.includes("INBOX")) return false;
+  if (!PRIMARY_ONLY) return true;
+  if (labels.includes("CATEGORY_PERSONAL") || labels.includes("STARRED")) {
+    return true;
+  }
+  const hasOtherCategory =
+    labels.includes("CATEGORY_PROMOTIONS") ||
+    labels.includes("CATEGORY_SOCIAL") ||
+    labels.includes("CATEGORY_UPDATES") ||
+    labels.includes("CATEGORY_FORUMS");
+  return !hasOtherCategory;
+}
+
 export function parsePubsubPushBody(rawBody) {
   let outer;
   try {
@@ -877,9 +892,7 @@ export function createGmailClient({ dataDir, logInfo, logErr }) {
         continue;
       }
       const unread = labels.includes("UNREAD");
-      const inInbox =
-        labels.includes("INBOX") &&
-        (!PRIMARY_ONLY || labels.includes("CATEGORY_PERSONAL"));
+      const inInbox = isPrimaryInboxLabels(labels);
       if (unread) threadUnread = true;
       if (inInbox) threadInInbox = true;
 

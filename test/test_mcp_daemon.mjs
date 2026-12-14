@@ -15,6 +15,7 @@ import {
   buildRfc2822Message,
   pickReplyFromAlias,
   parsePubsubPushBody,
+  isPrimaryInboxLabels,
 } from "../sync/gmail_client.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -1173,6 +1174,28 @@ async function testGmailIntegration() {
   assert(
     samplePush.emailAddress === "cyology@gmail.com" && samplePush.historyId === "987654",
     `unexpected parsePubsubPushBody: ${JSON.stringify(samplePush)}`
+  );
+
+  // Primary Inbox label classification (includes STARRED in Primary, excludes unstarred Updates/Promotions)
+  assert(
+    isPrimaryInboxLabels(["UNREAD", "CATEGORY_PERSONAL", "INBOX"]) === true,
+    "CATEGORY_PERSONAL + INBOX should be Primary"
+  );
+  assert(
+    isPrimaryInboxLabels(["UNREAD", "IMPORTANT", "STARRED", "CATEGORY_UPDATES", "INBOX"]) === true,
+    "STARRED + CATEGORY_UPDATES + INBOX should be Primary (Gmail includes starred in Primary)"
+  );
+  assert(
+    isPrimaryInboxLabels(["UNREAD", "CATEGORY_UPDATES", "INBOX"]) === false,
+    "unstarred CATEGORY_UPDATES + INBOX should not be Primary"
+  );
+  assert(
+    isPrimaryInboxLabels(["UNREAD", "INBOX"]) === true,
+    "uncategorized INBOX message should be Primary"
+  );
+  assert(
+    isPrimaryInboxLabels(["STARRED", "CATEGORY_PERSONAL"]) === false,
+    "archived message without INBOX should not be Primary"
   );
 
   // 2. Live daemon mail routes + MCP create_email_draft
