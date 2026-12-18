@@ -1487,6 +1487,258 @@ async function testGmailIntegration() {
     console.log(
       "[PASS] Gmail integration + MCP App email draft composer (resource, visibility, ui_token, save/send/discard)"
     );
+
+    // 4. MCP App outline edit proposal (insert with before/after context, edit with child reconciliation, revert, discard)
+    const propToolDef = toolsList.find((t) => t.name === "propose_outline_edit");
+    assert(
+      propToolDef?._meta?.ui?.resourceUri === "ui://cocyrus/outline-proposal.html",
+      `propose_outline_edit missing _meta.ui.resourceUri: ${JSON.stringify(propToolDef?._meta)}`
+    );
+    for (const appToolName of [
+      "app_get_outline_proposal",
+      "app_apply_outline_proposal",
+      "app_revert_outline_proposal",
+      "app_discard_outline_proposal",
+    ]) {
+      const def = toolsList.find((t) => t.name === appToolName);
+      assert(
+        Array.isArray(def?._meta?.ui?.visibility) &&
+          def._meta.ui.visibility.length === 1 &&
+          def._meta.ui.visibility[0] === "app",
+        `${appToolName} must declare _meta.ui.visibility=["app"]`
+      );
+    }
+
+    const outlineResRead = await rpc("resources/read", {
+      uri: "ui://cocyrus/outline-proposal.html",
+    });
+    const outlineHtml = outlineResRead.body.result?.contents?.[0];
+    assert(
+      outlineHtml &&
+        outlineHtml.mimeType === "text/html;profile=mcp-app" &&
+        typeof outlineHtml.text === "string" &&
+        outlineHtml.text.includes("CocyrusOutlineApp") &&
+        outlineHtml.text.includes("app_apply_outline_proposal"),
+      `outline proposal resource HTML invalid: len=${outlineHtml?.text?.length}`
+    );
+
+    // Seed a parent heading with 2 sibling todos
+    const seed = await tool("create_blocks", {
+      page: "Outline Proposal Test",
+      blocks: [
+        {
+          content: "## Sprint Tasks",
+          children: [
+            { content: "TODO First task" },
+            { content: "TODO Second task", children: [{ content: "Existing subnote" }] },
+          ],
+        },
+      ],
+    });
+    assert(!seed.isError, `seed failed: ${seed.text}`);
+    const pageFlat0 = await tool("get_page", {
+      page: "Outline Proposal Test",
+      format: "flat",
+    });
+    const headingBlk = pageFlat0.json.blocks.find((b) => b.content === "## Sprint Tasks");
+    const firstBlk = pageFlat0.json.blocks.find((b) => b.content === "TODO First task");
+    const secondBlk = pageFlat0.json.blocks.find((b) => b.content === "TODO Second task");
+    const subnoteBlk = pageFlat0.json.blocks.find((b) => b.content === "Existing subnote");
+    assert(headingBlk && firstBlk && secondBlk && subnoteBlk, "seeded blocks found");
+
+    // 4a. Insert proposal positioned AFTER firstBlk (between first and second)
+    const propIns = await tool("propose_outline_edit", {
+      after_block_id: firstBlk.block_id,
+      blocks: [
+        {
+          content: "TODO Middle task #today",
+          children: [{ content: "Proposed detail" }],
+        },
+      ],
+      reason: "Insert new task between first and second",
+    });
+    assert(!propIns.isError && propIns.json.ok, `propose_outline_edit insert failed: ${propIns.text}`);
+    assert(!("ui_token" in propIns.json), "propose_outline_edit content must NOT leak ui_token");
+    const insSc = propIns.structuredContent;
+    assert(
+      insSc &&
+        insSc.mode === "insert" &&
+        insSc.parent_block_id === headingBlk.block_id &&
+        insSc.siblings_before.length === 1 &&
+        insSc.siblings_before[0].block_id === firstBlk.block_id &&
+        insSc.siblings_after.length === 1 &&
+        insSc.siblings_after[0].block_id === secondBlk.block_id &&
+        typeof insSc.ui_token === "string" &&
+        insSc.ui_token.length === 64,
+      `unexpected insert structuredContent: ${JSON.stringify(insSc)}`
+    );
+
+    // Verify Doc was NOT mutated before Apply
+    const pageFlatBeforeApply = await tool("get_page", {
+      page: "Outline Proposal Test",
+      format: "flat",
+    });
+    assert(
+      !pageFlatBeforeApply.json.blocks.some((b) => b.content.includes("Middle task")),
+      "propose_outline_edit must NOT mutate document before Apply"
+    );
+
+    // Reject bad ui_token
+    const badApply = await tool("app_apply_outline_proposal", {
+      proposal_id: insSc.proposal_id,
+      ui_token: "badtoken",
+      mode: "insert",
+      page_id: insSc.page_id,
+      parent_block_id: headingBlk.block_id,
+      after_block_id: firstBlk.block_id,
+      blocks: [{ content: "TODO Tampered" }],
+    });
+    assert(badApply.isError, "app_apply_outline_proposal must reject bad ui_token");
+
+    // Apply user-edited version (inserted BEFORE firstBlk after user nudged up)
+    const appliedIns = await tool("app_apply_outline_proposal", {
+      proposal_id: insSc.proposal_id,
+      ui_token: insSc.ui_token,
+      mode: "insert",
+      page_id: insSc.page_id,
+      parent_block_id: headingBlk.block_id,
+      position: "before",
+      before_block_id: firstBlk.block_id,
+      blocks: [
+        {
+          content: "TODO User-edited top task #today",
+          children: [{ content: "User-edited child" }],
+        },
+      ],
+      reason: insSc.reason,
+    });
+    assert(
+      !appliedIns.isError && appliedIns.structuredContent?.status === "applied",
+      `app_apply_outline_proposal insert failed: ${appliedIns.text}`
+    );
+
+    // Confirm exact placement (index 0 under headingBlk)
+    const pageTreeAfterIns = await tool("get_page", {
+      page: "Outline Proposal Test",
+      format: "tree",
+    });
+    const headingTree = pageTreeAfterIns.json.tree.find(
+      (b) => b.block_id === headingBlk.block_id
+    );
+    assert(
+      headingTree.children[0].content === "TODO User-edited top task #today" &&
+        headingTree.children[0].children[0].content === "User-edited child" &&
+        headingTree.children[1].block_id === firstBlk.block_id,
+      `unexpected tree order after insert apply: ${JSON.stringify(headingTree)}`
+    );
+
+    // Double-apply is rejected
+    const dupApply = await tool("app_apply_outline_proposal", {
+      proposal_id: insSc.proposal_id,
+      ui_token: insSc.ui_token,
+      mode: "insert",
+      page_id: insSc.page_id,
+      blocks: [{ content: "duplicate" }],
+    });
+    assert(dupApply.isError, "double-apply must fail");
+
+    // Revert via app_revert_outline_proposal
+    const reverted = await tool("app_revert_outline_proposal", {
+      proposal_id: insSc.proposal_id,
+      ui_token: insSc.ui_token,
+      edit_id: appliedIns.structuredContent.edit_id,
+    });
+    assert(
+      !reverted.isError && reverted.structuredContent?.status === "reverted",
+      `app_revert_outline_proposal failed: ${reverted.text}`
+    );
+    const pageAfterRev = await tool("get_page", {
+      page: "Outline Proposal Test",
+      format: "flat",
+    });
+    assert(
+      !pageAfterRev.json.blocks.some((b) => b.content.includes("User-edited top task")),
+      "reverted proposal blocks should be removed"
+    );
+
+    // 4b. Edit proposal on existing secondBlk (preserves existing child ID + adds new child)
+    const propEdit = await tool("propose_outline_edit", {
+      block_id: secondBlk.block_id,
+      todo_status: "DOING",
+      add_tags: ["today"],
+      reason: "Start second task today",
+    });
+    assert(!propEdit.isError, `propose_outline_edit edit failed: ${propEdit.text}`);
+    const editSc = propEdit.structuredContent;
+    assert(
+      editSc.mode === "edit" &&
+        editSc.proposed_block.content.includes("DOING Second task") &&
+        editSc.proposed_block.content.includes("#today") &&
+        editSc.proposed_block.children[0].block_id === subnoteBlk.block_id,
+      `unexpected edit structuredContent: ${JSON.stringify(editSc)}`
+    );
+
+    const appliedEdit = await tool("app_apply_outline_proposal", {
+      proposal_id: editSc.proposal_id,
+      ui_token: editSc.ui_token,
+      mode: "edit",
+      target_block_id: secondBlk.block_id,
+      edited_block: {
+        block_id: secondBlk.block_id,
+        content: "DOING Second task refined #today",
+        children: [
+          { block_id: subnoteBlk.block_id, content: "Updated existing subnote", children: [] },
+          { content: "Newly added subnote", children: [] },
+        ],
+      },
+      reason: "User refined edit",
+    });
+    assert(
+      !appliedEdit.isError && appliedEdit.structuredContent?.status === "applied",
+      `app_apply_outline_proposal edit failed: ${appliedEdit.text}`
+    );
+
+    const pageAfterEdit = await tool("get_page", {
+      page: "Outline Proposal Test",
+      format: "tree",
+    });
+    const headingAfterEdit = pageAfterEdit.json.tree.find(
+      (b) => b.block_id === headingBlk.block_id
+    );
+    const updatedSecond = headingAfterEdit.children.find(
+      (b) => b.block_id === secondBlk.block_id
+    );
+    assert(
+      updatedSecond &&
+        updatedSecond.content === "DOING Second task refined #today" &&
+        updatedSecond.children.length === 2 &&
+        updatedSecond.children[0].block_id === subnoteBlk.block_id &&
+        updatedSecond.children[0].content === "Updated existing subnote" &&
+        updatedSecond.children[1].content === "Newly added subnote",
+      `edit reconciliation mismatch: ${JSON.stringify(updatedSecond)}`
+    );
+
+    // 4c. Discard proposal
+    const propDisc = await tool("propose_outline_edit", {
+      parent_block_id: headingBlk.block_id,
+      content: "TODO Discarded item",
+    });
+    const discRes = await tool("app_discard_outline_proposal", {
+      proposal_id: propDisc.structuredContent.proposal_id,
+      ui_token: propDisc.structuredContent.ui_token,
+    });
+    assert(
+      !discRes.isError && discRes.structuredContent?.status === "discarded",
+      `app_discard_outline_proposal failed: ${discRes.text}`
+    );
+    const getDisc = await tool("app_get_outline_proposal", {
+      proposal_id: propDisc.structuredContent.proposal_id,
+    });
+    assert(getDisc.structuredContent?.status === "discarded", "discarded status persisted");
+
+    console.log(
+      "[PASS] MCP App outline edit proposal (insert/placement, edit/reconcile, revert, discard, ui_token)"
+    );
   } finally {
     await daemon.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });

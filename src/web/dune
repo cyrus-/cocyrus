@@ -1,6 +1,41 @@
-(executable
- (name main)
- (modes js)
+(library
+ (name cocyrus_web)
+ (wrapped false)
+ (modules
+  audio
+  dom_util
+  storage
+  state
+  render_inline
+  outliner_view
+  pomo_bar
+  sidebar_view
+  modal_view
+  main_pane_view)
  (libraries cocyrus_core cocyrus_sync cycommon.pure cycommon.web js_of_ocaml yojson)
  (preprocess
   (pps js_of_ocaml-ppx)))
+
+(executable
+ (name main)
+ (modes js)
+ (modules main)
+ (libraries cocyrus_web cocyrus_core cocyrus_sync cycommon.pure cycommon.web js_of_ocaml yojson)
+ (preprocess
+  (pps js_of_ocaml-ppx)))
+
+(executable
+ (name mcp_outline_main)
+ (modes js)
+ (modules mcp_outline_main)
+ (libraries cocyrus_web cocyrus_core cycommon.pure cycommon.web js_of_ocaml yojson)
+ (preprocess
+  (pps js_of_ocaml-ppx)))
+
+(rule
+ (targets outline_editor.bc.js)
+ (deps mcp_outline_main.bc.js)
+ (mode
+  (promote (until-clean) (into ../../sync/mcp_apps)))
+ (action
+  (copy %{deps} %{targets})))

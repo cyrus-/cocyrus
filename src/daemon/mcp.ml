@@ -23,6 +23,14 @@ type sent_draft_info = {
   sd_thread_block_id : string;
 }
 
+type outline_proposal_state = {
+  op_status : string;
+  op_edit_id : string;
+  op_block_id : string;
+  op_page_id : string;
+  op_block_url : Yojson.Safe.t;
+}
+
 type ctx = {
   get_doc : unit -> Doc.t;
   commit_doc : ?dirty:Doc.dirty_set -> prev:Doc.t -> next:Doc.t -> unit -> unit;
@@ -32,12 +40,16 @@ type ctx = {
   mail : Mail.t;
   ui_secret : string;
   read_email_draft_app_html : unit -> string option;
+  read_outline_proposal_app_html : unit -> string option;
   sent_drafts : (string, sent_draft_info) Hashtbl.t;
   sending_drafts : (string, unit) Hashtbl.t;
+  outline_proposals : (string, outline_proposal_state) Hashtbl.t;
 }
 
 let email_draft_app_uri = "ui://cocyrus/email-draft.html"
 let email_draft_app_mime = "text/html;profile=mcp-app"
+let outline_proposal_app_uri = "ui://cocyrus/outline-proposal.html"
+let outline_proposal_app_mime = "text/html;profile=mcp-app"
 
 let email_draft_app_resource_meta : Yojson.Safe.t =
   `Assoc
@@ -46,7 +58,7 @@ let email_draft_app_resource_meta : Yojson.Safe.t =
       ("com.google.antigravity/ui", `Assoc [ ("scrollable", `Bool false) ]);
     ]
 
-let email_draft_ui_token ~(secret : string) ~(block_id : string) : string =
+let hmac_ui_token ~(secret : string) ~(scope : string) ~(id : string) : string =
   let open Js_of_ocaml in
   let h =
     Js.Unsafe.meth_call (crypto_mod ()) "createHmac"
@@ -57,13 +69,13 @@ let email_draft_ui_token ~(secret : string) ~(block_id : string) : string =
   in
   ignore
     (Js.Unsafe.meth_call h "update"
-       [| Js.Unsafe.inject (Js.string ("email_draft:" ^ block_id)) |]);
+       [| Js.Unsafe.inject (Js.string (scope ^ ":" ^ id)) |]);
   Js.to_string
     (Js.Unsafe.meth_call h "digest" [| Js.Unsafe.inject (Js.string "hex") |])
 
-let verify_email_draft_ui_token ~(secret : string) ~(block_id : string)
+let verify_hmac_ui_token ~(secret : string) ~(scope : string) ~(id : string)
     ~(token : string) : bool =
-  let expected = email_draft_ui_token ~secret ~block_id in
+  let expected = hmac_ui_token ~secret ~scope ~id in
   let tok = String.trim token in
   if String.length tok <> String.length expected then false
   else
@@ -85,6 +97,20 @@ let verify_email_draft_ui_token ~(secret : string) ~(block_id : string)
     in
     Js.to_bool
       (Js.Unsafe.meth_call (crypto_mod ()) "timingSafeEqual" [| ba; bb |])
+
+let email_draft_ui_token ~(secret : string) ~(block_id : string) : string =
+  hmac_ui_token ~secret ~scope:"email_draft" ~id:block_id
+
+let verify_email_draft_ui_token ~(secret : string) ~(block_id : string)
+    ~(token : string) : bool =
+  verify_hmac_ui_token ~secret ~scope:"email_draft" ~id:block_id ~token
+
+let outline_proposal_ui_token ~(secret : string) ~(proposal_id : string) : string =
+  hmac_ui_token ~secret ~scope:"outline_proposal" ~id:proposal_id
+
+let verify_outline_proposal_ui_token ~(secret : string) ~(proposal_id : string)
+    ~(token : string) : bool =
+  verify_hmac_ui_token ~secret ~scope:"outline_proposal" ~id:proposal_id ~token
 
 (* Compact instructions returned on `initialize` to avoid bloating clients that
    re-display server instructions alongside every tool schema (#8). Full
@@ -1430,6 +1456,147 @@ let tools_list_json : Yojson.Safe.t =
           (`Assoc
             [ ("ui", `Assoc [ ("visibility", `List [ `String "app" ]) ]) ])
         ();
+      tool_def ~name:"propose_outline_edit"
+        ~description:
+          "Propose an addition (single node or nested outline subtree) or an edit to an existing Cocyrus block for the user to inspect in context, edit directly with Cocyrus's own outliner UI, adjust placement above/below siblings, and explicitly click Apply or Discard. Never modifies Cocyrus until the user clicks Apply."
+        ~properties:
+          [
+            ( "mode",
+              prop_enum [ "insert"; "edit" ]
+                "Optional mode: \"insert\" for new node(s) or \"edit\" to modify an existing block_id (auto-inferred from block_id if omitted)."
+            );
+            ( "block_id",
+              prop_str
+                "Existing block_id to edit (used for mode=\"edit\")."
+            );
+            ( "page",
+              prop_str
+                "Target page (page_id, title, \"today\", \"long-term-todos\", or \"YYYY-MM-DD\") for mode=\"insert\" when parent_block_id/before_block_id/after_block_id are omitted."
+            );
+            ( "parent_block_id",
+              prop_str
+                "Optional parent block ID (e.g. a category heading in Long-Term Todos) under which to propose inserting."
+            );
+            ( "position",
+              prop_enum [ "bottom"; "top"; "before"; "after" ]
+                "Proposed placement under parent (default: \"bottom\"; inferred automatically when before_block_id or after_block_id is passed)."
+            );
+            ( "before_block_id",
+              prop_str
+                "Optional sibling block_id to place the proposed node(s) immediately ABOVE."
+            );
+            ( "after_block_id",
+              prop_str
+                "Optional sibling block_id to place the proposed node(s) immediately BELOW."
+            );
+            ( "content",
+              prop_str
+                "Proposed text for a single new block (mode=\"insert\") or replacement text for an existing block (mode=\"edit\")."
+            );
+            ( "blocks",
+              `Assoc
+                [
+                  ("type", `String "array");
+                  ( "description",
+                    `String
+                      "Proposed nested outline to insert: array of { content: string, children?: [...] }."
+                  );
+                ] );
+            ( "children",
+              `Assoc
+                [
+                  ("type", `String "array");
+                  ( "description",
+                    `String
+                      "Optional proposed child outline when editing an existing block_id: array of { content: string, children?: [...] }."
+                  );
+                ] );
+            ( "todo_status",
+              prop_enum [ "TODO"; "DOING"; "DONE"; "none" ]
+                "Optional TODO status change applied to the proposed text."
+            );
+            ("add_tags", prop_str_arr "Optional tags to add to the proposed text.");
+            ("remove_tags", prop_str_arr "Optional tags to remove from the proposed text.");
+            ( "reason",
+              prop_str
+                "Short human-readable explanation shown on the proposal card and recorded in Recent AI Edits if applied."
+            );
+          ]
+        ~meta:
+          (`Assoc
+            [ ("ui", `Assoc [ ("resourceUri", `String outline_proposal_app_uri) ]) ])
+        ();
+      tool_def ~name:"app_get_outline_proposal"
+        ~description:
+          "MCP App UI internal tool (visibility: app only). Reads current status of an outline edit proposal. Do not call directly from a language model."
+        ~properties:
+          [ ("proposal_id", prop_str "Proposal ID to inspect.") ]
+        ~required:[ "proposal_id" ]
+        ~meta:
+          (`Assoc
+            [ ("ui", `Assoc [ ("visibility", `List [ `String "app" ]) ]) ])
+        ();
+      tool_def ~name:"app_apply_outline_proposal"
+        ~description:
+          "MCP App UI internal tool (visibility: app only). Applies the user-approved, possibly user-edited outline proposal to Cocyrus. Do not call directly from a language model."
+        ~properties:
+          [
+            ("proposal_id", prop_str "Proposal ID.");
+            ("ui_token", prop_str "UI authorization token issued to the inline proposal widget.");
+            ("mode", prop_enum [ "insert"; "edit" ] "Proposal mode.");
+            ("page_id", prop_str "Target page ID.");
+            ("parent_block_id", prop_str "Optional parent block ID.");
+            ("position", prop_str "Placement position: top, bottom, before, or after.");
+            ("before_block_id", prop_str "Optional sibling block ID to insert/move above.");
+            ("after_block_id", prop_str "Optional sibling block ID to insert/move below.");
+            ("target_block_id", prop_str "Existing block ID when mode=\"edit\".");
+            ("children_truncated", prop_bool "Whether existing nested children were truncated in the preview.");
+            ( "blocks",
+              `Assoc
+                [
+                  ("type", `String "array");
+                  ("description", `String "Final edited blocks for mode=\"insert\".");
+                ] );
+            ( "edited_block",
+              `Assoc
+                [
+                  ("type", `String "object");
+                  ("description", `String "Final edited block tree for mode=\"edit\".");
+                ] );
+            ("reason", prop_str "Reason recorded in Recent AI Edits.");
+          ]
+        ~required:[ "proposal_id"; "ui_token"; "mode" ]
+        ~meta:
+          (`Assoc
+            [ ("ui", `Assoc [ ("visibility", `List [ `String "app" ]) ]) ])
+        ();
+      tool_def ~name:"app_revert_outline_proposal"
+        ~description:
+          "MCP App UI internal tool (visibility: app only). Undoes an applied outline proposal via Agent_log revert. Do not call directly from a language model."
+        ~properties:
+          [
+            ("proposal_id", prop_str "Proposal ID.");
+            ("ui_token", prop_str "UI authorization token.");
+            ("edit_id", prop_str "Agent_log edit_id returned by app_apply_outline_proposal.");
+          ]
+        ~required:[ "proposal_id"; "ui_token"; "edit_id" ]
+        ~meta:
+          (`Assoc
+            [ ("ui", `Assoc [ ("visibility", `List [ `String "app" ]) ]) ])
+        ();
+      tool_def ~name:"app_discard_outline_proposal"
+        ~description:
+          "MCP App UI internal tool (visibility: app only). Marks an outline proposal discarded without modifying Cocyrus. Do not call directly from a language model."
+        ~properties:
+          [
+            ("proposal_id", prop_str "Proposal ID.");
+            ("ui_token", prop_str "UI authorization token.");
+          ]
+        ~required:[ "proposal_id"; "ui_token" ]
+        ~meta:
+          (`Assoc
+            [ ("ui", `Assoc [ ("visibility", `List [ `String "app" ]) ]) ])
+        ();
     ]
 
 (* ---------- Tool execution ---------- *)
@@ -1860,6 +2027,83 @@ let group_hits_by_page (hits : Yojson.Safe.t list) : Yojson.Safe.t =
                      ("hit_count", `Int (List.length page_hits));
                      ("hits", `List page_hits);
                    ])))
+
+let revert_edit_hook :
+    (ctx ->
+    string ->
+    (string, [ `Conflict of Yojson.Safe.t | `Msg of string ]) result)
+    ref =
+  ref (fun _ _ -> Error (`Msg "revert_edit not initialized"))
+
+type edited_node_spec = {
+  en_id : string option;
+  en_content : string;
+  en_children : edited_node_spec list;
+}
+
+let rec parse_edited_node_spec : Yojson.Safe.t -> edited_node_spec option = function
+  | `String s -> Some { en_id = None; en_content = s; en_children = [] }
+  | `Assoc _ as obj ->
+      let bid_opt =
+        match get_str_opt obj "block_id" with
+        | Some s when String.trim s <> "" -> Some (String.trim s)
+        | _ -> None
+      in
+      let content = get_str obj "content" "" in
+      let children =
+        match assoc_opt "children" obj with
+        | Some (`List xs) -> List.filter_map parse_edited_node_spec xs
+        | _ -> []
+      in
+      Some { en_id = bid_opt; en_content = content; en_children = children }
+  | _ -> None
+
+let rec collect_spec_json (spec : block_spec) : Yojson.Safe.t =
+  `Assoc
+    [
+      ("content", `String spec.spec_content);
+      ("children", `List (List.map collect_spec_json spec.spec_children));
+    ]
+
+let collect_existing_subtree_for_proposal (doc : Doc.t) ~(max_depth : int)
+    ~(max_nodes : int) (root_id : Doc.block_id) :
+    Yojson.Safe.t list * bool * int =
+  let count = ref 0 in
+  let truncated = ref false in
+  let omitted = ref 0 in
+  let rec count_all bid =
+    match Doc.get_block doc bid with
+    | None -> 0
+    | Some b when b.archived -> 0
+    | Some b ->
+        1
+        + List.fold_left (fun acc cid -> acc + count_all cid) 0 b.children
+  in
+  let rec walk depth bid =
+    match Doc.get_block doc bid with
+    | None -> None
+    | Some b when b.archived -> None
+    | Some b ->
+        if !count >= max_nodes || depth > max_depth then (
+          truncated := true;
+          omitted := !omitted + count_all bid;
+          None)
+        else (
+          incr count;
+          let kids = List.filter_map (walk (depth + 1)) b.children in
+          Some
+            (`Assoc
+              [
+                ("block_id", `String b.id);
+                ("content", `String b.content);
+                ("children", `List kids);
+              ]))
+  in
+  match Doc.get_block doc root_id with
+  | None -> ([], false, 0)
+  | Some rb ->
+      let kids = List.filter_map (walk 1) rb.children in
+      (kids, !truncated, !omitted)
 
 let is_mutation_tool = function
   | "create_blocks" | "update_block" | "move_block" | "archive_block"
@@ -4206,6 +4450,856 @@ and call_tool_inner ~(tm : timing) ?public_origin (ctx : ctx) ~(name : string)
                  ~structured_json:payload ())
         | Some _ -> cb (tool_err ("Block is not an email draft: " ^ bid))
         | None -> cb (tool_err ("Email draft block not found: " ^ bid)))
+  | "propose_outline_edit" -> (
+      let raw_block_id = String.trim (get_str args "block_id" "") in
+      let mode_str =
+        match get_str_opt args "mode" with
+        | Some s when String.lowercase_ascii (String.trim s) = "edit" -> "edit"
+        | Some s when String.lowercase_ascii (String.trim s) = "insert" ->
+            "insert"
+        | _ -> if raw_block_id <> "" then "edit" else "insert"
+      in
+      let reason = String.trim (get_str args "reason" "") in
+      let apply_text_mods base_text =
+        let c1 =
+          match get_str_opt args "todo_status" with
+          | Some "TODO" -> Syntax.set_todo_state base_text Syntax.Todo
+          | Some "DOING" -> Syntax.set_todo_state base_text Syntax.Doing
+          | Some "DONE" -> Syntax.set_todo_state base_text Syntax.Done
+          | Some "none" -> strip_todo_prefix base_text
+          | _ -> base_text
+        in
+        let c2 =
+          List.fold_left
+            (fun acc tag -> Syntax.add_tag ~tag acc)
+            c1 (get_str_list args "add_tags")
+        in
+        List.fold_left
+          (fun acc tag -> Syntax.remove_tag ~tag acc)
+          c2 (get_str_list args "remove_tags")
+      in
+      let sib_json (bid : string) =
+        match Doc.get_block doc bid with
+        | None -> None
+        | Some b when b.archived -> None
+        | Some b ->
+            let vis_kids =
+              List.filter
+                (fun cid ->
+                  match Doc.get_block doc cid with
+                  | Some cb -> not cb.archived
+                  | None -> false)
+                b.children
+            in
+            Some
+              (`Assoc
+                [
+                  ("block_id", `String b.id);
+                  ("content", `String b.content);
+                  ("child_count", `Int (List.length vis_kids));
+                ])
+      in
+      let slice_neighbors ~vis_ids ~idx_before_end ~idx_after_start =
+        let arr = Array.of_list vis_ids in
+        let n = Array.length arr in
+        let before_start = max 0 (idx_before_end - 3) in
+        let more_before = before_start in
+        let before_rev = ref [] in
+        for i = before_start to min (n - 1) (idx_before_end - 1) do
+          match sib_json arr.(i) with
+          | Some j -> before_rev := j :: !before_rev
+          | None -> ()
+        done;
+        let after_end = min n (idx_after_start + 3) in
+        let more_after = max 0 (n - after_end) in
+        let after_rev = ref [] in
+        for i = max 0 idx_after_start to after_end - 1 do
+          match sib_json arr.(i) with
+          | Some j -> after_rev := j :: !after_rev
+          | None -> ()
+        done;
+        (List.rev !before_rev, List.rev !after_rev, more_before, more_after)
+      in
+      let page_titles =
+        Doc.all_pages doc
+        |> List.map (fun (p : Doc.page) -> p.title)
+        |> List.sort_uniq String.compare
+        |> take_list 150
+        |> List.map (fun s -> `String s)
+      in
+      let proposal_id = Id.fresh ~prefix:"prop" () in
+      let ui_token =
+        outline_proposal_ui_token ~secret:ctx.ui_secret ~proposal_id
+      in
+      if mode_str = "edit" then
+        if raw_block_id = "" then
+          cb (tool_err "Provide block_id when mode=\"edit\".")
+        else
+          match Doc.get_block doc raw_block_id with
+          | None -> cb (tool_err ("Block not found: " ^ raw_block_id))
+          | Some orig_blk ->
+              let pid, ptitle, crumb_parent =
+                breadcrumb_of_block doc raw_block_id
+              in
+              let breadcrumb =
+                if crumb_parent <> "" then ptitle ^ " > " ^ crumb_parent
+                else ptitle
+              in
+              let parent_ref_opt = Doc.find_parent doc raw_block_id in
+              let parent_bid_opt, parent_content, all_sibs =
+                match parent_ref_opt with
+                | Some (Doc.Block_parent pbid) ->
+                    let pc =
+                      match Doc.get_block doc pbid with
+                      | Some pb -> pb.content
+                      | None -> ""
+                    in
+                    (Some pbid, pc, Ops.get_children doc (Doc.Block_parent pbid))
+                | Some (Doc.Page_root rpid) ->
+                    (None, "", Ops.get_children doc (Doc.Page_root rpid))
+                | None -> (None, "", [])
+              in
+              let vis_sibs =
+                List.filter
+                  (fun sid ->
+                    sid = raw_block_id
+                    ||
+                    match Doc.get_block doc sid with
+                    | Some sb -> not sb.archived
+                    | None -> false)
+                  all_sibs
+              in
+              let self_idx =
+                Option.value (Ops.list_index_of raw_block_id vis_sibs)
+                  ~default:0
+              in
+              let sibs_before, sibs_after, more_before, more_after =
+                slice_neighbors ~vis_ids:vis_sibs ~idx_before_end:self_idx
+                  ~idx_after_start:(self_idx + 1)
+              in
+              let base_content =
+                match get_str_opt args "content" with
+                | Some s -> s
+                | None -> orig_blk.content
+              in
+              let proposed_content = apply_text_mods base_content in
+              let proposed_children, children_truncated, truncated_count =
+                match assoc_opt "children" args with
+                | Some (`List xs) ->
+                    let specs = List.filter_map parse_block_spec xs in
+                    (List.map collect_spec_json specs, false, 0)
+                | _ ->
+                    collect_existing_subtree_for_proposal doc ~max_depth:4
+                      ~max_nodes:40 raw_block_id
+              in
+              let proposed_block_json =
+                `Assoc
+                  [
+                    ("block_id", `String raw_block_id);
+                    ("content", `String proposed_content);
+                    ("children", `List proposed_children);
+                  ]
+              in
+              Hashtbl.replace ctx.outline_proposals proposal_id
+                {
+                  op_status = "pending";
+                  op_edit_id = "";
+                  op_block_id = raw_block_id;
+                  op_page_id = pid;
+                  op_block_url =
+                    make_block_url public_origin ~page_id:pid
+                      ~block_id:raw_block_id;
+                };
+              let content_fields =
+                [
+                  ("ok", `Bool true);
+                  ("proposal_id", `String proposal_id);
+                  ("status", `String "pending");
+                  ("mode", `String "edit");
+                  ("block_id", `String raw_block_id);
+                  ("page_id", `String pid);
+                  ("page_title", `String ptitle);
+                  ("breadcrumb", `String breadcrumb);
+                  ("original_content", `String orig_blk.content);
+                  ("proposed_content", `String proposed_content);
+                  ("reason", `String reason);
+                ]
+                @ receipt_url_fields ~public_origin ~page_id:pid
+                    ~block_id:raw_block_id ()
+              in
+              let structured_fields =
+                content_fields
+                @ [
+                    ("target_block_id", `String raw_block_id);
+                    ( "parent_block_id",
+                      match parent_bid_opt with
+                      | Some p -> `String p
+                      | None -> `Null );
+                    ("parent_content", `String parent_content);
+                    ("position", `String "in_place");
+                    ("siblings_before", `List sibs_before);
+                    ("siblings_after", `List sibs_after);
+                    ("more_before", `Int more_before);
+                    ("more_after", `Int more_after);
+                    ("proposed_block", proposed_block_json);
+                    ("children_truncated", `Bool children_truncated);
+                    ("truncated_child_count", `Int truncated_count);
+                    ("page_titles", `List page_titles);
+                    ("ui_token", `String ui_token);
+                  ]
+              in
+              cb
+                (tool_ok_structured ~tm
+                   ~content_json:(`Assoc content_fields)
+                   ~structured_json:(`Assoc structured_fields) ())
+      else
+        let raw_specs =
+          match assoc_opt "blocks" args with
+          | Some (`List xs) when xs <> [] -> List.filter_map parse_block_spec xs
+          | _ -> (
+              match get_str_opt args "content" with
+              | Some c -> [ { spec_content = apply_text_mods c; spec_children = [] } ]
+              | None -> [])
+        in
+        if raw_specs = [] then
+          cb (tool_err "Provide \"content\" or \"blocks\" for propose_outline_edit.")
+        else
+          let before_bid = String.trim (get_str args "before_block_id" "") in
+          let after_bid = String.trim (get_str args "after_block_id" "") in
+          let parent_bid_arg = String.trim (get_str args "parent_block_id" "") in
+          let page_arg = String.trim (get_str args "page" "") in
+          let pos_arg = String.lowercase_ascii (String.trim (get_str args "position" "bottom")) in
+          let anchor_bid =
+            if before_bid <> "" then Some (`Before, before_bid)
+            else if after_bid <> "" then Some (`After, after_bid)
+            else None
+          in
+          let target_res =
+            match anchor_bid with
+            | Some (dir, abid) -> (
+                match Doc.find_parent doc abid with
+                | None -> Error ("Anchor sibling block not found: " ^ abid)
+                | Some (Doc.Block_parent pbid) ->
+                    let pid, ptitle, crumb = breadcrumb_of_block doc pbid in
+                    let pcontent =
+                      match Doc.get_block doc pbid with
+                      | Some pb -> pb.content
+                      | None -> ""
+                    in
+                    let p_label = String.trim (Syntax.plain_label pcontent) in
+                    let full_crumb =
+                      let parts =
+                        List.filter (fun s -> s <> "") [ ptitle; crumb; p_label ]
+                      in
+                      String.concat " > " parts
+                    in
+                    Ok
+                      ( pid,
+                        ptitle,
+                        full_crumb,
+                        Some pbid,
+                        pcontent,
+                        Ops.get_children doc (Doc.Block_parent pbid),
+                        Some (dir, abid) )
+                | Some (Doc.Page_root pid) ->
+                    let ptitle =
+                      match Doc.get_page doc pid with
+                      | Some p -> p.title
+                      | None -> pid
+                    in
+                    Ok
+                      ( pid,
+                        ptitle,
+                        ptitle,
+                        None,
+                        "",
+                        Ops.get_children doc (Doc.Page_root pid),
+                        Some (dir, abid) ))
+            | None ->
+                if parent_bid_arg <> "" then
+                  match Doc.get_block doc parent_bid_arg with
+                  | None -> Error ("Parent block not found: " ^ parent_bid_arg)
+                  | Some pb ->
+                      let pid, ptitle, crumb =
+                        breadcrumb_of_block doc parent_bid_arg
+                      in
+                      let p_label = String.trim (Syntax.plain_label pb.content) in
+                      let full_crumb =
+                        let parts =
+                          List.filter (fun s -> s <> "") [ ptitle; crumb; p_label ]
+                        in
+                        String.concat " > " parts
+                      in
+                      Ok
+                        ( pid,
+                          ptitle,
+                          full_crumb,
+                          Some parent_bid_arg,
+                          pb.content,
+                          pb.children,
+                          None )
+                else if page_arg <> "" then
+                  match resolve_page doc page_arg with
+                  | Some p ->
+                      Ok (p.id, p.title, p.title, None, "", p.children, None)
+                  | None ->
+                      Ok (page_arg, page_arg, page_arg, None, "", [], None)
+                else
+                  Error
+                    "Provide parent_block_id, before_block_id, after_block_id, or page."
+          in
+          match target_res with
+          | Error msg -> cb (tool_err msg)
+          | Ok (pid, ptitle, breadcrumb, parent_bid_opt, parent_content, all_sibs, anchor_opt) ->
+              let vis_sibs =
+                List.filter
+                  (fun sid ->
+                    match Doc.get_block doc sid with
+                    | Some sb -> not sb.archived
+                    | None -> false)
+                  all_sibs
+              in
+              let ins_idx, eff_pos =
+                match anchor_opt with
+                | Some (`Before, abid) ->
+                    let idx =
+                      Option.value (Ops.list_index_of abid vis_sibs) ~default:0
+                    in
+                    (idx, "before")
+                | Some (`After, abid) ->
+                    let idx =
+                      match Ops.list_index_of abid vis_sibs with
+                      | Some i -> i + 1
+                      | None -> List.length vis_sibs
+                    in
+                    (idx, "after")
+                | None ->
+                    if pos_arg = "top" then (0, "top")
+                    else (List.length vis_sibs, "bottom")
+              in
+              let sibs_before, sibs_after, more_before, more_after =
+                slice_neighbors ~vis_ids:vis_sibs ~idx_before_end:ins_idx
+                  ~idx_after_start:ins_idx
+              in
+              let proposed_blocks_json = List.map collect_spec_json raw_specs in
+              Hashtbl.replace ctx.outline_proposals proposal_id
+                {
+                  op_status = "pending";
+                  op_edit_id = "";
+                  op_block_id = "";
+                  op_page_id = pid;
+                  op_block_url = make_page_url public_origin pid;
+                };
+              let content_fields =
+                [
+                  ("ok", `Bool true);
+                  ("proposal_id", `String proposal_id);
+                  ("status", `String "pending");
+                  ("mode", `String "insert");
+                  ("page_id", `String pid);
+                  ("page_title", `String ptitle);
+                  ("breadcrumb", `String breadcrumb);
+                  ("position", `String eff_pos);
+                  ("reason", `String reason);
+                ]
+                @ receipt_url_fields ~public_origin ~page_id:pid
+                    ?block_id:parent_bid_opt ()
+              in
+              let structured_fields =
+                content_fields
+                @ [
+                    ( "parent_block_id",
+                      match parent_bid_opt with
+                      | Some p -> `String p
+                      | None -> `Null );
+                    ("parent_content", `String parent_content);
+                    ("siblings_before", `List sibs_before);
+                    ("siblings_after", `List sibs_after);
+                    ("more_before", `Int more_before);
+                    ("more_after", `Int more_after);
+                    ("proposed_blocks", `List proposed_blocks_json);
+                    ("page_titles", `List page_titles);
+                    ("ui_token", `String ui_token);
+                  ]
+              in
+              cb
+                (tool_ok_structured ~tm
+                   ~content_json:(`Assoc content_fields)
+                   ~structured_json:(`Assoc structured_fields) ()))
+  | "app_get_outline_proposal" -> (
+      let pid = String.trim (get_str args "proposal_id" "") in
+      if pid = "" then cb (tool_err "Missing proposal_id.")
+      else
+        let payload =
+          match Hashtbl.find_opt ctx.outline_proposals pid with
+          | Some st ->
+              `Assoc
+                [
+                  ("ok", `Bool true);
+                  ("proposal_id", `String pid);
+                  ("status", `String st.op_status);
+                  ("edit_id", `String st.op_edit_id);
+                  ("block_id", `String st.op_block_id);
+                  ("page_id", `String st.op_page_id);
+                  ("block_url", st.op_block_url);
+                ]
+          | None ->
+              `Assoc
+                [
+                  ("ok", `Bool true);
+                  ("proposal_id", `String pid);
+                  ("status", `String "pending");
+                ]
+        in
+        cb
+          (tool_ok_structured ~tm ~content_json:payload
+             ~structured_json:payload ()))
+  | "app_apply_outline_proposal" -> (
+      let proposal_id = String.trim (get_str args "proposal_id" "") in
+      let token = get_str args "ui_token" "" in
+      let mode_str = String.lowercase_ascii (String.trim (get_str args "mode" "insert")) in
+      let reason = String.trim (get_str args "reason" "") in
+      if proposal_id = "" then cb (tool_err "Missing proposal_id.")
+      else if
+        not
+          (verify_outline_proposal_ui_token ~secret:ctx.ui_secret ~proposal_id
+             ~token)
+      then cb (tool_err "Invalid or missing UI token for applying outline proposal.")
+      else
+        match Hashtbl.find_opt ctx.outline_proposals proposal_id with
+        | Some { op_status = "applied"; _ } ->
+            cb (tool_err "This outline proposal has already been applied.")
+        | Some { op_status = "discarded"; _ } ->
+            cb (tool_err "This outline proposal was discarded.")
+        | _ ->
+            if mode_str = "insert" then (
+              let specs =
+                match assoc_opt "blocks" args with
+                | Some (`List xs) -> List.filter_map parse_block_spec xs
+                | _ -> []
+              in
+              if specs = [] then cb (tool_err "No blocks to insert.")
+              else
+                let parent_bid_opt =
+                  match get_str_opt args "parent_block_id" with
+                  | Some s when String.trim s <> "" -> Some (String.trim s)
+                  | _ -> None
+                in
+                let page_spec = String.trim (get_str args "page_id" "") in
+                let before_bid = String.trim (get_str args "before_block_id" "") in
+                let after_bid = String.trim (get_str args "after_block_id" "") in
+                let pos_str =
+                  String.lowercase_ascii (String.trim (get_str args "position" "bottom"))
+                in
+                let target_res =
+                  match parent_bid_opt with
+                  | Some pbid -> (
+                      match Doc.get_block doc pbid with
+                      | None -> Error ("Parent block not found: " ^ pbid)
+                      | Some _ ->
+                          let pid, ptitle, _ = breadcrumb_of_block doc pbid in
+                          Ok (doc, Doc.Block_parent pbid, pid, ptitle))
+                  | None -> (
+                      match ensure_target_page ~now doc page_spec with
+                      | Error e -> Error e
+                      | Ok (d', p) -> Ok (d', Doc.Page_root p.id, p.id, p.title))
+                in
+                match target_res with
+                | Error e -> cb (tool_err e)
+                | Ok (doc0, parent_ref, pid, ptitle) ->
+                    let t_mut0 = perf_now_ms () in
+                    let (next_doc, root_ids, all_created), dirty =
+                      Doc.track_mutations (fun () ->
+                          let d_after, rids_rev, all_rev =
+                            List.fold_left
+                              (fun (d, rids, all_ids) sp ->
+                                let d', rid, sub = insert_spec_tree ~now d sp in
+                                (d', rid :: rids, List.rev_append sub all_ids))
+                              (doc0, [], []) specs
+                          in
+                          let root_ids = List.rev rids_rev in
+                          let all_created = List.rev all_rev in
+                          let cur_kids = Ops.get_children d_after parent_ref in
+                          let rec drop n xs =
+                            if n <= 0 then xs
+                            else match xs with [] -> [] | _ :: r -> drop (n - 1) r
+                          in
+                          let next_kids =
+                            if before_bid <> "" then
+                              match Ops.list_index_of before_bid cur_kids with
+                              | Some idx ->
+                                  take_list idx cur_kids @ root_ids @ drop idx cur_kids
+                              | None -> root_ids @ cur_kids
+                            else if after_bid <> "" then
+                              match Ops.list_index_of after_bid cur_kids with
+                              | Some idx ->
+                                  take_list (idx + 1) cur_kids @ root_ids @ drop (idx + 1) cur_kids
+                              | None -> cur_kids @ root_ids
+                            else if pos_str = "top" then root_ids @ cur_kids
+                            else cur_kids @ root_ids
+                          in
+                          let d_final =
+                            Ops.list_replace_children d_after parent_ref next_kids
+                          in
+                          let d_final =
+                            match parent_ref with
+                            | Doc.Block_parent pbid -> (
+                                match Doc.get_block d_final pbid with
+                                | Some pb when pb.collapsed ->
+                                    Ops.put_block d_final
+                                      { pb with collapsed = false; updated_at = now }
+                                | _ -> d_final)
+                            | Doc.Page_root _ -> d_final
+                          in
+                          (d_final, root_ids, all_created))
+                    in
+                    tm.mutation_ms <- tm.mutation_ms +. (perf_now_ms () -. t_mut0);
+                    commit_tracked ~prev:doc ~next:next_doc ~dirty;
+                    let primary_bid =
+                      match root_ids with hd :: _ -> hd | [] -> ""
+                    in
+                    let _, _, crumb =
+                      if primary_bid <> "" then
+                        breadcrumb_of_block next_doc primary_bid
+                      else (pid, ptitle, "")
+                    in
+                    let summary =
+                      if reason <> "" then reason
+                      else
+                        Printf.sprintf "Added %d proposed block(s) to %s"
+                          (List.length all_created) ptitle
+                    in
+                    let entry =
+                      Agent_log.record ctx.agent_log
+                        ~tool:"propose_outline_edit"
+                        ~action:"Applied proposed outline addition" ~summary
+                        ~page_id:pid ~page_title:ptitle ~block_id:primary_bid
+                        ~breadcrumb:crumb ~created_block_ids:all_created
+                        ~undo_ops:[ Agent_log.Undo_delete_blocks all_created ]
+                        ()
+                    in
+                    let block_url =
+                      make_block_url public_origin ~page_id:pid
+                        ~block_id:primary_bid
+                    in
+                    Hashtbl.replace ctx.outline_proposals proposal_id
+                      {
+                        op_status = "applied";
+                        op_edit_id = entry.id;
+                        op_block_id = primary_bid;
+                        op_page_id = pid;
+                        op_block_url = block_url;
+                      };
+                    let payload =
+                      `Assoc
+                        ([
+                           ("ok", `Bool true);
+                           ("status", `String "applied");
+                           ("proposal_id", `String proposal_id);
+                           ("edit_id", `String entry.id);
+                           ("block_id", `String primary_bid);
+                           ("page_id", `String pid);
+                           ("page_title", `String ptitle);
+                           ("created_count", `Int (List.length all_created));
+                         ]
+                        @ receipt_url_fields ~public_origin ~page_id:pid
+                            ~block_id:primary_bid ~root_ids ())
+                    in
+                    cb
+                      (tool_ok_structured ~tm ~content_json:payload
+                         ~structured_json:payload ()))
+            else
+              let target_bid = String.trim (get_str args "target_block_id" "") in
+              let children_truncated =
+                Option.value (get_bool_opt args "children_truncated") ~default:false
+              in
+              let before_bid = String.trim (get_str args "before_block_id" "") in
+              let after_bid = String.trim (get_str args "after_block_id" "") in
+              let edited_opt =
+                match assoc_opt "edited_block" args with
+                | Some eb -> parse_edited_node_spec eb
+                | None -> None
+              in
+              match (Doc.get_block doc target_bid, edited_opt) with
+              | None, _ -> cb (tool_err ("Target block not found: " ^ target_bid))
+              | _, None -> cb (tool_err "Missing edited_block payload.")
+              | Some orig_blk, Some { en_content = new_root_content; en_children = new_children_specs; _ } ->
+                  let orig_descendants = Hashtbl.create 32 in
+                  let rec collect_desc bid =
+                    match Doc.get_block doc bid with
+                    | None -> ()
+                    | Some b ->
+                        List.iter
+                          (fun cid ->
+                            Hashtbl.replace orig_descendants cid ();
+                            collect_desc cid)
+                          b.children
+                  in
+                  collect_desc target_bid;
+                  let used_ids = Hashtbl.create 32 in
+                  let created_ids = ref [] in
+                  let undo_ops = ref [] in
+                  let t_mut0 = perf_now_ms () in
+                  let next_doc, dirty =
+                    Doc.track_mutations (fun () ->
+                        let rec reconcile_children d specs =
+                          List.fold_left
+                            (fun (acc_d, ids_rev) { en_id = bid_opt; en_content = c_txt; en_children = sub_specs } ->
+                              let acc_d1, sub_ids =
+                                reconcile_children acc_d sub_specs
+                              in
+                              match bid_opt with
+                              | Some eid
+                                when Hashtbl.mem orig_descendants eid
+                                     && not (Hashtbl.mem used_ids eid) -> (
+                                  Hashtbl.replace used_ids eid ();
+                                  match Doc.get_block acc_d1 eid with
+                                  | Some ob ->
+                                      if ob.content <> c_txt then
+                                        undo_ops :=
+                                          Agent_log.Undo_restore_block
+                                            {
+                                              block_id = eid;
+                                              content = ob.content;
+                                              archived = ob.archived;
+                                              snoozed_until = ob.snoozed_until;
+                                              after_content = Some c_txt;
+                                              after_archived = None;
+                                            }
+                                          :: !undo_ops;
+                                      let d_u =
+                                        if ob.content <> c_txt then
+                                          Ops.update_block_content ~now acc_d1
+                                            eid c_txt
+                                        else acc_d1
+                                      in
+                                      let d_c =
+                                        match Doc.get_block d_u eid with
+                                        | Some ob2 when ob2.children <> sub_ids ->
+                                            Ops.put_block d_u
+                                              { ob2 with children = sub_ids; updated_at = now }
+                                        | _ -> d_u
+                                      in
+                                      (d_c, eid :: ids_rev)
+                                  | None ->
+                                      let nb =
+                                        Ops.make_block ~now ~children:sub_ids c_txt
+                                      in
+                                      created_ids := nb.id :: !created_ids;
+                                      (Ops.put_block acc_d1 nb, nb.id :: ids_rev))
+                              | _ ->
+                                  let nb =
+                                    Ops.make_block ~now ~children:sub_ids c_txt
+                                  in
+                                  created_ids := nb.id :: !created_ids;
+                                  (Ops.put_block acc_d1 nb, nb.id :: ids_rev))
+                            (d, []) specs
+                          |> fun (d_out, ids_rev) -> (d_out, List.rev ids_rev)
+                        in
+                        if orig_blk.content <> new_root_content then
+                          undo_ops :=
+                            Agent_log.Undo_restore_block
+                              {
+                                block_id = target_bid;
+                                content = orig_blk.content;
+                                archived = orig_blk.archived;
+                                snoozed_until = orig_blk.snoozed_until;
+                                after_content = Some new_root_content;
+                                after_archived = None;
+                              }
+                            :: !undo_ops;
+                        let d1 =
+                          if orig_blk.content <> new_root_content then
+                            Ops.update_block_content ~now doc target_bid
+                              new_root_content
+                          else doc
+                        in
+                        let d2 =
+                          if children_truncated then d1
+                          else
+                            let d_rec, new_child_ids =
+                              reconcile_children d1 new_children_specs
+                            in
+                            let archived_kids =
+                              List.filter
+                                (fun cid ->
+                                  match Doc.get_block doc cid with
+                                  | Some cb -> cb.archived
+                                  | None -> false)
+                                orig_blk.children
+                            in
+                            let final_kids = new_child_ids @ archived_kids in
+                            let d_put =
+                              match Doc.get_block d_rec target_bid with
+                              | Some tb when tb.children <> final_kids ->
+                                  Ops.put_block d_rec
+                                    { tb with children = final_kids; updated_at = now }
+                              | _ -> d_rec
+                            in
+                            let to_delete =
+                              Hashtbl.fold
+                                (fun cid () acc ->
+                                  if Hashtbl.mem used_ids cid then acc
+                                  else
+                                    match Doc.get_block doc cid with
+                                    | Some cb when not cb.archived -> cid :: acc
+                                    | _ -> acc)
+                                orig_descendants []
+                            in
+                            if to_delete <> [] then
+                              Ops.remove_blocks d_put to_delete
+                            else d_put
+                        in
+                        let d3 =
+                          if before_bid = "" && after_bid = "" then d2
+                          else
+                            match Doc.find_parent d2 target_bid with
+                            | None -> d2
+                            | Some pref ->
+                                let cur_kids = Ops.get_children d2 pref in
+                                let without_self =
+                                  Ops.list_remove target_bid cur_kids
+                                in
+                                let target_idx_opt =
+                                  if before_bid <> "" then
+                                    Ops.list_index_of before_bid without_self
+                                  else
+                                    match Ops.list_index_of after_bid without_self with
+                                    | Some i -> Some (i + 1)
+                                    | None -> None
+                                in
+                                match target_idx_opt with
+                                | None -> d2
+                                | Some idx ->
+                                    let reordered =
+                                      Ops.list_insert_at idx target_bid
+                                        without_self
+                                    in
+                                    if reordered = cur_kids then d2
+                                    else (
+                                      (match capture_position_undo doc target_bid with
+                                      | Some uo -> undo_ops := uo :: !undo_ops
+                                      | None -> ());
+                                      Ops.list_replace_children d2 pref reordered)
+                        in
+                        d3)
+                  in
+                  tm.mutation_ms <- tm.mutation_ms +. (perf_now_ms () -. t_mut0);
+                  commit_tracked ~prev:doc ~next:next_doc ~dirty;
+                  let pid, ptitle, crumb =
+                    breadcrumb_of_block next_doc target_bid
+                  in
+                  let final_undo =
+                    (if !created_ids <> [] then
+                       [ Agent_log.Undo_delete_blocks (List.rev !created_ids) ]
+                     else [])
+                    @ List.rev !undo_ops
+                  in
+                  let summary =
+                    if reason <> "" then reason
+                    else Printf.sprintf "Updated block on %s" ptitle
+                  in
+                  let entry =
+                    Agent_log.record ctx.agent_log ~tool:"propose_outline_edit"
+                      ~action:"Applied proposed outline edit" ~summary
+                      ~page_id:pid ~page_title:ptitle ~block_id:target_bid
+                      ~breadcrumb:crumb ~before_content:orig_blk.content
+                      ~after_content:new_root_content
+                      ~created_block_ids:(List.rev !created_ids)
+                      ~undo_ops:final_undo ()
+                  in
+                  let block_url =
+                    make_block_url public_origin ~page_id:pid
+                      ~block_id:target_bid
+                  in
+                  Hashtbl.replace ctx.outline_proposals proposal_id
+                    {
+                      op_status = "applied";
+                      op_edit_id = entry.id;
+                      op_block_id = target_bid;
+                      op_page_id = pid;
+                      op_block_url = block_url;
+                    };
+                  let payload =
+                    `Assoc
+                      ([
+                         ("ok", `Bool true);
+                         ("status", `String "applied");
+                         ("proposal_id", `String proposal_id);
+                         ("edit_id", `String entry.id);
+                         ("block_id", `String target_bid);
+                         ("page_id", `String pid);
+                         ("page_title", `String ptitle);
+                       ]
+                      @ receipt_url_fields ~public_origin ~page_id:pid
+                          ~block_id:target_bid ())
+                  in
+                  cb
+                    (tool_ok_structured ~tm ~content_json:payload
+                       ~structured_json:payload ()))
+  | "app_revert_outline_proposal" -> (
+      let proposal_id = String.trim (get_str args "proposal_id" "") in
+      let token = get_str args "ui_token" "" in
+      let edit_id = String.trim (get_str args "edit_id" "") in
+      if proposal_id = "" || edit_id = "" then
+        cb (tool_err "Missing proposal_id or edit_id.")
+      else if
+        not
+          (verify_outline_proposal_ui_token ~secret:ctx.ui_secret ~proposal_id
+             ~token)
+      then cb (tool_err "Invalid or missing UI token for reverting proposal.")
+      else
+        match !revert_edit_hook ctx edit_id with
+        | Ok msg ->
+            (match Hashtbl.find_opt ctx.outline_proposals proposal_id with
+            | Some st ->
+                Hashtbl.replace ctx.outline_proposals proposal_id
+                  { st with op_status = "reverted" }
+            | None -> ());
+            let payload =
+              `Assoc
+                [
+                  ("ok", `Bool true);
+                  ("status", `String "reverted");
+                  ("proposal_id", `String proposal_id);
+                  ("message", `String msg);
+                ]
+            in
+            cb
+              (tool_ok_structured ~tm ~content_json:payload
+                 ~structured_json:payload ())
+        | Error (`Msg err) -> cb (tool_err err)
+        | Error (`Conflict _) ->
+            cb (tool_err "Block was modified since applying; revert manually in Recent AI Edits."))
+  | "app_discard_outline_proposal" -> (
+      let proposal_id = String.trim (get_str args "proposal_id" "") in
+      let token = get_str args "ui_token" "" in
+      if proposal_id = "" then cb (tool_err "Missing proposal_id.")
+      else if
+        not
+          (verify_outline_proposal_ui_token ~secret:ctx.ui_secret ~proposal_id
+             ~token)
+      then cb (tool_err "Invalid or missing UI token for discarding proposal.")
+      else (
+        Hashtbl.replace ctx.outline_proposals proposal_id
+          {
+            op_status = "discarded";
+            op_edit_id = "";
+            op_block_id = "";
+            op_page_id = "";
+            op_block_url = `Null;
+          };
+        let payload =
+          `Assoc
+            [
+              ("ok", `Bool true);
+              ("status", `String "discarded");
+              ("proposal_id", `String proposal_id);
+            ]
+        in
+        cb
+          (tool_ok_structured ~tm ~content_json:payload
+             ~structured_json:payload ())))
   | other -> cb (tool_err ("Unknown tool: " ^ other))
 
 (* ---------- Revert an agent edit (used by UI /api/agent-edits/revert) ---------- *)
@@ -4483,6 +5577,8 @@ let revert_edit ?(force = false) (ctx : ctx) (edit_id : string) :
                  total_rescued)
           else Ok "Reverted AI edit")
 
+let () = revert_edit_hook := fun ctx edit_id -> revert_edit ~force:false ctx edit_id
+
 (* ---------- JSON-RPC 2.0 MCP message handler ---------- *)
 
 let rpc_result id result =
@@ -4591,6 +5687,17 @@ let handle_rpc_message ?(tm = make_timing ()) ?public_origin
                                 ("mimeType", `String email_draft_app_mime);
                                 ("_meta", email_draft_app_resource_meta);
                               ];
+                            `Assoc
+                              [
+                                ("uri", `String outline_proposal_app_uri);
+                                ("name", `String "Cocyrus Outline Proposal");
+                                ( "description",
+                                  `String
+                                    "Interactive inline Cocyrus outliner preview for proposed additions and edits with wired Apply, Undo, and Discard actions."
+                                );
+                                ("mimeType", `String outline_proposal_app_mime);
+                                ("_meta", email_draft_app_resource_meta);
+                              ];
                           ] );
                     ])))
       | "resources/read" -> (
@@ -4640,7 +5747,33 @@ let handle_rpc_message ?(tm = make_timing ()) ?public_origin
                 cb
                   (Some
                      (rpc_error id (-32603)
-                        "Email draft MCP App bundle (mcp_email_draft.html) not found. Run `make vendor`."
+                        "Email draft MCP App bundle (mcp_email_draft.html) not found. Run `make build`."
+                     ))
+          else if uri = outline_proposal_app_uri then
+            match ctx.read_outline_proposal_app_html () with
+            | Some html when String.trim html <> "" ->
+                cb
+                  (Some
+                     (rpc_result id
+                        (`Assoc
+                          [
+                            ( "contents",
+                              `List
+                                [
+                                  `Assoc
+                                    [
+                                      ("uri", `String outline_proposal_app_uri);
+                                      ("mimeType", `String outline_proposal_app_mime);
+                                      ("text", `String html);
+                                      ("_meta", email_draft_app_resource_meta);
+                                    ];
+                                ] );
+                          ])))
+            | _ ->
+                cb
+                  (Some
+                     (rpc_error id (-32603)
+                        "Outline proposal MCP App bundle (mcp_outline_proposal.html) not found. Run `make build`."
                      ))
           else cb (Some (rpc_error id (-32602) ("Unknown resource URI: " ^ uri))))
       | "prompts/list" ->

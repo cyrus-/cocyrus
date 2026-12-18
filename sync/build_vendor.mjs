@@ -21,5 +21,6 @@ await buildBrowserVendor({
 console.log("Built web/automerge_vendor.js + web/automerge.wasm");
 
 const { buildMcpApps } = await import("./build_mcp_apps.mjs");
-const { outHtml, bytes } = await buildMcpApps();
-console.log(`Built ${path.relative(path.resolve(here, ".."), outHtml)} (${(bytes / 1024).toFixed(1)} KiB)`);
+for (const { outHtml, bytes } of await buildMcpApps({ includeOutline: false })) {
+  console.log(`Built ${path.relative(path.resolve(here, ".."), outHtml)} (${(bytes / 1024).toFixed(1)} KiB)`);
+}

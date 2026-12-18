@@ -1,0 +1,411 @@
+/* Inline MCP App overrides on top of Cocyrus's web/styles.css */
+
+html,
+body {
+  height: auto !important;
+  min-height: 0 !important;
+  overflow: visible !important;
+  background: transparent !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+.op-shell {
+  padding: 2px 0;
+  width: 100%;
+  position: relative;
+}
+
+.op-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+}
+
+/* Header */
+.op-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 13px;
+  background: var(--bg-rail);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.op-header-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.op-icon {
+  width: 15px;
+  height: 15px;
+  color: var(--text-secondary);
+  flex: 0 0 auto;
+}
+
+.op-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.op-crumb {
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.op-badge {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.op-badge.is-applied {
+  color: var(--green);
+  background: var(--green-soft);
+  border: 1px solid var(--green-border);
+}
+
+.op-badge.is-discarded {
+  color: var(--text-muted);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+}
+
+.op-header-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.op-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.op-link-btn:hover {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+
+/* Placement & reason sub-bar */
+.op-meta-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 13px;
+  background: var(--bg-canvas);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 12px;
+}
+
+.op-meta-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.op-placement-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.op-reason {
+  color: var(--text-muted);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.op-nudge-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: 0 0 auto;
+}
+
+.op-nudge-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.op-nudge-btn:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.op-nudge-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+/* Cocyrus Outliner Canvas */
+.op-canvas {
+  padding: 10px 12px 12px 10px;
+  background: var(--bg-canvas);
+  position: relative;
+}
+
+/* Suppress Cocyrus hover action clutter on read-only context blocks */
+.op-canvas .op-ctx-node > .block-row {
+  opacity: 0.56;
+  cursor: default;
+}
+
+.op-canvas .op-ctx-node > .block-row .block-content-wrap,
+.op-canvas .op-ctx-node > .block-row .bullet-btn,
+.op-canvas .op-ctx-node > .block-row .todo-box,
+.op-canvas .op-ctx-node > .block-row .row-actions {
+  pointer-events: none;
+}
+
+.op-canvas .op-ctx-node > .block-row .row-actions {
+  display: none !important;
+}
+
+.op-canvas .op-ctx-parent > .block-row {
+  opacity: 0.85;
+  font-weight: 600;
+}
+
+.op-canvas .op-ctx-more > .block-row {
+  opacity: 0.48;
+  font-size: 11.5px;
+  font-style: italic;
+  padding-top: 1px;
+  padding-bottom: 1px;
+}
+
+.op-canvas .op-ctx-more > .block-row .bullet-wrap,
+.op-canvas .op-ctx-more > .block-row .collapse-btn {
+  visibility: hidden;
+}
+
+/* Highlight proposed editable nodes cleanly */
+.op-canvas .op-prop-root {
+  border-radius: 7px;
+  margin: 3px 0;
+  padding: 2px 6px 2px 4px;
+}
+
+.op-canvas .op-prop-insert {
+  background: var(--green-soft);
+  border-left: 2.5px solid var(--green);
+}
+
+.op-canvas .op-prop-edit {
+  background: var(--accent-soft);
+  border-left: 2.5px solid var(--accent);
+}
+
+.op-orig-hint {
+  margin: 0 0 3px 28px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.op-orig-label {
+  font-weight: 500;
+}
+
+.op-orig-text {
+  text-decoration: line-through;
+  opacity: 0.85;
+}
+
+/* Truncated children note */
+.op-note {
+  margin: 4px 12px 10px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+}
+
+/* Banners */
+.op-banner {
+  margin: 0 12px 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.op-banner.is-error {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--accent-border);
+}
+
+.op-banner.is-success {
+  background: var(--green-soft);
+  color: var(--green);
+  border: 1px solid var(--green-border);
+}
+
+.op-banner.is-info {
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+}
+
+/* Footer */
+.op-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 13px;
+  background: var(--bg-rail);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.op-footer-left,
+.op-footer-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.op-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.op-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.op-btn:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+}
+
+.op-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.op-btn-primary {
+  background: var(--green);
+  border-color: var(--green);
+  color: #ffffff;
+}
+
+.op-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.07);
+  background: var(--green);
+}
+
+.op-btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-secondary);
+  padding: 0 8px;
+}
+
+.op-btn-ghost:hover:not(:disabled) {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+
+.op-btn-danger-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-secondary);
+  padding: 0 8px;
+}
+
+.op-btn-danger-ghost:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.op-loading {
+  padding: 18px 14px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+/* Floating popup anchor */
+.op-popup-host {
+  position: relative;
+  z-index: 50;
+}

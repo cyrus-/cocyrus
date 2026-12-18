@@ -629,8 +629,8 @@ let main () =
            with _ -> ());
           fresh
     in
-    let read_email_draft_app_html () =
-      let env_path = String.trim (env_default "COCYRUS_EMAIL_DRAFT_APP_HTML" "") in
+    let read_mcp_app_html ~env_var ~filename () =
+      let env_path = String.trim (env_default env_var "") in
       let daemon_dir =
         let deps = Js.Unsafe.get Js.Unsafe.global (Js.string "CycommonNodeDeps") in
         let d = Js.Unsafe.get deps (Js.string "daemonDir") in
@@ -639,9 +639,9 @@ let main () =
       let candidates =
         (if env_path <> "" then [ env_path ] else [])
         @ (if daemon_dir <> "" then
-             [ path_join [ daemon_dir; "mcp_email_draft.html" ] ]
+             [ path_join [ daemon_dir; filename ] ]
            else [])
-        @ [ path_join [ repo_root (); "sync"; "mcp_email_draft.html" ] ]
+        @ [ path_join [ repo_root (); "sync"; filename ] ]
       in
       List.find_map
         (fun p -> if exists_sync p then read_file_utf8 p else None)
@@ -656,9 +656,15 @@ let main () =
         idempotency = mcp_idempotency;
         mail;
         ui_secret;
-        read_email_draft_app_html;
+        read_email_draft_app_html =
+          read_mcp_app_html ~env_var:"COCYRUS_EMAIL_DRAFT_APP_HTML"
+            ~filename:"mcp_email_draft.html";
+        read_outline_proposal_app_html =
+          read_mcp_app_html ~env_var:"COCYRUS_OUTLINE_PROPOSAL_APP_HTML"
+            ~filename:"mcp_outline_proposal.html";
         sent_drafts = Hashtbl.create 32;
         sending_drafts = Hashtbl.create 8;
+        outline_proposals = Hashtbl.create 32;
       }
     in
 
