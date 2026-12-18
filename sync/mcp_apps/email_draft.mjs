@@ -37,7 +37,6 @@ const state = {
   lastSavedAt: null,
   sentAt: null,
   error: "",
-  confirmDiscard: false,
   countdownSec: 0,
   countdownTimer: null,
   autosaveTimer: null,
@@ -373,7 +372,6 @@ function beginSendCountdown() {
   }
   clearAutosave();
   state.error = "";
-  state.confirmDiscard = false;
   state.phase = "sending";
   state.countdownSec = UNDO_SEND_SECONDS;
   render();
@@ -457,12 +455,10 @@ async function discardDraft() {
     });
     if (res.isError) {
       state.error = errorMessageFromResult(res, "Failed to discard draft.");
-      state.confirmDiscard = false;
       render();
       return;
     }
     state.phase = "discarded";
-    state.confirmDiscard = false;
     render();
     await pushModelContext(
       "Discarded email draft",
@@ -470,7 +466,6 @@ async function discardDraft() {
     );
   } catch (err) {
     state.error = err?.message || "Failed to discard draft.";
-    state.confirmDiscard = false;
     render();
   }
 }
@@ -614,13 +609,9 @@ function render() {
         </div>
       </div>`;
   } else if (state.phase === "draft") {
-    const discardBtn = state.confirmDiscard
-      ? `<button type="button" class="ed-btn ed-btn-danger-confirm" id="ed-discard-confirm-btn">Discard draft?</button>
-         <button type="button" class="ed-btn ed-btn-ghost" id="ed-discard-cancel-btn">Keep</button>`
-      : `<button type="button" class="ed-btn ed-btn-danger-ghost" id="ed-discard-btn">Discard</button>`;
     footerHtml = `
       <div class="ed-footer-left">
-        ${discardBtn}
+        <button type="button" class="ed-btn ed-btn-danger-ghost" id="ed-discard-btn">Discard</button>
       </div>
       <div class="ed-footer-right">
         <button type="button" class="ed-btn" id="ed-save-btn" title="Save draft to Cocyrus (⌘S)" ${state.saving || !isDirty() ? "disabled" : ""}>${state.saving ? "Saving…" : isDirty() ? "Save" : "Saved"}</button>
@@ -749,7 +740,6 @@ function bindEvents() {
   if (fromEl) {
     fromEl.addEventListener("change", (e) => {
       state.from = e.target.value;
-      state.confirmDiscard = false;
       updateStatusUI();
       scheduleAutosave();
     });
@@ -760,7 +750,6 @@ function bindEvents() {
     toEl.addEventListener("input", (e) => {
       state.to = e.target.value;
       state.error = "";
-      state.confirmDiscard = false;
       updateStatusUI();
       scheduleAutosave();
     });
@@ -770,7 +759,6 @@ function bindEvents() {
   if (ccEl) {
     ccEl.addEventListener("input", (e) => {
       state.cc = e.target.value;
-      state.confirmDiscard = false;
       updateStatusUI();
       scheduleAutosave();
     });
@@ -790,7 +778,6 @@ function bindEvents() {
   if (subjectEl) {
     subjectEl.addEventListener("input", (e) => {
       state.subject = e.target.value;
-      state.confirmDiscard = false;
       updateStatusUI();
       scheduleAutosave();
     });
@@ -800,7 +787,6 @@ function bindEvents() {
   if (bodyEl) {
     bodyEl.addEventListener("input", (e) => {
       state.body = e.target.value;
-      state.confirmDiscard = false;
       autoSizeTextarea();
       updateStatusUI();
       scheduleAutosave();
@@ -838,23 +824,7 @@ function bindEvents() {
   const discardBtn = root.querySelector("#ed-discard-btn");
   if (discardBtn) {
     discardBtn.addEventListener("click", () => {
-      state.confirmDiscard = true;
-      render();
-    });
-  }
-
-  const discardConfirmBtn = root.querySelector("#ed-discard-confirm-btn");
-  if (discardConfirmBtn) {
-    discardConfirmBtn.addEventListener("click", () => {
       void discardDraft();
-    });
-  }
-
-  const discardCancelBtn = root.querySelector("#ed-discard-cancel-btn");
-  if (discardCancelBtn) {
-    discardCancelBtn.addEventListener("click", () => {
-      state.confirmDiscard = false;
-      render();
     });
   }
 
@@ -887,10 +857,6 @@ document.addEventListener("keydown", (e) => {
     if (state.phase === "sending" && state.countdownSec > 0) {
       e.preventDefault();
       cancelSendCountdown();
-    } else if (state.confirmDiscard) {
-      e.preventDefault();
-      state.confirmDiscard = false;
-      render();
     }
   }
 });
