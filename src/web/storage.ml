@@ -141,8 +141,9 @@ let idb_read_fast_doc (cb : Doc.t option -> unit) =
                  try
                    let res = Js.Unsafe.get get_req (Js.string "result") in
                    if Js.Optdef.test res && Js.Opt.test res then
-                     match Codec.of_string (Js.to_string res) with
-                     | Ok d when not (Doc.StringMap.is_empty d.pages) -> cb (Some d)
+                     match Automerge_ffi.doc_of_js_json_string res with
+                     | Some d when not (Doc.StringMap.is_empty d.pages) ->
+                         cb (Some d)
                      | _ -> cb None
                    else cb None
                  with _ -> cb None));
@@ -727,20 +728,38 @@ let init_sync ~(on_doc : Doc.t -> unit) ~(on_status : sync_mode -> unit)
                 if changed then on_doc d
             | None -> ());
             if !current_mode = Prod_connecting then check_daemon_status ();
-            Automerge_ffi.on_handle_change handle (fun () ->
+            Automerge_ffi.on_handle_change_patches handle (fun raw_doc patches ->
                 if not !is_local_commit then
-                  match Automerge_ffi.doc_of_handle handle with
+                  let inc_opt =
+                    match !last_synced_doc with
+                    | Some prev ->
+                        Automerge_ffi.apply_patches_to_doc ~prev ~raw_doc ~patches
+                    | None -> None
+                  in
+                  match inc_opt with
                   | Some d ->
                       let changed =
                         match !last_synced_doc with
-                        | Some prev -> prev <> d
+                        | Some prev -> prev != d
                         | None -> true
                       in
                       if changed then (
                         last_synced_doc := Some d;
                         schedule_fast_cache_write d;
                         on_doc d)
-                  | None -> ());
+                  | None -> (
+                      match Automerge_ffi.doc_of_handle handle with
+                      | Some d ->
+                          let changed =
+                            match !last_synced_doc with
+                            | Some prev -> prev <> d
+                            | None -> true
+                          in
+                          if changed then (
+                            last_synced_doc := Some d;
+                            schedule_fast_cache_write d;
+                            on_doc d)
+                      | None -> ()));
             (* Lightweight periodic health + live-reload version check *)
             ignore
               (Dom_html.window##setInterval
@@ -770,25 +789,46 @@ let init_sync ~(on_doc : Doc.t -> unit) ~(on_status : sync_mode -> unit)
   in
   match load_cached_sync_config () with
   | Some (cached_doc_url, cached_ws_path, cached_bv) ->
-      (* Fast-boot path: NEVER block on network api/config!
-         1. Immediately paint from local IndexedDB fast-cache (<200ms).
-         2. Warm up Automerge IndexedDB + WebSocket sync in parallel.
-         3. Revalidate api/config (auth / buildVersion / docUrl) in background. *)
+      (* Fast-boot path:
+         1. Immediately paint from local IndexedDB fast-cache using native JSON.parse (<200ms).
+         2. Revalidate api/config in parallel so if the server rotated docUrl (e.g. compaction),
+            we NEVER waste time loading the stale old CRDT doc from IndexedDB!
+         3. Start Automerge WASM + WebSocket sync right after fast-boot has painted (1 frame + 120ms)
+            so the user can tap & type immediately on mobile. *)
+      let prod_started = ref false in
+      let start_once ~doc_url ~ws_path ~initial_bv =
+        if not !prod_started then (
+          prod_started := true;
+          start_prod ~doc_url ~ws_path ~initial_bv ~started_offline:false)
+      in
+      let schedule_cached_start () =
+        ignore
+          (Dom_html.window##requestAnimationFrame
+             (Js.wrap_callback (fun _ ->
+                  ignore
+                    (Dom_html.window##setTimeout
+                       (Js.wrap_callback (fun () ->
+                            start_once ~doc_url:cached_doc_url
+                              ~ws_path:cached_ws_path ~initial_bv:cached_bv))
+                       (Js.number_of_float 120.0)))))
+      in
       idb_read_fast_doc (function
         | Some cached_doc
           when Option.is_none !active_handle
                && !current_mode <> Prod_auth_required ->
             fast_boot_base_doc := Some cached_doc;
             last_synced_doc := Some cached_doc;
-            on_doc cached_doc
-        | _ -> ());
-      start_prod ~doc_url:cached_doc_url ~ws_path:cached_ws_path
-        ~initial_bv:cached_bv ~started_offline:false;
+            on_doc cached_doc;
+            schedule_cached_start ()
+        | _ -> schedule_cached_start ());
       fetch_text "api/config" (function
         | Error _ ->
             if !current_mode = Prod_connecting || !current_mode = Prod_synced then
-              set_mode (Prod_offline "Offline (saved locally in IndexedDB)")
+              set_mode (Prod_offline "Offline (saved locally in IndexedDB)");
+            start_once ~doc_url:cached_doc_url ~ws_path:cached_ws_path
+              ~initial_bv:cached_bv
         | Ok (401, _) ->
+            prod_started := true;
             clear_cached_sync_config ();
             idb_clear_fast_doc ();
             set_mode Prod_auth_required
@@ -807,14 +847,20 @@ let init_sync ~(on_doc : Doc.t -> unit) ~(on_status : sync_mode -> unit)
                   if doc_url <> "" && doc_url <> cached_doc_url then (
                     save_cached_sync_config ~doc_url ~ws_path ~build_version:bv;
                     idb_clear_fast_doc ();
-                    Dom_html.window##.location##reload)
-                  else if bv <> "" then (
-                    save_cached_sync_config ~doc_url:cached_doc_url ~ws_path
-                      ~build_version:bv;
-                    if cached_bv <> "" && bv <> cached_bv then
-                      on_update_available ()
-                    else if Option.is_some !active_handle && !current_mode = Prod_connecting
-                    then set_mode Prod_synced)
+                    if !prod_started then
+                      Dom_html.window##.location##reload
+                    else
+                      start_once ~doc_url ~ws_path ~initial_bv:bv)
+                  else (
+                    if bv <> "" then (
+                      save_cached_sync_config ~doc_url:cached_doc_url ~ws_path
+                        ~build_version:bv;
+                      if cached_bv <> "" && bv <> cached_bv then
+                        on_update_available ()
+                      else if Option.is_some !active_handle && !current_mode = Prod_connecting
+                      then set_mode Prod_synced);
+                    start_once ~doc_url:cached_doc_url ~ws_path
+                      ~initial_bv:(if bv <> "" then bv else cached_bv))
               | _ -> ()
             with _ -> ())
         | _ -> ())

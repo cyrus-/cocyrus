@@ -57,6 +57,7 @@ type t = {
   mutable poll_timer : Js.Unsafe.any option;
   mutable wake_timer : Js.Unsafe.any option;
   mutable watch_timer : Js.Unsafe.any option;
+  mutable prune_timer : Js.Unsafe.any option;
   mutable push_debounce_timer : Js.Unsafe.any option;
   mutable pending_push_sync : bool;
   in_flight_ops : (string, float) Hashtbl.t;
@@ -484,6 +485,7 @@ let create ~data_dir ~get_doc ~commit_doc : t =
     poll_timer = None;
     wake_timer = None;
     watch_timer = None;
+    prune_timer = None;
     push_debounce_timer = None;
     pending_push_sync = false;
     in_flight_ops = Hashtbl.create 32;
@@ -1199,6 +1201,99 @@ let upgrade_existing_sender_links (t : t) =
           | _ -> acc)
         d.blocks d)
 
+(* Prune unmodified archived Gmail threads on p:inbox beyond the most recent 25
+   so the local-first Automerge CRDT stays fast and bounded forever.
+   NEVER prunes threads that are active, snoozed, filed to another page, pending
+   Gmail archive sync (in_inbox=true), tagged, marked as a TODO, or contain any
+   user-added notes/drafts/sub-bullets. All pruned mail remains safely in Gmail
+   All Mail forever. *)
+let keep_recent_archived_mail = 25
+
+let is_prunable_archived_mail_thread ~now (doc : Doc.t) (blk : Doc.block) : bool =
+  match blk.mail with
+  | Some { kind = Doc.Mail_thread; in_inbox = false; _ }
+    when blk.archived && not (Doc.is_block_snoozed ~now_ms:now blk) ->
+      let meta = Syntax.parse_block_meta blk.content in
+      if
+        Option.is_some meta.todo
+        || Syntax.extract_tags blk.content <> []
+        || Syntax.extract_block_refs blk.content <> []
+      then false
+      else
+        List.for_all
+          (fun cid ->
+            match Doc.get_block doc cid with
+            | None -> true
+            | Some c -> (
+                match c.mail with
+                | Some { kind = Doc.Mail_message; _ } -> c.children = []
+                | _ -> false))
+          blk.children
+  | _ -> false
+
+let prune_old_archived_mail_threads_in_doc ~now (doc : Doc.t) : Doc.t * int =
+  match Doc.get_page doc Doc.inbox_page_id with
+  | None -> (doc, 0)
+  | Some inbox_page ->
+      let candidates =
+        List.filter_map
+          (fun bid ->
+            match Doc.get_block doc bid with
+            | Some blk when is_prunable_archived_mail_thread ~now doc blk ->
+                let ts =
+                  match blk.archived_at with
+                  | Some a -> a
+                  | None -> blk.updated_at
+                in
+                Some (bid, ts)
+            | _ -> None)
+          inbox_page.children
+      in
+      let total_cand = List.length candidates in
+      if total_cand <= keep_recent_archived_mail then (doc, 0)
+      else
+        let sorted =
+          List.sort (fun (_, a) (_, b) -> Float.compare b a) candidates
+        in
+        let rec drop n xs =
+          if n <= 0 then xs
+          else match xs with [] -> [] | _ :: tl -> drop (n - 1) tl
+        in
+        let to_prune = drop keep_recent_archived_mail sorted in
+        let prune_set =
+          List.fold_left
+            (fun acc (bid, _) -> Doc.StringSet.add bid acc)
+            Doc.StringSet.empty to_prune
+        in
+        let next_children =
+          List.filter
+            (fun bid -> not (Doc.StringSet.mem bid prune_set))
+            inbox_page.children
+        in
+        let blocks_to_remove =
+          List.fold_left
+            (fun acc (bid, _) ->
+              match Doc.get_block doc bid with
+              | Some blk -> bid :: (blk.children @ acc)
+              | None -> bid :: acc)
+            [] to_prune
+        in
+        let d1 = Ops.remove_blocks doc blocks_to_remove in
+        let d2 = Ops.put_page d1 { inbox_page with children = next_children } in
+        (d2, List.length to_prune)
+
+let prune_old_archived_mail_threads (t : t) =
+  let pruned = ref 0 in
+  commit_from_gmail t (fun d ->
+      let d', n = prune_old_archived_mail_threads_in_doc ~now:(now_ms ()) d in
+      pruned := n;
+      d');
+  if !pruned > 0 then
+    log_info
+      (Printf.sprintf
+         "Pruned %d old unmodified archived Gmail thread(s) from CRDT (kept %d recent + all annotated/filed)"
+         !pruned keep_recent_archived_mail)
+
 let start_background_loops (t : t) =
   (* 0. Upgrade any older Mail_thread blocks ("Subject — Sender") to "Subject — [[Sender]]" *)
   ignore (set_timeout 500 (fun () -> upgrade_existing_sender_links t));
@@ -1209,6 +1304,16 @@ let start_background_loops (t : t) =
            reconcile_pending_local_actions t;
            ensure_watch t ();
            sync_delta t ()));
+  (* 1b. Prune old unmodified archived mail threads shortly after startup & hourly thereafter *)
+  ignore (set_timeout 4500 (fun () -> prune_old_archived_mail_threads t));
+  let rec schedule_prune () =
+    t.prune_timer <-
+      Some
+        (set_timeout (3600 * 1000) (fun () ->
+             prune_old_archived_mail_threads t;
+             schedule_prune ()))
+  in
+  schedule_prune ();
   (* 2. Dynamic Gmail history.list poll: 3 min safety net when Pub/Sub push is active, 15s otherwise *)
   let rec schedule_poll () =
     let interval_ms = if is_watch_active t then 180_000 else 15_000 in
@@ -1251,8 +1356,10 @@ let stop (t : t) =
   (match t.poll_timer with Some id -> clear_timeout id | None -> ());
   (match t.wake_timer with Some id -> clear_timeout id | None -> ());
   (match t.watch_timer with Some id -> clear_timeout id | None -> ());
+  (match t.prune_timer with Some id -> clear_timeout id | None -> ());
   (match t.push_debounce_timer with Some id -> clear_timeout id | None -> ());
   t.poll_timer <- None;
   t.wake_timer <- None;
   t.watch_timer <- None;
+  t.prune_timer <- None;
   t.push_debounce_timer <- None
