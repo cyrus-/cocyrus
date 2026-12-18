@@ -119,7 +119,7 @@ body {
 /* Placement & reason sub-bar */
 .op-meta-bar {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -135,6 +135,7 @@ body {
   gap: 8px;
   min-width: 0;
   flex: 1 1 auto;
+  overflow: hidden;
 }
 
 .op-placement-pill {
@@ -147,7 +148,9 @@ body {
   color: var(--text-secondary);
   font-size: 11.5px;
   font-weight: 500;
-  max-width: 100%;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 65%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -210,14 +213,50 @@ body {
 }
 
 .op-canvas .op-ctx-node > .block-row .block-content-wrap,
-.op-canvas .op-ctx-node > .block-row .bullet-btn,
-.op-canvas .op-ctx-node > .block-row .todo-box,
-.op-canvas .op-ctx-node > .block-row .row-actions {
+.op-canvas .op-ctx-node > .block-row .block-bullet-btn,
+.op-canvas .op-ctx-node > .block-row .todo-checkbox,
+.op-canvas .op-ctx-node > .block-row .block-actions {
   pointer-events: none;
 }
 
-.op-canvas .op-ctx-node > .block-row .row-actions {
+.op-canvas .op-ctx-node > .block-row > .block-actions {
   display: none !important;
+}
+
+/* Override mobile <=680px rule that forces .block-actions permanently visible in narrow chat iframes */
+.op-canvas .block-actions {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+.op-canvas .block-actions.has-pinned-pill {
+  opacity: 1 !important;
+}
+
+.op-canvas .block-row:hover > .block-actions {
+  opacity: 1 !important;
+  pointer-events: auto !important;
+}
+
+/* Hide snooze/archive icons inside proposal preview (keep + Today toggle) */
+.op-canvas .block-actions .block-action-icon {
+  display: none !important;
+}
+
+/* Never let Cocyrus's fixed mobile keyboard toolbar overlap the card footer in narrow chat iframes */
+.mobile-kbd-toolbar {
+  display: none !important;
+}
+
+@media (pointer: coarse) {
+  .mobile-kbd-toolbar {
+    display: flex !important;
+    position: static !important;
+    margin-top: 8px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    box-shadow: none !important;
+  }
 }
 
 .op-canvas .op-ctx-parent > .block-row {
@@ -233,8 +272,8 @@ body {
   padding-bottom: 1px;
 }
 
-.op-canvas .op-ctx-more > .block-row .bullet-wrap,
-.op-canvas .op-ctx-more > .block-row .collapse-btn {
+.op-canvas .op-ctx-more > .block-row .block-bullet-btn,
+.op-canvas .op-ctx-more > .block-row .block-collapse {
   visibility: hidden;
 }
 
