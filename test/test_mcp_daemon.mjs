@@ -1739,6 +1739,132 @@ async function testGmailIntegration() {
     console.log(
       "[PASS] MCP App outline edit proposal (insert/placement, edit/reconcile, revert, discard, ui_token)"
     );
+
+    // 5. MCP 2025-11-25 capabilities.tools.listChanged + GET /mcp SSE notifications/tools/list_changed + DELETE /mcp
+    const initRespRaw = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: authHdrs,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 77,
+        method: "initialize",
+        params: { protocolVersion: "2025-11-25" },
+      }),
+    });
+    const sessionId = initRespRaw.headers.get("mcp-session-id");
+    const initJson = await initRespRaw.json();
+    assert(
+      initRespRaw.status === 200 &&
+        sessionId &&
+        sessionId.startsWith("mcps_") &&
+        initJson.result?.protocolVersion === "2025-11-25" &&
+        initJson.result?.capabilities?.tools?.listChanged === true,
+      `expected listChanged=true and Mcp-Session-Id: sid=${sessionId} body=${JSON.stringify(initJson)}`
+    );
+
+    // GET /mcp without text/event-stream returns 406
+    const badGet = await fetch(`${baseUrl}/mcp`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${tok}`, Accept: "application/json" },
+    });
+    assert(badGet.status === 406, `expected 406 for non-SSE GET /mcp, got ${badGet.status}`);
+
+    // Open live SSE stream on GET /mcp and receive notifications/tools/list_changed
+    const sseAbort = new AbortController();
+    const sseResp = await fetch(`${baseUrl}/mcp`, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${tok}`,
+        Accept: "text/event-stream",
+        "Mcp-Session-Id": sessionId,
+      },
+      signal: sseAbort.signal,
+    });
+    assert(
+      sseResp.status === 200 &&
+        (sseResp.headers.get("content-type") || "").includes("text/event-stream") &&
+        sseResp.headers.get("x-accel-buffering") === "no",
+      `unexpected SSE headers: status=${sseResp.status} ct=${sseResp.headers.get("content-type")}`
+    );
+
+    const sseReader = sseResp.body.getReader();
+    const dec = new TextDecoder();
+    let sseBuf = "";
+    const readUntil = async (needle, timeoutMs = 4000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!sseBuf.includes(needle)) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new Error(`Timed out waiting for "${needle}" in SSE buffer: ${sseBuf}`);
+        }
+        const chunk = await Promise.race([
+          sseReader.read(),
+          new Promise((_, rej) => setTimeout(() => rej(new Error("sse read timeout")), remaining)),
+        ]);
+        if (chunk.done) break;
+        sseBuf += dec.decode(chunk.value, { stream: true });
+      }
+      return sseBuf;
+    };
+
+    await readUntil(": connected");
+    const notifyRes = await fetch(`${baseUrl}/api/mcp/tools-changed`, {
+      method: "POST",
+      headers: authHdrs,
+    });
+    const notifyJson = await notifyRes.json();
+    assert(
+      notifyRes.status === 200 && notifyJson.ok && notifyJson.notifiedClients >= 1,
+      `expected notifiedClients>=1: ${JSON.stringify(notifyJson)}`
+    );
+    await readUntil("notifications/tools/list_changed");
+    assert(
+      sseBuf.includes("event: message") &&
+        sseBuf.includes('"method":"notifications/tools/list_changed"') &&
+        sseBuf.includes(`id: ${notifyJson.toolsFingerprint}:`),
+      `unexpected SSE notification payload: ${sseBuf}`
+    );
+
+    // DELETE /mcp terminates the session and closes its SSE stream
+    const delRes = await fetch(`${baseUrl}/mcp`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${tok}`, "Mcp-Session-Id": sessionId },
+    });
+    const delJson = await delRes.json();
+    assert(delRes.status === 200 && delJson.closed === true, `DELETE /mcp failed: ${JSON.stringify(delJson)}`);
+    const endChunk = await sseReader.read();
+    assert(endChunk.done === true, "SSE stream should close after DELETE /mcp");
+    sseAbort.abort();
+
+    // Reconnecting with a stale Last-Event-ID immediately emits notifications/tools/list_changed
+    const staleAbort = new AbortController();
+    const staleResp = await fetch(`${baseUrl}/mcp`, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${tok}`,
+        Accept: "text/event-stream",
+        "Last-Event-ID": "0000000000000000:1",
+      },
+      signal: staleAbort.signal,
+    });
+    assert(staleResp.status === 200, `stale reconnect failed: ${staleResp.status}`);
+    const staleReader = staleResp.body.getReader();
+    let staleBuf = "";
+    const staleDeadline = Date.now() + 4000;
+    while (!staleBuf.includes("notifications/tools/list_changed") && Date.now() < staleDeadline) {
+      const ch = await staleReader.read();
+      if (ch.done) break;
+      staleBuf += dec.decode(ch.value, { stream: true });
+    }
+    staleAbort.abort();
+    assert(
+      staleBuf.includes('"method":"notifications/tools/list_changed"'),
+      `expected immediate catch-up notification on stale Last-Event-ID: ${staleBuf}`
+    );
+
+    console.log(
+      "[PASS] MCP 2025-11-25 capabilities.tools.listChanged + GET/DELETE /mcp SSE notifications & Last-Event-ID catch-up"
+    );
   } finally {
     await daemon.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });

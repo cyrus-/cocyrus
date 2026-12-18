@@ -31,6 +31,27 @@ type outline_proposal_state = {
   op_block_url : Yojson.Safe.t;
 }
 
+type sse_stream = {
+  sse_id : string;
+  sse_session_id : string option;
+  sse_write : string -> bool;
+  sse_close : unit -> unit;
+  mutable sse_keepalive : Js_of_ocaml.Js.Unsafe.any option;
+  mutable sse_closed : bool;
+}
+
+type mcp_session = {
+  sess_id : string;
+  mutable sess_tools_fp : string;
+  mutable sess_last_seen_ms : float;
+}
+
+type dynamic_tool = {
+  dt_name : string;
+  dt_def : Yojson.Safe.t;
+  dt_handler : Yojson.Safe.t -> (Yojson.Safe.t -> unit) -> unit;
+}
+
 type ctx = {
   get_doc : unit -> Doc.t;
   commit_doc : ?dirty:Doc.dirty_set -> prev:Doc.t -> next:Doc.t -> unit -> unit;
@@ -44,6 +65,13 @@ type ctx = {
   sent_drafts : (string, sent_draft_info) Hashtbl.t;
   sending_drafts : (string, unit) Hashtbl.t;
   outline_proposals : (string, outline_proposal_state) Hashtbl.t;
+  sessions : (string, mcp_session) Hashtbl.t;
+  sse_streams : (string, sse_stream) Hashtbl.t;
+  mutable dynamic_tools : dynamic_tool list;
+  mutable tools_fingerprint : string;
+  mutable prev_boot_tools_fingerprint : string option;
+  mutable sse_event_seq : int;
+  tools_fp_path : string;
 }
 
 let email_draft_app_uri = "ui://cocyrus/email-draft.html"
@@ -5300,7 +5328,12 @@ and call_tool_inner ~(tm : timing) ?public_origin (ctx : ctx) ~(name : string)
         cb
           (tool_ok_structured ~tm ~content_json:payload
              ~structured_json:payload ())))
-  | other -> cb (tool_err ("Unknown tool: " ^ other))
+  | other -> (
+      match
+        List.find_opt (fun (dt : dynamic_tool) -> dt.dt_name = other) ctx.dynamic_tools
+      with
+      | Some dt -> dt.dt_handler args cb
+      | None -> cb (tool_err ("Unknown tool: " ^ other)))
 
 (* ---------- Revert an agent edit (used by UI /api/agent-edits/revert) ---------- *)
 
@@ -5579,6 +5612,288 @@ let revert_edit ?(force = false) (ctx : ctx) (edit_id : string) :
 
 let () = revert_edit_hook := fun ctx edit_id -> revert_edit ~force:false ctx edit_id
 
+(* ---------- Dynamic tools, sessions, & SSE notifications/tools/list_changed ---------- *)
+
+let tools_list_json_for (ctx : ctx) : Yojson.Safe.t =
+  match (tools_list_json, ctx.dynamic_tools) with
+  | `List base, [] -> `List base
+  | `List base, extras ->
+      `List (base @ List.map (fun (dt : dynamic_tool) -> dt.dt_def) extras)
+  | other, _ -> other
+
+let compute_tools_fingerprint (ctx : ctx) : string =
+  let open Js_of_ocaml in
+  let serialized = Yojson.Safe.to_string (tools_list_json_for ctx) in
+  let h =
+    Js.Unsafe.meth_call (crypto_mod ()) "createHash"
+      [| Js.Unsafe.inject (Js.string "sha256") |]
+  in
+  ignore (Js.Unsafe.meth_call h "update" [| Js.Unsafe.inject (Js.string serialized) |]);
+  let full_hex =
+    Js.to_string
+      (Js.Unsafe.meth_call h "digest" [| Js.Unsafe.inject (Js.string "hex") |])
+  in
+  if String.length full_hex >= 16 then String.sub full_hex 0 16 else full_hex
+
+let init_tools_fingerprint (ctx : ctx) : unit =
+  let cur_fp = compute_tools_fingerprint ctx in
+  let prev_opt =
+    match read_file_utf8 ctx.tools_fp_path with
+    | Some s ->
+        let t = String.trim s in
+        if t <> "" && t <> cur_fp then Some t else None
+    | None -> None
+  in
+  ctx.tools_fingerprint <- cur_fp;
+  ctx.prev_boot_tools_fingerprint <- prev_opt;
+  if ctx.tools_fp_path <> "" then (
+    try write_file_atomic_utf8 ctx.tools_fp_path (cur_fp ^ "\n")
+    with _ -> ())
+
+let close_sse_stream (ctx : ctx) (s : sse_stream) : unit =
+  if not s.sse_closed then (
+    s.sse_closed <- true;
+    (match s.sse_keepalive with
+    | Some tid ->
+        clear_timeout tid;
+        s.sse_keepalive <- None
+    | None -> ());
+    Hashtbl.remove ctx.sse_streams s.sse_id;
+    (try s.sse_close () with _ -> ()))
+
+let close_all_streams (ctx : ctx) : unit =
+  let all =
+    Hashtbl.fold (fun _ s acc -> s :: acc) ctx.sse_streams []
+  in
+  List.iter (close_sse_stream ctx) all
+
+let format_tools_list_changed_sse (ctx : ctx) : string =
+  ctx.sse_event_seq <- ctx.sse_event_seq + 1;
+  let ev_id = Printf.sprintf "%s:%d" ctx.tools_fingerprint ctx.sse_event_seq in
+  let payload =
+    Yojson.Safe.to_string
+      (`Assoc
+        [
+          ("jsonrpc", `String "2.0");
+          ("method", `String "notifications/tools/list_changed");
+        ])
+  in
+  Printf.sprintf "id: %s\nevent: message\ndata: %s\n\n" ev_id payload
+
+let emit_tools_list_changed ?(target_session_id : string option) (ctx : ctx) : int =
+  let frame = format_tools_list_changed_sse ctx in
+  let streams =
+    Hashtbl.fold (fun _ s acc -> s :: acc) ctx.sse_streams []
+  in
+  let notified = ref 0 in
+  List.iter
+    (fun s ->
+      let matches =
+        match target_session_id with
+        | None -> true
+        | Some sid -> s.sse_session_id = Some sid
+      in
+      if matches && not s.sse_closed then
+        if s.sse_write frame then (
+          incr notified;
+          match s.sse_session_id with
+          | Some sid -> (
+              match Hashtbl.find_opt ctx.sessions sid with
+              | Some sess -> sess.sess_tools_fp <- ctx.tools_fingerprint
+              | None -> ())
+          | None -> ())
+        else close_sse_stream ctx s)
+    streams;
+  !notified
+
+let sync_tools_list_changed (ctx : ctx) : bool * int =
+  let next_fp = compute_tools_fingerprint ctx in
+  if next_fp = ctx.tools_fingerprint then (false, 0)
+  else (
+    ctx.tools_fingerprint <- next_fp;
+    if ctx.tools_fp_path <> "" then (
+      try write_file_atomic_utf8 ctx.tools_fp_path (next_fp ^ "\n")
+      with _ -> ());
+    let n = emit_tools_list_changed ctx in
+    (true, n))
+
+let register_dynamic_tool (ctx : ctx) (dt : dynamic_tool) : int =
+  let without =
+    List.filter (fun (x : dynamic_tool) -> x.dt_name <> dt.dt_name) ctx.dynamic_tools
+  in
+  ctx.dynamic_tools <- without @ [ dt ];
+  snd (sync_tools_list_changed ctx)
+
+let unregister_dynamic_tool (ctx : ctx) (name : string) : int =
+  ctx.dynamic_tools <-
+    List.filter (fun (x : dynamic_tool) -> x.dt_name <> name) ctx.dynamic_tools;
+  snd (sync_tools_list_changed ctx)
+
+let create_session (ctx : ctx) : string =
+  let open Js_of_ocaml in
+  let buf =
+    Js.Unsafe.meth_call (crypto_mod ()) "randomBytes" [| Js.Unsafe.inject 16 |]
+  in
+  let hex =
+    Js.to_string
+      (Js.Unsafe.meth_call buf "toString" [| Js.Unsafe.inject (Js.string "hex") |])
+  in
+  let sid = "mcps_" ^ hex in
+  if ctx.tools_fingerprint = "" then ctx.tools_fingerprint <- compute_tools_fingerprint ctx;
+  Hashtbl.replace ctx.sessions sid
+    {
+      sess_id = sid;
+      sess_tools_fp = ctx.tools_fingerprint;
+      sess_last_seen_ms = now_ms ();
+    };
+  sid
+
+let touch_session_tools_listed (ctx : ctx) (sid_opt : string option) : unit =
+  match sid_opt with
+  | None -> ()
+  | Some sid when String.trim sid = "" -> ()
+  | Some sid ->
+      if ctx.tools_fingerprint = "" then
+        ctx.tools_fingerprint <- compute_tools_fingerprint ctx;
+      Hashtbl.replace ctx.sessions sid
+        {
+          sess_id = sid;
+          sess_tools_fp = ctx.tools_fingerprint;
+          sess_last_seen_ms = now_ms ();
+        }
+
+let handle_http_get_sse (ctx : ctx) ~(accept : string)
+    ?(session_id : string option) ?(last_event_id : string option)
+    ~(extra_headers : (string * string) list) (req : Js_of_ocaml.Js.Unsafe.any)
+    (res : Js_of_ocaml.Js.Unsafe.any) : unit =
+  let open Js_of_ocaml in
+  let low_accept = String.lowercase_ascii accept in
+  let accepts_sse =
+    Doc.contains_ci ~needle:"text/event-stream" low_accept
+  in
+  if not accepts_sse then (
+    let body =
+      {|{"jsonrpc":"2.0","error":{"code":-32000,"message":"Not Acceptable: Accept header must include text/event-stream for GET /mcp"}}|}
+    in
+    let hdrs =
+      ("Content-Type", "application/json; charset=utf-8") :: extra_headers
+    in
+    let h_obj = Js.Unsafe.obj [||] in
+    List.iter (fun (k, v) -> Js.Unsafe.set h_obj (Js.string k) (Js.string v)) hdrs;
+    ignore (Js.Unsafe.meth_call res "writeHead" [| Js.Unsafe.inject 406; h_obj |]);
+    ignore (Js.Unsafe.meth_call res "end" [| Js.Unsafe.inject (Js.string body) |]))
+  else (
+    if ctx.tools_fingerprint = "" then
+      ctx.tools_fingerprint <- compute_tools_fingerprint ctx;
+    let sid_opt =
+      match session_id with
+      | Some s when String.trim s <> "" -> Some (String.trim s)
+      | _ -> None
+    in
+    let hdrs =
+      [
+        ("Content-Type", "text/event-stream; charset=utf-8");
+        ("Cache-Control", "no-cache, no-transform");
+        ("Connection", "keep-alive");
+        ("X-Accel-Buffering", "no");
+      ]
+      @ (match sid_opt with Some sid -> [ ("Mcp-Session-Id", sid) ] | None -> [])
+      @ extra_headers
+    in
+    let h_obj = Js.Unsafe.obj [||] in
+    List.iter (fun (k, v) -> Js.Unsafe.set h_obj (Js.string k) (Js.string v)) hdrs;
+    ignore (Js.Unsafe.meth_call res "writeHead" [| Js.Unsafe.inject 200; h_obj |]);
+    let write_chunk (s : string) : bool =
+      try
+        let destroyed =
+          try Js.to_bool (Js.Unsafe.get res (Js.string "writableEnded"))
+          with _ -> false
+        in
+        if destroyed then false
+        else (
+          ignore (Js.Unsafe.meth_call res "write" [| Js.Unsafe.inject (Js.string s) |]);
+          true)
+      with _ -> false
+    in
+    let close_res () =
+      try ignore (Js.Unsafe.meth_call res "end" [||]) with _ -> ()
+    in
+    let stream_id = Id.fresh ~prefix:"sse" () in
+    let stream : sse_stream =
+      {
+        sse_id = stream_id;
+        sse_session_id = sid_opt;
+        sse_write = write_chunk;
+        sse_close = close_res;
+        sse_keepalive = None;
+        sse_closed = false;
+      }
+    in
+    Hashtbl.replace ctx.sse_streams stream_id stream;
+    let on_close = Js.wrap_callback (fun () -> close_sse_stream ctx stream) in
+    ignore
+      (Js.Unsafe.meth_call req "on"
+         [| Js.Unsafe.inject (Js.string "close"); Js.Unsafe.inject on_close |]);
+    ignore
+      (Js.Unsafe.meth_call res "on"
+         [| Js.Unsafe.inject (Js.string "close"); Js.Unsafe.inject on_close |]);
+    (* Initial SSE priming comment + reconnect retry interval *)
+    if not (write_chunk "retry: 5000\n: connected\n\n") then
+      close_sse_stream ctx stream
+    else (
+      (* Emit immediate catch-up notifications/tools/list_changed if the
+         reconnecting client had a stale Last-Event-ID or stale session toolset *)
+      let stale_last_event =
+        match last_event_id with
+        | Some raw when String.trim raw <> "" -> (
+            let s = String.trim raw in
+            match String.index_opt s ':' with
+            | Some idx when idx > 0 ->
+                let fp = String.sub s 0 idx in
+                fp <> ctx.tools_fingerprint
+            | _ -> false)
+        | _ -> false
+      in
+      let stale_session =
+        match sid_opt with
+        | Some sid -> (
+            match Hashtbl.find_opt ctx.sessions sid with
+            | Some sess -> sess.sess_tools_fp <> ctx.tools_fingerprint
+            | None -> Option.is_some ctx.prev_boot_tools_fingerprint)
+        | None -> false
+      in
+      if stale_last_event || stale_session then (
+        let frame = format_tools_list_changed_sse ctx in
+        if not (write_chunk frame) then close_sse_stream ctx stream
+        else touch_session_tools_listed ctx sid_opt);
+      (* Periodic keepalive comment every 25s so reverse proxies (nginx 60s default)
+         never drop idle SSE streams *)
+      let rec schedule_ping () =
+        if not stream.sse_closed then
+          stream.sse_keepalive <-
+            Some
+              (set_timeout 25_000 (fun () ->
+                   if not stream.sse_closed then
+                     if write_chunk ": keepalive\n\n" then schedule_ping ()
+                     else close_sse_stream ctx stream))
+      in
+      schedule_ping ()))
+
+let handle_http_delete_session (ctx : ctx) ?(session_id : string option) () :
+    int * Yojson.Safe.t =
+  match session_id with
+  | Some sid when String.trim sid <> "" ->
+      let sid = String.trim sid in
+      let matching =
+        Hashtbl.fold
+          (fun _ s acc -> if s.sse_session_id = Some sid then s :: acc else acc)
+          ctx.sse_streams []
+      in
+      List.iter (close_sse_stream ctx) matching;
+      Hashtbl.remove ctx.sessions sid;
+      (200, `Assoc [ ("ok", `Bool true); ("closed", `Bool true) ])
+  | _ -> (200, `Assoc [ ("ok", `Bool true); ("closed", `Bool false) ])
+
 (* ---------- JSON-RPC 2.0 MCP message handler ---------- *)
 
 let rpc_result id result =
@@ -5593,8 +5908,9 @@ let rpc_error id code message =
     ]
 
 let handle_rpc_message ?(tm = make_timing ()) ?public_origin
-    ?(caller_id = "anonymous") (ctx : ctx) (msg : Yojson.Safe.t)
-    (cb : Yojson.Safe.t option -> unit) : unit =
+    ?(caller_id = "anonymous") ?(session_id : string option)
+    ?(on_session_created : (string -> unit) option) (ctx : ctx)
+    (msg : Yojson.Safe.t) (cb : Yojson.Safe.t option -> unit) : unit =
   let id_opt = assoc_opt "id" msg in
   let method_ = get_str msg "method" "" in
   tm.rpc_method <- method_;
@@ -5622,6 +5938,8 @@ let handle_rpc_message ?(tm = make_timing ()) ?public_origin
             then client_ver
             else protocol_version
           in
+          let sid = create_session ctx in
+          (match on_session_created with Some f -> f sid | None -> ());
           cb
             (Some
                (rpc_result id
@@ -5631,7 +5949,7 @@ let handle_rpc_message ?(tm = make_timing ()) ?public_origin
                       ( "capabilities",
                         `Assoc
                           [
-                            ("tools", `Assoc [ ("listChanged", `Bool false) ]);
+                            ("tools", `Assoc [ ("listChanged", `Bool true) ]);
                             ( "resources",
                               `Assoc
                                 [
@@ -5649,7 +5967,8 @@ let handle_rpc_message ?(tm = make_timing ()) ?public_origin
                     ])))
       | "ping" -> cb (Some (rpc_result id (`Assoc [])))
       | "tools/list" ->
-          cb (Some (rpc_result id (`Assoc [ ("tools", tools_list_json) ])))
+          touch_session_tools_listed ctx session_id;
+          cb (Some (rpc_result id (`Assoc [ ("tools", tools_list_json_for ctx) ])))
       | "tools/call" ->
           let tool_name = get_str params "name" "" in
           let tool_args =
@@ -5782,16 +6101,28 @@ let handle_rpc_message ?(tm = make_timing ()) ?public_origin
           cb (Some (rpc_error id (-32601) ("Method not found: " ^ other))))
 
 let handle_http_post ?trace_id ?public_origin ?(caller_id = "anonymous")
-    (ctx : ctx) (body : string)
+    ?(session_id : string option) (ctx : ctx) (body : string)
     (cb : int * Yojson.Safe.t option * (string * string) list -> unit) : unit =
   let tm = make_timing ?trace_id () in
+  let created_sid : string option ref = ref None in
+  let on_session_created sid = created_sid := Some sid in
   let finish status resp_opt =
     maybe_log_timing tm status;
+    let sid_hdr =
+      match !created_sid with
+      | Some sid -> [ ("Mcp-Session-Id", sid) ]
+      | None -> (
+          match session_id with
+          | Some sid when String.trim sid <> "" ->
+              [ ("Mcp-Session-Id", String.trim sid) ]
+          | _ -> [])
+    in
     let hdrs =
       [
         ("X-Trace-Id", tm.trace_id);
         ("Server-Timing", server_timing_header tm);
       ]
+      @ sid_hdr
     in
     cb (status, resp_opt, hdrs)
   in
@@ -5814,7 +6145,8 @@ let handle_http_post ?trace_id ?public_origin ?(caller_id = "anonymous")
         let remaining = ref total in
         List.iteri
           (fun i m ->
-            handle_rpc_message ~tm ?public_origin ~caller_id ctx m (fun resp ->
+            handle_rpc_message ~tm ?public_origin ~caller_id ?session_id
+              ~on_session_created ctx m (fun resp ->
                 results.(i) <- resp;
                 decr remaining;
                 if !remaining = 0 then
@@ -5825,6 +6157,7 @@ let handle_http_post ?trace_id ?public_origin ?(caller_id = "anonymous")
                   else finish 200 (Some (`List out))))
           msgs
   | Ok msg ->
-      handle_rpc_message ~tm ?public_origin ~caller_id ctx msg (function
+      handle_rpc_message ~tm ?public_origin ~caller_id ?session_id
+        ~on_session_created ctx msg (function
         | None -> finish 202 None
         | Some resp -> finish 200 (Some resp))

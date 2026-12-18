@@ -27,6 +27,7 @@ agent-edits.json
 mcp-oauth.json
 mcp-idempotency.json
 mcp-ui-secret
+mcp-tools-fingerprint
 gmail-oauth.json
 mail-cache/
 # Raw Roam exports (large, not tracked in backup repo)
@@ -281,6 +282,7 @@ let main () =
         "mcp-oauth.json";
         "mcp-idempotency.json";
         "mcp-ui-secret";
+        "mcp-tools-fingerprint";
         "gmail-oauth.json";
         "mail-cache/";
       ];
@@ -665,8 +667,16 @@ let main () =
         sent_drafts = Hashtbl.create 32;
         sending_drafts = Hashtbl.create 8;
         outline_proposals = Hashtbl.create 32;
+        sessions = Hashtbl.create 32;
+        sse_streams = Hashtbl.create 32;
+        dynamic_tools = [];
+        tools_fingerprint = "";
+        prev_boot_tools_fingerprint = None;
+        sse_event_seq = 0;
+        tools_fp_path = path_join [ data_dir; "mcp-tools-fingerprint" ];
       }
     in
+    Mcp.init_tools_fingerprint mcp_ctx;
 
     (* Listen for Automerge changes (from browser tabs or other peers) *)
     Automerge_ffi.on_handle_change h (fun () ->
@@ -919,9 +929,13 @@ let main () =
                       if auth_enabled || mcp_token <> "" then "static-token"
                       else "anonymous"
                 in
+                let req_session_id =
+                  let hdr = String.trim (Http.header req "mcp-session-id") in
+                  if hdr <> "" then Some hdr else None
+                in
                 Http.read_body req (fun body ->
                     Mcp.handle_http_post ?trace_id:req_trace_id ?public_origin
-                      ~caller_id mcp_ctx body
+                      ~caller_id ?session_id:req_session_id mcp_ctx body
                       (fun (status, resp_opt, extra_hdrs) ->
                         let hdrs = extra_hdrs @ Mcp_oauth.cors_headers in
                         match resp_opt with
@@ -930,21 +944,53 @@ let main () =
                             ignore (Js.Unsafe.meth_call res "end" [||])
                         | Some json ->
                             Http.send_json ~extra_headers:hdrs res status json))
-          | ("GET" | "DELETE"), "/mcp" ->
+          | "GET", "/mcp" ->
               if not (is_mcp_authorized req) then
                 Mcp_oauth.send_mcp_unauthorized req res
-              else (
-                Http.write_head res 405
-                  (("Allow", "POST")
-                  :: ("Content-Type", "application/json")
-                  :: Mcp_oauth.cors_headers);
-                ignore
-                  (Js.Unsafe.meth_call res "end"
-                     [|
-                       Js.Unsafe.inject
-                         (Js.string
-                            {|{"jsonrpc":"2.0","error":{"code":-32000,"message":"Stateless Streamable HTTP MCP: use POST /mcp"}}|});
-                     |]))
+              else
+                let accept = Http.header req "accept" in
+                let session_id =
+                  let hdr = String.trim (Http.header req "mcp-session-id") in
+                  if hdr <> "" then Some hdr else None
+                in
+                let last_event_id =
+                  let hdr = String.trim (Http.header req "last-event-id") in
+                  if hdr <> "" then Some hdr else None
+                in
+                Mcp.handle_http_get_sse mcp_ctx ~accept ?session_id
+                  ?last_event_id ~extra_headers:Mcp_oauth.cors_headers
+                  (Js.Unsafe.inject req) (Js.Unsafe.inject res)
+          | "DELETE", "/mcp" ->
+              if not (is_mcp_authorized req) then
+                Mcp_oauth.send_mcp_unauthorized req res
+              else
+                let session_id =
+                  let hdr = String.trim (Http.header req "mcp-session-id") in
+                  if hdr <> "" then Some hdr else None
+                in
+                let status, json =
+                  Mcp.handle_http_delete_session mcp_ctx ?session_id ()
+                in
+                Http.send_json ~extra_headers:Mcp_oauth.cors_headers res status
+                  json
+          | "POST", "/api/mcp/tools-changed" ->
+              if not (is_authorized req) then send_unauth res
+              else
+                let changed, notified_sync =
+                  Mcp.sync_tools_list_changed mcp_ctx
+                in
+                let notified =
+                  if changed then notified_sync
+                  else Mcp.emit_tools_list_changed mcp_ctx
+                in
+                Http.send_json res 200
+                  (`Assoc
+                    [
+                      ("ok", `Bool true);
+                      ("toolsFingerprint", `String mcp_ctx.tools_fingerprint);
+                      ("changed", `Bool changed);
+                      ("notifiedClients", `Int notified);
+                    ])
           | "POST", "/api/search" ->
               if not (is_authorized req) then send_unauth res
               else
@@ -1406,6 +1452,7 @@ let main () =
         shutting_down := true;
         log_info ("Received " ^ sig_name ^ ", flushing data before exit...");
         Mail.stop mail;
+        Mcp.close_all_streams mcp_ctx;
         (try ignore (Js.Unsafe.meth_call server "close" [||]) with _ -> ());
         (try
            Search_index.sync_now search_index ~now:(now_ms ()) (get_live_doc ())
