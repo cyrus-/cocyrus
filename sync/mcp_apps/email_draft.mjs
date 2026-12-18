@@ -536,46 +536,7 @@ function updateCountdownLabel() {
 }
 
 function updateStatusUI() {
-  const badge = root.querySelector(".ed-badge");
-  const statusEl = root.querySelector(".ed-status-text");
   const saveBtn = root.querySelector("#ed-save-btn");
-
-  if (badge) {
-    badge.className = "ed-badge";
-    if (state.phase === "sent") {
-      badge.classList.add("is-sent");
-      badge.textContent = "Sent";
-    } else if (state.phase === "discarded") {
-      badge.classList.add("is-discarded");
-      badge.textContent = "Discarded";
-    } else if (state.phase === "missing") {
-      badge.classList.add("is-discarded");
-      badge.textContent = "Closed";
-    } else if (state.saving) {
-      badge.textContent = "Saving…";
-    } else if (isDirty()) {
-      badge.classList.add("is-dirty");
-      badge.textContent = "Unsaved";
-    } else if (state.lastSavedAt) {
-      badge.classList.add("is-saved");
-      badge.textContent = "Saved";
-    } else {
-      badge.textContent = "Draft";
-    }
-  }
-
-  if (statusEl && state.phase === "draft") {
-    if (state.saving) {
-      statusEl.textContent = "Saving to Cocyrus…";
-    } else if (isDirty()) {
-      statusEl.textContent = "Unsaved changes";
-    } else if (state.lastSavedAt) {
-      statusEl.textContent = `Saved to Cocyrus · ${formatTime(state.lastSavedAt)}`;
-    } else {
-      statusEl.textContent = "Saved in Cocyrus Inbox";
-    }
-  }
-
   if (saveBtn) {
     saveBtn.disabled = state.saving || !isDirty();
     saveBtn.textContent = state.saving ? "Saving…" : isDirty() ? "Save" : "Saved";
@@ -618,25 +579,13 @@ function render() {
   const openLabel =
     state.phase === "sent" && state.threadUrl ? "Open thread" : "Open in Cocyrus";
 
-  let badgeClass = "ed-badge";
-  let badgeText = "Draft";
+  let badgeHtml = "";
   if (state.phase === "sent") {
-    badgeClass += " is-sent";
-    badgeText = "Sent";
+    badgeHtml = `<span class="ed-badge is-sent">Sent</span>`;
   } else if (state.phase === "discarded") {
-    badgeClass += " is-discarded";
-    badgeText = "Discarded";
+    badgeHtml = `<span class="ed-badge is-discarded">Discarded</span>`;
   } else if (state.phase === "missing") {
-    badgeClass += " is-discarded";
-    badgeText = "Closed";
-  } else if (state.saving) {
-    badgeText = "Saving…";
-  } else if (isDirty()) {
-    badgeClass += " is-dirty";
-    badgeText = "Unsaved";
-  } else if (state.lastSavedAt) {
-    badgeClass += " is-saved";
-    badgeText = "Saved";
+    badgeHtml = `<span class="ed-badge is-discarded">Closed</span>`;
   }
 
   const fromOptionsHtml = aliases
@@ -665,13 +614,6 @@ function render() {
         </div>
       </div>`;
   } else if (state.phase === "draft") {
-    const statusText = state.saving
-      ? "Saving to Cocyrus…"
-      : isDirty()
-        ? "Unsaved changes"
-        : state.lastSavedAt
-          ? `Saved to Cocyrus · ${formatTime(state.lastSavedAt)}`
-          : "Saved in Cocyrus Inbox";
     const discardBtn = state.confirmDiscard
       ? `<button type="button" class="ed-btn ed-btn-danger-confirm" id="ed-discard-confirm-btn">Discard draft?</button>
          <button type="button" class="ed-btn ed-btn-ghost" id="ed-discard-cancel-btn">Keep</button>`
@@ -679,7 +621,6 @@ function render() {
     footerHtml = `
       <div class="ed-footer-left">
         ${discardBtn}
-        <span class="ed-status-text">${escapeHtml(statusText)}</span>
       </div>
       <div class="ed-footer-right">
         <button type="button" class="ed-btn" id="ed-save-btn" title="Save draft to Cocyrus (⌘S)" ${state.saving || !isDirty() ? "disabled" : ""}>${state.saving ? "Saving…" : isDirty() ? "Save" : "Saved"}</button>
@@ -750,7 +691,7 @@ function render() {
           <div class="ed-header-left">
             ${isReply ? ICON_REPLY : ICON_MAIL}
             <span class="ed-title">${isReply ? "Reply draft" : "Email draft"}</span>
-            <span class="${badgeClass}">${escapeHtml(badgeText)}</span>
+            ${badgeHtml}
           </div>
           <div class="ed-header-right">
             ${
