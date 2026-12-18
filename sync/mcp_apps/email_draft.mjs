@@ -318,6 +318,13 @@ async function saveDraft({ explicit = true } = {}) {
   if (state.saving) return false;
   state.saving = true;
   state.error = "";
+  const sentSnapshot = {
+    from: state.from,
+    to: state.to,
+    cc: state.cc,
+    subject: state.subject,
+    body: state.body,
+  };
   updateStatusUI();
   try {
     const res = await app.callServerTool({
@@ -325,11 +332,7 @@ async function saveDraft({ explicit = true } = {}) {
       arguments: {
         block_id: state.blockId,
         ui_token: state.uiToken,
-        from: state.from,
-        to: state.to,
-        cc: state.cc,
-        subject: state.subject,
-        body: state.body,
+        ...sentSnapshot,
       },
     });
     if (res.isError) {
@@ -337,12 +340,12 @@ async function saveDraft({ explicit = true } = {}) {
       return false;
     }
     const payload = parseToolPayload(res);
-    snapshotSaved();
+    state.saved = sentSnapshot;
     state.lastSavedAt = (payload && payload.saved_at) || Date.now();
     if (explicit) {
       await pushModelContext(
         "Edited email draft",
-        `User saved edits to email draft (${state.blockId}):\nFrom: ${state.from}\nTo: ${state.to}${state.cc ? `\nCc: ${state.cc}` : ""}\nSubject: ${state.subject}\n\n${state.body}`
+        `User saved edits to email draft (${state.blockId}):\nFrom: ${sentSnapshot.from}\nTo: ${sentSnapshot.to}${sentSnapshot.cc ? `\nCc: ${sentSnapshot.cc}` : ""}\nSubject: ${sentSnapshot.subject}\n\n${sentSnapshot.body}`
       );
     }
     return true;
@@ -351,7 +354,10 @@ async function saveDraft({ explicit = true } = {}) {
     return false;
   } finally {
     state.saving = false;
-    render();
+    updateStatusUI();
+    if (state.phase === "draft" && isDirty() && !state.error) {
+      scheduleAutosave();
+    }
   }
 }
 
@@ -480,13 +486,43 @@ async function hydrateFromServer() {
     if (!res.isError) {
       const payload = parseToolPayload(res);
       if (payload) {
+        const wasFocusedInEditor = Boolean(
+          document.activeElement &&
+            root.contains(document.activeElement) &&
+            /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)
+        );
+        const prevPhase = state.phase;
         applyPayload(payload, { fromLive: true });
-        render();
+        if (wasFocusedInEditor && prevPhase === "draft" && state.phase === "draft") {
+          updateStatusUI();
+        } else {
+          render();
+        }
       }
     }
   } catch {
     // Non-fatal: we already have initial tool result
   }
+}
+
+function buildBannerHtml() {
+  if (state.error) {
+    return `<div class="ed-banner is-error"><span>${escapeHtml(state.error)}</span></div>`;
+  }
+  if (state.phase === "sent") {
+    const t = formatTime(state.sentAt);
+    return `<div class="ed-banner is-success"><span>Email sent via Gmail${t ? ` at ${escapeHtml(t)}` : ""}.</span></div>`;
+  }
+  if (state.phase === "discarded") {
+    return `<div class="ed-banner is-info"><span>Draft discarded and removed from Cocyrus.</span></div>`;
+  }
+  if (state.phase === "missing") {
+    return `<div class="ed-banner is-info"><span>This draft is no longer in Cocyrus (already sent or discarded).</span></div>`;
+  }
+  if (!state.gmailConnected) {
+    return `<div class="ed-banner is-info"><span>Gmail is not connected in Cocyrus — edits save to Cocyrus, connect Gmail to send.</span></div>`;
+  }
+  return "";
 }
 
 function updateCountdownLabel() {
@@ -544,9 +580,27 @@ function updateStatusUI() {
     saveBtn.disabled = state.saving || !isDirty();
     saveBtn.textContent = state.saving ? "Saving…" : isDirty() ? "Save" : "Saved";
   }
+
+  const bannerSlot = root.querySelector("#ed-banner-slot");
+  if (bannerSlot) {
+    bannerSlot.innerHTML = buildBannerHtml();
+  }
 }
 
 function render() {
+  const prevActive = document.activeElement;
+  const focusRestore =
+    prevActive &&
+    root.contains(prevActive) &&
+    prevActive.id &&
+    /^(INPUT|TEXTAREA|SELECT)$/.test(prevActive.tagName)
+      ? {
+          id: prevActive.id,
+          start: typeof prevActive.selectionStart === "number" ? prevActive.selectionStart : null,
+          end: typeof prevActive.selectionEnd === "number" ? prevActive.selectionEnd : null,
+        }
+      : null;
+
   if (state.phase === "loading") {
     root.innerHTML = `<div class="ed-shell"><div class="ed-card"><div class="ed-loading">Preparing email draft…</div></div></div>`;
     return;
@@ -594,19 +648,7 @@ function render() {
     })
     .join("");
 
-  let bannerHtml = "";
-  if (state.error) {
-    bannerHtml = `<div class="ed-banner is-error"><span>${escapeHtml(state.error)}</span></div>`;
-  } else if (state.phase === "sent") {
-    const t = formatTime(state.sentAt);
-    bannerHtml = `<div class="ed-banner is-success"><span>Email sent via Gmail${t ? ` at ${escapeHtml(t)}` : ""}.</span></div>`;
-  } else if (state.phase === "discarded") {
-    bannerHtml = `<div class="ed-banner is-info"><span>Draft discarded and removed from Cocyrus.</span></div>`;
-  } else if (state.phase === "missing") {
-    bannerHtml = `<div class="ed-banner is-info"><span>This draft is no longer in Cocyrus (already sent or discarded).</span></div>`;
-  } else if (!state.gmailConnected) {
-    bannerHtml = `<div class="ed-banner is-info"><span>Gmail is not connected in Cocyrus — edits save to Cocyrus, connect Gmail to send.</span></div>`;
-  }
+  const bannerHtml = buildBannerHtml();
 
   let footerHtml = "";
   if (state.phase === "sending") {
@@ -727,7 +769,7 @@ function render() {
         <div class="ed-body-wrap">
           <textarea id="ed-body" class="ed-textarea" placeholder="Write your message…" ${readOnly ? "disabled" : ""}>${escapeHtml(state.body)}</textarea>
         </div>
-        ${bannerHtml}
+        <div id="ed-banner-slot">${bannerHtml}</div>
         ${footerHtml ? `<div class="ed-footer">${footerHtml}</div>` : ""}
       </div>
     </div>
@@ -735,6 +777,22 @@ function render() {
 
   bindEvents();
   autoSizeTextarea();
+
+  if (focusRestore) {
+    const el = root.querySelector(`#${focusRestore.id}`);
+    if (el && !el.disabled) {
+      el.focus();
+      if (
+        focusRestore.start !== null &&
+        focusRestore.end !== null &&
+        typeof el.setSelectionRange === "function"
+      ) {
+        try {
+          el.setSelectionRange(focusRestore.start, focusRestore.end);
+        } catch {}
+      }
+    }
+  }
 }
 
 function bindEvents() {
