@@ -492,6 +492,19 @@ let create ~data_dir ~get_doc ~commit_doc : t =
 let is_connected (t : t) : bool =
   Js.to_bool (Js.Unsafe.meth_call t.client "isConnected" [||])
 
+let send_as_info (t : t) : bool * string * Yojson.Safe.t =
+  let connected = is_connected t in
+  match json_of_js (Js.Unsafe.meth_call t.client "status" [||]) with
+  | `Assoc fs ->
+      let email = get_str fs "email" "" in
+      let send_as =
+        match List.assoc_opt "sendAs" fs with
+        | Some (`List _ as xs) -> xs
+        | _ -> `List []
+      in
+      (connected, email, send_as)
+  | _ -> (connected, "", `List [])
+
 let status_json (t : t) ~(redirect_uri : string) ?(push_webhook_base = "") () :
     Yojson.Safe.t =
   let base = json_of_js (Js.Unsafe.meth_call t.client "status" [||]) in

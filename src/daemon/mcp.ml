@@ -11,13 +11,80 @@ let protocol_version = "2025-03-26"
 let server_name = "cocyrus"
 let server_version = "0.2.0"
 
+type sent_draft_info = {
+  sd_message_id : string;
+  sd_thread_id : string;
+  sd_sent_at : float;
+  sd_from_addr : string;
+  sd_to_addrs : string;
+  sd_cc_addrs : string;
+  sd_subject : string;
+  sd_body : string;
+  sd_thread_block_id : string;
+}
+
 type ctx = {
   get_doc : unit -> Doc.t;
   commit_doc : ?dirty:Doc.dirty_set -> prev:Doc.t -> next:Doc.t -> unit -> unit;
   search_index : Search_index.t;
   agent_log : Agent_log.t;
   idempotency : Mcp_idempotency.t;
+  mail : Mail.t;
+  ui_secret : string;
+  read_email_draft_app_html : unit -> string option;
+  sent_drafts : (string, sent_draft_info) Hashtbl.t;
+  sending_drafts : (string, unit) Hashtbl.t;
 }
+
+let email_draft_app_uri = "ui://cocyrus/email-draft.html"
+let email_draft_app_mime = "text/html;profile=mcp-app"
+
+let email_draft_app_resource_meta : Yojson.Safe.t =
+  `Assoc
+    [
+      ("ui", `Assoc [ ("prefersBorder", `Bool false) ]);
+      ("com.google.antigravity/ui", `Assoc [ ("scrollable", `Bool false) ]);
+    ]
+
+let email_draft_ui_token ~(secret : string) ~(block_id : string) : string =
+  let open Js_of_ocaml in
+  let h =
+    Js.Unsafe.meth_call (crypto_mod ()) "createHmac"
+      [|
+        Js.Unsafe.inject (Js.string "sha256");
+        Js.Unsafe.inject (Js.string secret);
+      |]
+  in
+  ignore
+    (Js.Unsafe.meth_call h "update"
+       [| Js.Unsafe.inject (Js.string ("email_draft:" ^ block_id)) |]);
+  Js.to_string
+    (Js.Unsafe.meth_call h "digest" [| Js.Unsafe.inject (Js.string "hex") |])
+
+let verify_email_draft_ui_token ~(secret : string) ~(block_id : string)
+    ~(token : string) : bool =
+  let expected = email_draft_ui_token ~secret ~block_id in
+  let tok = String.trim token in
+  if String.length tok <> String.length expected then false
+  else
+    let open Js_of_ocaml in
+    let buf_ctor = Js.Unsafe.get Js.Unsafe.global (Js.string "Buffer") in
+    let ba =
+      Js.Unsafe.meth_call buf_ctor "from"
+        [|
+          Js.Unsafe.inject (Js.string expected);
+          Js.Unsafe.inject (Js.string "utf8");
+        |]
+    in
+    let bb =
+      Js.Unsafe.meth_call buf_ctor "from"
+        [|
+          Js.Unsafe.inject (Js.string tok);
+          Js.Unsafe.inject (Js.string "utf8");
+        |]
+    in
+    Js.to_bool
+      (Js.Unsafe.meth_call (crypto_mod ()) "timingSafeEqual" [| ba; bb |])
 
 (* Compact instructions returned on `initialize` to avoid bloating clients that
    re-display server instructions alongside every tool schema (#8). Full
@@ -837,8 +904,9 @@ let build_live_guide ~now (doc : Doc.t) : string =
 
 (* ---------- Tool definitions (JSON Schema) ---------- *)
 
-let tool_def ~name ~description ~properties ?(required = []) () : Yojson.Safe.t =
-  `Assoc
+let tool_def ~name ~description ~properties ?(required = [])
+    ?(meta : Yojson.Safe.t option) () : Yojson.Safe.t =
+  let base =
     [
       ("name", `String name);
       ("description", `String description);
@@ -850,6 +918,10 @@ let tool_def ~name ~description ~properties ?(required = []) () : Yojson.Safe.t 
             ("required", `List (List.map (fun s -> `String s) required));
           ] );
     ]
+  in
+  match meta with
+  | Some m -> `Assoc (base @ [ ("_meta", m) ])
+  | None -> `Assoc base
 
 let prop_str desc =
   `Assoc [ ("type", `String "string"); ("description", `String desc) ]
@@ -1271,7 +1343,7 @@ let tools_list_json : Yojson.Safe.t =
         ();
       tool_def ~name:"create_email_draft"
         ~description:
-          "Create an email draft block in Inbox (or as a reply draft under an existing Gmail thread block) for the user to review and manually click Send. Never sends email directly."
+          "Create an email draft block in Inbox (or as a reply draft under an existing Gmail thread block) for the user to review, edit in-chat or in Cocyrus, and manually click Send. Never sends email directly."
         ~properties:
           [
             ( "thread_block_id",
@@ -1294,7 +1366,70 @@ let tools_list_json : Yojson.Safe.t =
                 "Short human-readable explanation shown in the user's Recent AI Edits panel."
             );
           ]
-        ~required:[ "body" ] ();
+        ~required:[ "body" ]
+        ~meta:
+          (`Assoc
+            [ ("ui", `Assoc [ ("resourceUri", `String email_draft_app_uri) ]) ])
+        ();
+      tool_def ~name:"app_get_email_draft"
+        ~description:
+          "MCP App UI internal tool (visibility: app only). Reads live state of an email draft block for the inline composer. Do not call directly from a language model."
+        ~properties:
+          [ ("block_id", prop_str "Email draft block_id to inspect.") ]
+        ~required:[ "block_id" ]
+        ~meta:
+          (`Assoc
+            [ ("ui", `Assoc [ ("visibility", `List [ `String "app" ]) ]) ])
+        ();
+      tool_def ~name:"app_save_email_draft"
+        ~description:
+          "MCP App UI internal tool (visibility: app only). Persists user edits from the inline email draft composer into Cocyrus. Do not call directly from a language model."
+        ~properties:
+          [
+            ("block_id", prop_str "Email draft block_id to update.");
+            ("ui_token", prop_str "UI authorization token issued to the inline composer.");
+            ("from", prop_str "Send-As From email address.");
+            ("to", prop_str "Recipient email address(es).");
+            ("cc", prop_str "Cc email address(es).");
+            ("subject", prop_str "Email subject.");
+            ("body", prop_str "Email body text.");
+          ]
+        ~required:[ "block_id"; "ui_token" ]
+        ~meta:
+          (`Assoc
+            [ ("ui", `Assoc [ ("visibility", `List [ `String "app" ]) ]) ])
+        ();
+      tool_def ~name:"app_send_email_draft"
+        ~description:
+          "MCP App UI internal tool (visibility: app only). Sends an email draft via Gmail ONLY when the user explicitly clicks Send in the inline composer UI. Never call from a language model."
+        ~properties:
+          [
+            ("block_id", prop_str "Email draft block_id to send.");
+            ("ui_token", prop_str "UI authorization token issued to the inline composer.");
+            ("from", prop_str "Send-As From email address.");
+            ("to", prop_str "Recipient email address(es).");
+            ("cc", prop_str "Cc email address(es).");
+            ("subject", prop_str "Email subject.");
+            ("body", prop_str "Email body text.");
+          ]
+        ~required:[ "block_id"; "ui_token" ]
+        ~meta:
+          (`Assoc
+            [ ("ui", `Assoc [ ("visibility", `List [ `String "app" ]) ]) ])
+        ();
+      tool_def ~name:"app_discard_email_draft"
+        ~description:
+          "MCP App UI internal tool (visibility: app only). Discards an email draft block when the user clicks Discard in the inline composer UI. Do not call directly from a language model."
+        ~properties:
+          [
+            ("block_id", prop_str "Email draft block_id to discard.");
+            ("ui_token", prop_str "UI authorization token issued to the inline composer.");
+          ]
+        ~required:[ "block_id"; "ui_token" ]
+        ~meta:
+          (`Assoc
+            [ ("ui", `Assoc [ ("visibility", `List [ `String "app" ]) ]) ])
+        ();
     ]
 
 (* ---------- Tool execution ---------- *)
@@ -1479,6 +1614,36 @@ let tool_ok_timed ?(tm : timing option) (json : Yojson.Safe.t) : Yojson.Safe.t =
     ]
 
 let tool_ok (json : Yojson.Safe.t) : Yojson.Safe.t = tool_ok_timed json
+
+let tool_ok_structured ?(tm : timing option) ~(content_json : Yojson.Safe.t)
+    ~(structured_json : Yojson.Safe.t) () : Yojson.Safe.t =
+  let payload =
+    match tm with
+    | Some t when t.include_timing -> (
+        match content_json with
+        | `Assoc fs -> `Assoc (fs @ [ ("_timing", timing_to_json t) ])
+        | other -> other)
+    | _ -> content_json
+  in
+  let t0 = perf_now_ms () in
+  let serialized = Yojson.Safe.to_string payload in
+  (match tm with
+  | Some t -> t.serialize_ms <- t.serialize_ms +. (perf_now_ms () -. t0)
+  | None -> ());
+  `Assoc
+    [
+      ( "content",
+        `List
+          [
+            `Assoc
+              [
+                ("type", `String "text");
+                ("text", `String serialized);
+              ];
+          ] );
+      ("structuredContent", structured_json);
+      ("isError", `Bool false);
+    ]
 
 let tool_ok_text (txt : string) : Yojson.Safe.t =
   `Assoc
@@ -1698,7 +1863,7 @@ let group_hits_by_page (hits : Yojson.Safe.t list) : Yojson.Safe.t =
 
 let is_mutation_tool = function
   | "create_blocks" | "update_block" | "move_block" | "archive_block"
-  | "import_markdown" | "apply_edits" ->
+  | "import_markdown" | "apply_edits" | "create_email_draft" ->
       true
   | _ -> false
 
@@ -3668,19 +3833,379 @@ and call_tool_inner ~(tm : timing) ?public_origin (ctx : ctx) ~(name : string)
               ~undo_ops:[ Agent_log.Undo_delete_blocks [ draft_bid ] ]
               ()
           in
+          let gmail_connected, gmail_email, send_as =
+            Mail.send_as_info ctx.mail
+          in
+          let thread_context =
+            let tbid_opt =
+              match parent_tbid_opt with
+              | Some id -> Some id
+              | None ->
+                  if draft_meta.thread_id <> "" then
+                    Some (Doc.mail_thread_block_id draft_meta.thread_id)
+                  else None
+            in
+            match tbid_opt with
+            | Some tbid -> (
+                match Doc.get_block next_doc tbid with
+                | Some { mail = Some tm; _ } ->
+                    let tpid, _, _ = breadcrumb_of_block next_doc tbid in
+                    `Assoc
+                      [
+                        ("thread_block_id", `String tbid);
+                        ("thread_id", `String tm.thread_id);
+                        ("subject", `String tm.subject);
+                        ("from", `String tm.from_addr);
+                        ("message_count", `Int tm.message_count);
+                        ( "thread_url",
+                          make_block_url public_origin ~page_id:tpid
+                            ~block_id:tbid );
+                      ]
+                | _ -> `Null)
+            | None -> `Null
+          in
+          let base_fields =
+            [
+              ("ok", `Bool true);
+              ("edit_id", `String entry.id);
+              ("block_id", `String draft_bid);
+              ("page_id", `String pid);
+              ("page_title", `String ptitle);
+              ("mail", Codec.json_of_mail_meta draft_meta);
+            ]
+            @ receipt_url_fields ~public_origin ~page_id:pid
+                ~block_id:draft_bid ()
+          in
+          let ui_token =
+            email_draft_ui_token ~secret:ctx.ui_secret ~block_id:draft_bid
+          in
+          let structured_fields =
+            base_fields
+            @ [
+                ("status", `String "draft");
+                ("body", `String body_txt);
+                ("gmail_connected", `Bool gmail_connected);
+                ("gmail_email", `String gmail_email);
+                ("send_as", send_as);
+                ("thread_context", thread_context);
+                ("ui_token", `String ui_token);
+              ]
+          in
           cb
-            (tool_ok
-               (`Assoc
-                 ([
-                    ("ok", `Bool true);
-                    ("edit_id", `String entry.id);
-                    ("block_id", `String draft_bid);
-                    ("page_id", `String pid);
-                    ("page_title", `String ptitle);
-                    ("mail", Codec.json_of_mail_meta draft_meta);
-                  ]
-                 @ receipt_url_fields ~public_origin ~page_id:pid
-                     ~block_id:draft_bid ()))))
+            (tool_ok_structured ~tm ~content_json:(`Assoc base_fields)
+               ~structured_json:(`Assoc structured_fields) ()))
+  | "app_get_email_draft" -> (
+      let bid = String.trim (get_str args "block_id" "") in
+      if bid = "" then cb (tool_err "Missing block_id.")
+      else
+        let gmail_connected, gmail_email, send_as =
+          Mail.send_as_info ctx.mail
+        in
+        match Doc.get_block doc bid with
+        | Some ({ mail = Some ({ kind = Doc.Mail_draft; _ } as dm); _ } as blk)
+          ->
+            let pid, ptitle, _ = breadcrumb_of_block doc bid in
+            let thread_context =
+              if dm.thread_id = "" then `Null
+              else
+                let tbid = Doc.mail_thread_block_id dm.thread_id in
+                match Doc.get_block doc tbid with
+                | Some { mail = Some tm; _ } ->
+                    let tpid, _, _ = breadcrumb_of_block doc tbid in
+                    `Assoc
+                      [
+                        ("thread_block_id", `String tbid);
+                        ("thread_id", `String tm.thread_id);
+                        ("subject", `String tm.subject);
+                        ("from", `String tm.from_addr);
+                        ("message_count", `Int tm.message_count);
+                        ( "thread_url",
+                          make_block_url public_origin ~page_id:tpid
+                            ~block_id:tbid );
+                      ]
+                | _ -> `Null
+            in
+            let payload =
+              `Assoc
+                ([
+                   ("ok", `Bool true);
+                   ("status", `String "draft");
+                   ("block_id", `String bid);
+                   ("page_id", `String pid);
+                   ("page_title", `String ptitle);
+                   ("body", `String blk.content);
+                   ("mail", Codec.json_of_mail_meta dm);
+                   ("gmail_connected", `Bool gmail_connected);
+                   ("gmail_email", `String gmail_email);
+                   ("send_as", send_as);
+                   ("thread_context", thread_context);
+                 ]
+                @ receipt_url_fields ~public_origin ~page_id:pid ~block_id:bid
+                    ())
+            in
+            cb
+              (tool_ok_structured ~tm ~content_json:payload
+                 ~structured_json:payload ())
+        | _ -> (
+            match Hashtbl.find_opt ctx.sent_drafts bid with
+            | Some sd ->
+                let thread_url =
+                  if sd.sd_thread_block_id = "" then `Null
+                  else
+                    let tpid, _, _ =
+                      breadcrumb_of_block doc sd.sd_thread_block_id
+                    in
+                    make_block_url public_origin ~page_id:tpid
+                      ~block_id:sd.sd_thread_block_id
+                in
+                let payload =
+                  `Assoc
+                    [
+                      ("ok", `Bool true);
+                      ("status", `String "sent");
+                      ("block_id", `String bid);
+                      ("message_id", `String sd.sd_message_id);
+                      ("thread_id", `String sd.sd_thread_id);
+                      ("sent_at", `Float sd.sd_sent_at);
+                      ("from_addr", `String sd.sd_from_addr);
+                      ("to_addrs", `String sd.sd_to_addrs);
+                      ("cc_addrs", `String sd.sd_cc_addrs);
+                      ("subject", `String sd.sd_subject);
+                      ("body", `String sd.sd_body);
+                      ("thread_url", thread_url);
+                      ("gmail_connected", `Bool gmail_connected);
+                      ("gmail_email", `String gmail_email);
+                      ("send_as", send_as);
+                    ]
+                in
+                cb
+                  (tool_ok_structured ~tm ~content_json:payload
+                     ~structured_json:payload ())
+            | None ->
+                let payload =
+                  `Assoc
+                    [
+                      ("ok", `Bool true);
+                      ("status", `String "missing");
+                      ("block_id", `String bid);
+                      ("gmail_connected", `Bool gmail_connected);
+                      ("gmail_email", `String gmail_email);
+                      ("send_as", send_as);
+                    ]
+                in
+                cb
+                  (tool_ok_structured ~tm ~content_json:payload
+                     ~structured_json:payload ())))
+  | "app_save_email_draft" -> (
+      let bid = String.trim (get_str args "block_id" "") in
+      let token = get_str args "ui_token" "" in
+      if bid = "" then cb (tool_err "Missing block_id.")
+      else if
+        not
+          (verify_email_draft_ui_token ~secret:ctx.ui_secret ~block_id:bid
+             ~token)
+      then cb (tool_err "Invalid or missing UI token for saving email draft.")
+      else
+        match Doc.get_block doc bid with
+        | Some ({ mail = Some ({ kind = Doc.Mail_draft; _ } as dm); _ } as blk)
+          ->
+            let next_from =
+              match get_str_opt args "from" with
+              | Some s -> String.trim s
+              | None -> dm.from_addr
+            in
+            let next_to =
+              match get_str_opt args "to" with
+              | Some s -> String.trim s
+              | None -> dm.to_addrs
+            in
+            let next_cc =
+              match get_str_opt args "cc" with
+              | Some s -> String.trim s
+              | None -> dm.cc_addrs
+            in
+            let next_subject =
+              match get_str_opt args "subject" with
+              | Some s -> String.trim s
+              | None -> dm.subject
+            in
+            let next_body =
+              match get_str_opt args "body" with
+              | Some s -> s
+              | None -> blk.content
+            in
+            let next_dm =
+              {
+                dm with
+                from_addr = next_from;
+                to_addrs = next_to;
+                cc_addrs = next_cc;
+                subject = next_subject;
+              }
+            in
+            let t_mut0 = perf_now_ms () in
+            let next_doc, dirty =
+              Doc.track_mutations (fun () ->
+                  Ops.put_block doc
+                    {
+                      blk with
+                      content = next_body;
+                      mail = Some next_dm;
+                      updated_at = now;
+                    })
+            in
+            tm.mutation_ms <- tm.mutation_ms +. (perf_now_ms () -. t_mut0);
+            commit_tracked ~prev:doc ~next:next_doc ~dirty;
+            let payload =
+              `Assoc
+                [
+                  ("ok", `Bool true);
+                  ("status", `String "draft");
+                  ("block_id", `String bid);
+                  ("saved_at", `Float now);
+                  ("body", `String next_body);
+                  ("mail", Codec.json_of_mail_meta next_dm);
+                ]
+            in
+            cb
+              (tool_ok_structured ~tm ~content_json:payload
+                 ~structured_json:payload ())
+        | Some _ -> cb (tool_err ("Block is not an email draft: " ^ bid))
+        | None -> cb (tool_err ("Email draft block not found: " ^ bid)))
+  | "app_send_email_draft" -> (
+      let bid = String.trim (get_str args "block_id" "") in
+      let token = get_str args "ui_token" "" in
+      if bid = "" then cb (tool_err "Missing block_id.")
+      else if
+        not
+          (verify_email_draft_ui_token ~secret:ctx.ui_secret ~block_id:bid
+             ~token)
+      then cb (tool_err "Invalid or missing UI token for sending email draft.")
+      else if Hashtbl.mem ctx.sent_drafts bid then
+        cb (tool_err "This email draft has already been sent.")
+      else if Hashtbl.mem ctx.sending_drafts bid then
+        cb (tool_err "This email draft is already being sent.")
+      else
+        match Doc.get_block doc bid with
+        | Some ({ mail = Some ({ kind = Doc.Mail_draft; _ } as dm); _ } as blk)
+          ->
+            let from_addr =
+              match get_str_opt args "from" with
+              | Some s -> String.trim s
+              | None -> dm.from_addr
+            in
+            let to_addrs =
+              match get_str_opt args "to" with
+              | Some s -> String.trim s
+              | None -> dm.to_addrs
+            in
+            let cc_addrs =
+              match get_str_opt args "cc" with
+              | Some s -> String.trim s
+              | None -> dm.cc_addrs
+            in
+            let subject =
+              match get_str_opt args "subject" with
+              | Some s -> String.trim s
+              | None -> dm.subject
+            in
+            let body_txt =
+              match get_str_opt args "body" with
+              | Some s -> s
+              | None -> blk.content
+            in
+            if to_addrs = "" then
+              cb (tool_err "Recipient (To) is required before sending.")
+            else (
+              Hashtbl.replace ctx.sending_drafts bid ();
+              Mail.send_draft ctx.mail ~draft_block_id:bid ~from_addr ~to_addrs
+                ~cc_addrs ~subject ~body:body_txt ~thread_id:dm.thread_id
+                ~in_reply_to:dm.rfc_message_id ~references:dm.rfc_message_id
+                (function
+                | Error err ->
+                    Hashtbl.remove ctx.sending_drafts bid;
+                    cb (tool_err err)
+                | Ok res_json ->
+                    Hashtbl.remove ctx.sending_drafts bid;
+                    let sent_at = now_ms () in
+                    let message_id = get_str res_json "messageId" "" in
+                    let thread_id = get_str res_json "threadId" dm.thread_id in
+                    let thread_bid =
+                      if thread_id <> "" then
+                        Doc.mail_thread_block_id thread_id
+                      else ""
+                    in
+                    Hashtbl.replace ctx.sent_drafts bid
+                      {
+                        sd_message_id = message_id;
+                        sd_thread_id = thread_id;
+                        sd_sent_at = sent_at;
+                        sd_from_addr = from_addr;
+                        sd_to_addrs = to_addrs;
+                        sd_cc_addrs = cc_addrs;
+                        sd_subject = subject;
+                        sd_body = body_txt;
+                        sd_thread_block_id = thread_bid;
+                      };
+                    let live_doc = ctx.get_doc () in
+                    let thread_url =
+                      if thread_bid = "" then `Null
+                      else
+                        let tpid, _, _ =
+                          breadcrumb_of_block live_doc thread_bid
+                        in
+                        make_block_url public_origin ~page_id:tpid
+                          ~block_id:thread_bid
+                    in
+                    let payload =
+                      `Assoc
+                        [
+                          ("ok", `Bool true);
+                          ("status", `String "sent");
+                          ("block_id", `String bid);
+                          ("message_id", `String message_id);
+                          ("thread_id", `String thread_id);
+                          ("sent_at", `Float sent_at);
+                          ("thread_url", thread_url);
+                        ]
+                    in
+                    cb
+                      (tool_ok_structured ~tm ~content_json:payload
+                         ~structured_json:payload ())))
+        | Some _ -> cb (tool_err ("Block is not an email draft: " ^ bid))
+        | None -> cb (tool_err ("Email draft block not found: " ^ bid)))
+  | "app_discard_email_draft" -> (
+      let bid = String.trim (get_str args "block_id" "") in
+      let token = get_str args "ui_token" "" in
+      if bid = "" then cb (tool_err "Missing block_id.")
+      else if
+        not
+          (verify_email_draft_ui_token ~secret:ctx.ui_secret ~block_id:bid
+             ~token)
+      then
+        cb (tool_err "Invalid or missing UI token for discarding email draft.")
+      else
+        match Doc.get_block doc bid with
+        | Some { mail = Some { kind = Doc.Mail_draft; _ }; _ } ->
+            let t_mut0 = perf_now_ms () in
+            let next_doc, dirty =
+              Doc.track_mutations (fun () -> fst (Ops.delete_block doc bid ~now))
+            in
+            tm.mutation_ms <- tm.mutation_ms +. (perf_now_ms () -. t_mut0);
+            commit_tracked ~prev:doc ~next:next_doc ~dirty;
+            let payload =
+              `Assoc
+                [
+                  ("ok", `Bool true);
+                  ("status", `String "discarded");
+                  ("block_id", `String bid);
+                ]
+            in
+            cb
+              (tool_ok_structured ~tm ~content_json:payload
+                 ~structured_json:payload ())
+        | Some _ -> cb (tool_err ("Block is not an email draft: " ^ bid))
+        | None -> cb (tool_err ("Email draft block not found: " ^ bid)))
   | other -> cb (tool_err ("Unknown tool: " ^ other))
 
 (* ---------- Revert an agent edit (used by UI /api/agent-edits/revert) ---------- *)
@@ -3995,8 +4520,10 @@ let handle_rpc_message ?(tm = make_timing ()) ?public_origin
       | "initialize" ->
           let client_ver = get_str params "protocolVersion" protocol_version in
           let negotiated =
-            if client_ver = "2024-11-05" || client_ver = "2025-03-26" then
-              client_ver
+            if
+              client_ver = "2024-11-05" || client_ver = "2025-03-26"
+              || client_ver = "2025-06-18" || client_ver = "2025-11-25"
+            then client_ver
             else protocol_version
           in
           cb
@@ -4053,6 +4580,17 @@ let handle_rpc_message ?(tm = make_timing ()) ?public_origin
                                 );
                                 ("mimeType", `String "text/markdown");
                               ];
+                            `Assoc
+                              [
+                                ("uri", `String email_draft_app_uri);
+                                ("name", `String "Email Draft Composer");
+                                ( "description",
+                                  `String
+                                    "Interactive inline email draft editor with wired Save, Discard, and Send actions."
+                                );
+                                ("mimeType", `String email_draft_app_mime);
+                                ("_meta", email_draft_app_resource_meta);
+                              ];
                           ] );
                     ])))
       | "resources/read" -> (
@@ -4078,6 +4616,32 @@ let handle_rpc_message ?(tm = make_timing ()) ?public_origin
                                 ];
                             ] );
                       ])))
+          else if uri = email_draft_app_uri then
+            match ctx.read_email_draft_app_html () with
+            | Some html when String.trim html <> "" ->
+                cb
+                  (Some
+                     (rpc_result id
+                        (`Assoc
+                          [
+                            ( "contents",
+                              `List
+                                [
+                                  `Assoc
+                                    [
+                                      ("uri", `String email_draft_app_uri);
+                                      ("mimeType", `String email_draft_app_mime);
+                                      ("text", `String html);
+                                      ("_meta", email_draft_app_resource_meta);
+                                    ];
+                                ] );
+                          ])))
+            | _ ->
+                cb
+                  (Some
+                     (rpc_error id (-32603)
+                        "Email draft MCP App bundle (mcp_email_draft.html) not found. Run `make vendor`."
+                     ))
           else cb (Some (rpc_error id (-32602) ("Unknown resource URI: " ^ uri))))
       | "prompts/list" ->
           cb (Some (rpc_result id (`Assoc [ ("prompts", `List []) ])))

@@ -26,6 +26,7 @@ models/
 agent-edits.json
 mcp-oauth.json
 mcp-idempotency.json
+mcp-ui-secret
 gmail-oauth.json
 mail-cache/
 # Raw Roam exports (large, not tracked in backup repo)
@@ -279,6 +280,7 @@ let main () =
         "agent-edits.json";
         "mcp-oauth.json";
         "mcp-idempotency.json";
+        "mcp-ui-secret";
         "gmail-oauth.json";
         "mail-cache/";
       ];
@@ -602,6 +604,49 @@ let main () =
     let mcp_idempotency =
       Mcp_idempotency.create ~data_dir ~workspace_id:doc_url
     in
+    let ui_secret =
+      let secret_path = path_join [ data_dir; "mcp-ui-secret" ] in
+      match read_file_utf8 secret_path with
+      | Some s when String.length (String.trim s) >= 32 -> String.trim s
+      | _ ->
+          let buf =
+            Js.Unsafe.meth_call (crypto_mod ()) "randomBytes"
+              [| Js.Unsafe.inject 32 |]
+          in
+          let fresh =
+            Js.to_string
+              (Js.Unsafe.meth_call buf "toString"
+                 [| Js.Unsafe.inject (Js.string "hex") |])
+          in
+          write_file_atomic_utf8 secret_path (fresh ^ "\n");
+          (try
+             ignore
+               (Js.Unsafe.meth_call (fs_mod ()) "chmodSync"
+                  [|
+                    Js.Unsafe.inject (Js.string secret_path);
+                    Js.Unsafe.inject 0o600;
+                  |])
+           with _ -> ());
+          fresh
+    in
+    let read_email_draft_app_html () =
+      let env_path = String.trim (env_default "COCYRUS_EMAIL_DRAFT_APP_HTML" "") in
+      let daemon_dir =
+        let deps = Js.Unsafe.get Js.Unsafe.global (Js.string "CycommonNodeDeps") in
+        let d = Js.Unsafe.get deps (Js.string "daemonDir") in
+        if Js.Optdef.test d then Js.to_string (Js.Unsafe.coerce d) else ""
+      in
+      let candidates =
+        (if env_path <> "" then [ env_path ] else [])
+        @ (if daemon_dir <> "" then
+             [ path_join [ daemon_dir; "mcp_email_draft.html" ] ]
+           else [])
+        @ [ path_join [ repo_root (); "sync"; "mcp_email_draft.html" ] ]
+      in
+      List.find_map
+        (fun p -> if exists_sync p then read_file_utf8 p else None)
+        candidates
+    in
     let mcp_ctx : Mcp.ctx =
       {
         get_doc = get_live_doc;
@@ -609,6 +654,11 @@ let main () =
         search_index;
         agent_log;
         idempotency = mcp_idempotency;
+        mail;
+        ui_secret;
+        read_email_draft_app_html;
+        sent_drafts = Hashtbl.create 32;
+        sending_drafts = Hashtbl.create 8;
       }
     in
 

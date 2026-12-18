@@ -87,6 +87,7 @@ globalThis.CocyrusGemini = GeminiClient;
 globalThis.CocyrusGmail = { createGmailClient };
 globalThis.CycommonNodeDeps = {
   repoRoot,
+  daemonDir: here,
   NodeFSStorageAdapter: AtomicNodeFSStorageAdapter,
   NodeWSServerAdapter,
   WebSocketServer,

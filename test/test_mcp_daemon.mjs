@@ -122,6 +122,7 @@ function makeClient(baseUrl, authToken) {
       isError: Boolean(out?.isError),
       text,
       json,
+      structuredContent: out?.structuredContent ?? null,
       traceId: res.traceId,
       serverTiming: res.serverTiming,
     };
@@ -302,7 +303,7 @@ async function testReadsOverviewRevisionsAndLinks() {
     "X-Forwarded-Host": "purkinje.eecs.umich.edu",
   };
   const daemon = startDaemon({ dataDir: tmpDir, port, authToken: tok });
-  const { tool } = makeClient(baseUrl, tok);
+  const { rpc, tool } = makeClient(baseUrl, tok);
 
   try {
     await waitDaemonReady(baseUrl);
@@ -532,7 +533,7 @@ async function testMarkdownImportExport() {
   const tok = "pr14-token";
   const baseUrl = `http://127.0.0.1:${port}`;
   const daemon = startDaemon({ dataDir: tmpDir, port, authToken: tok });
-  const { tool } = makeClient(baseUrl, tok);
+  const { rpc, tool } = makeClient(baseUrl, tok);
 
   try {
     await waitDaemonReady(baseUrl);
@@ -630,7 +631,7 @@ async function testAtomicEditsIdempotencyAndRelated() {
   const tok = "pr15-token";
   const baseUrl = `http://127.0.0.1:${port}`;
   let daemon = startDaemon({ dataDir: tmpDir, port, authToken: tok });
-  const { tool } = makeClient(baseUrl, tok);
+  const { rpc, tool } = makeClient(baseUrl, tok);
 
   async function postRevert(id, force = false) {
     const r = await fetch(`${baseUrl}/api/agent-edits/revert`, {
@@ -1204,7 +1205,7 @@ async function testGmailIntegration() {
   const tok = "gmail-token";
   const baseUrl = `http://127.0.0.1:${port}`;
   const daemon = startDaemon({ dataDir: tmpDir, port, authToken: tok });
-  const { tool } = makeClient(baseUrl, tok);
+  const { rpc, tool } = makeClient(baseUrl, tok);
   const authHdrs = {
     "Content-Type": "application/json",
     Authorization: `Bearer ${tok}`,
@@ -1328,8 +1329,163 @@ async function testGmailIntegration() {
     });
     assert(rev.status === 200, "revert of create_email_draft succeeded");
 
+    // 3. MCP App email draft resource, visibility metadata, UI token gating, Save/Send/Discard
+    const initModern = await rpc("initialize", { protocolVersion: "2025-06-18" });
+    assert(
+      initModern.body.result?.protocolVersion === "2025-06-18",
+      `expected 2025-06-18 protocol negotiation: ${JSON.stringify(initModern.body)}`
+    );
+
+    const toolsResp = await rpc("tools/list", {});
+    const toolsList = toolsResp.body.result?.tools || [];
+    const createToolDef = toolsList.find((t) => t.name === "create_email_draft");
+    assert(
+      createToolDef?._meta?.ui?.resourceUri === "ui://cocyrus/email-draft.html",
+      `create_email_draft missing _meta.ui.resourceUri: ${JSON.stringify(createToolDef?._meta)}`
+    );
+    for (const appToolName of [
+      "app_get_email_draft",
+      "app_save_email_draft",
+      "app_send_email_draft",
+      "app_discard_email_draft",
+    ]) {
+      const def = toolsList.find((t) => t.name === appToolName);
+      assert(
+        Array.isArray(def?._meta?.ui?.visibility) &&
+          def._meta.ui.visibility.length === 1 &&
+          def._meta.ui.visibility[0] === "app",
+        `${appToolName} must declare _meta.ui.visibility=["app"]: ${JSON.stringify(def?._meta)}`
+      );
+    }
+
+    const resListResp = await rpc("resources/list", {});
+    const resList = resListResp.body.result?.resources || [];
+    const uiResMeta = resList.find((r) => r.uri === "ui://cocyrus/email-draft.html");
+    assert(
+      uiResMeta &&
+        uiResMeta.mimeType === "text/html;profile=mcp-app" &&
+        uiResMeta._meta?.["com.google.antigravity/ui"]?.scrollable === false,
+      `resources/list missing email draft MCP App resource: ${JSON.stringify(uiResMeta)}`
+    );
+
+    const uiResRead = await rpc("resources/read", {
+      uri: "ui://cocyrus/email-draft.html",
+    });
+    const uiContent = uiResRead.body.result?.contents?.[0];
+    assert(
+      uiContent &&
+        uiContent.mimeType === "text/html;profile=mcp-app" &&
+        typeof uiContent.text === "string" &&
+        uiContent.text.includes("<!doctype html>") &&
+        uiContent.text.includes("app_save_email_draft") &&
+        uiContent.text.includes("app_send_email_draft"),
+      `resources/read email draft HTML invalid: len=${uiContent?.text?.length}`
+    );
+
+    // Create a second draft and exercise structuredContent + app-only tools
+    const draft2 = await tool("create_email_draft", {
+      to: "carol@umich.edu",
+      subject: "Quick check-in",
+      body: "Hi Carol,\n\nAre we still on for Thursday?\n\nCheers,\nCyrus",
+    });
+    assert(!draft2.isError && draft2.json.ok, `draft2 failed: ${draft2.text}`);
+    assert(
+      !("ui_token" in draft2.json),
+      "content text JSON must NOT leak ui_token to non-UI model clients"
+    );
+    const sc = draft2.structuredContent;
+    assert(
+      sc &&
+        sc.status === "draft" &&
+        sc.body.includes("Thursday") &&
+        typeof sc.ui_token === "string" &&
+        sc.ui_token.length === 64,
+      `structuredContent missing expected draft fields/ui_token: ${JSON.stringify(sc)}`
+    );
+
+    // Live read via app_get_email_draft
+    const live1 = await tool("app_get_email_draft", { block_id: sc.block_id });
+    assert(
+      !live1.isError &&
+        live1.structuredContent?.status === "draft" &&
+        live1.structuredContent?.body.includes("Thursday"),
+      `app_get_email_draft failed: ${live1.text}`
+    );
+
+    // Reject bad ui_token on save/send/discard
+    const badSave = await tool("app_save_email_draft", {
+      block_id: sc.block_id,
+      ui_token: "deadbeef",
+      body: "tampered",
+    });
+    assert(badSave.isError, "app_save_email_draft must reject invalid ui_token");
+    const badSend = await tool("app_send_email_draft", {
+      block_id: sc.block_id,
+      ui_token: "deadbeef",
+    });
+    assert(badSend.isError, "app_send_email_draft must reject invalid ui_token");
+    const badDiscard = await tool("app_discard_email_draft", {
+      block_id: sc.block_id,
+      ui_token: "deadbeef",
+    });
+    assert(badDiscard.isError, "app_discard_email_draft must reject invalid ui_token");
+
+    // Valid save updates live draft block (body + headers)
+    const saved = await tool("app_save_email_draft", {
+      block_id: sc.block_id,
+      ui_token: sc.ui_token,
+      to: "carol@umich.edu, dave@umich.edu",
+      cc: "erin@umich.edu",
+      subject: "Quick check-in (updated)",
+      body: "Hi Carol and Dave,\n\nLet's meet Friday instead.\n\nCheers,\nCyrus",
+    });
+    assert(
+      !saved.isError && saved.structuredContent?.ok === true,
+      `app_save_email_draft failed: ${saved.text}`
+    );
+
+    const live2 = await tool("app_get_email_draft", { block_id: sc.block_id });
+    assert(
+      !live2.isError &&
+        live2.structuredContent?.mail?.to_addrs === "carol@umich.edu, dave@umich.edu" &&
+        live2.structuredContent?.mail?.cc_addrs === "erin@umich.edu" &&
+        live2.structuredContent?.mail?.subject === "Quick check-in (updated)" &&
+        live2.structuredContent?.body.includes("Friday instead"),
+      `app_get_email_draft did not reflect saved edits: ${live2.text}`
+    );
+
+    // Valid send when Gmail is disconnected fails cleanly and preserves the draft
+    const sendDisconnected = await tool("app_send_email_draft", {
+      block_id: sc.block_id,
+      ui_token: sc.ui_token,
+    });
+    assert(
+      sendDisconnected.isError && sendDisconnected.text.includes("Gmail is not connected"),
+      `expected Gmail not connected error: ${sendDisconnected.text}`
+    );
+    const stillThere = await tool("app_get_email_draft", { block_id: sc.block_id });
+    assert(
+      !stillThere.isError && stillThere.structuredContent?.status === "draft",
+      "failed send must preserve the draft block"
+    );
+
+    // Valid discard removes the draft cleanly
+    const disc = await tool("app_discard_email_draft", {
+      block_id: sc.block_id,
+      ui_token: sc.ui_token,
+    });
+    assert(
+      !disc.isError && disc.structuredContent?.status === "discarded",
+      `app_discard_email_draft failed: ${disc.text}`
+    );
+    const afterDisc = await tool("app_get_email_draft", { block_id: sc.block_id });
+    assert(
+      !afterDisc.isError && afterDisc.structuredContent?.status === "missing",
+      `expected status=missing after discard: ${afterDisc.text}`
+    );
+
     console.log(
-      "[PASS] Gmail integration: HTML/quote/RFC2822 helpers, OAuth config/start (0600), MCP create_email_draft & Inbox mail metadata"
+      "[PASS] Gmail integration + MCP App email draft composer (resource, visibility, ui_token, save/send/discard)"
     );
   } finally {
     await daemon.stop();

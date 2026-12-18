@@ -5,5 +5,6 @@ web/automerge.wasm
 web/.dev-snapshot.json
 sync/node_modules/
 sync/daemon.bc.js
+sync/mcp_email_draft.html
 .DS_Store
 *.swp

@@ -67,7 +67,7 @@ deploy-local: release test
 	if [ ! -d "$(COCYRUS_DAEMON_DIR)/node_modules" ] || ! cmp -s sync/package-lock.json "$(COCYRUS_DAEMON_DIR)/package-lock.json"; then \
 	  NEED_NPM=1; \
 	fi; \
-	cp sync/run_daemon.mjs sync/search_engine.mjs sync/embed_worker.mjs sync/gemini_client.mjs sync/gmail_client.mjs sync/daemon.bc.js sync/package.json sync/package-lock.json "$(COCYRUS_DAEMON_DIR)/"; \
+	cp sync/run_daemon.mjs sync/search_engine.mjs sync/embed_worker.mjs sync/gemini_client.mjs sync/gmail_client.mjs sync/daemon.bc.js sync/mcp_email_draft.html sync/package.json sync/package-lock.json "$(COCYRUS_DAEMON_DIR)/"; \
 	if [ "$$NEED_NPM" = "1" ]; then \
 	  echo "Installing daemon runtime dependencies in $(COCYRUS_DAEMON_DIR)..."; \
 	  (cd "$(COCYRUS_DAEMON_DIR)" && npm ci --omit=dev --silent); \
@@ -102,7 +102,7 @@ deploy-remote: release test
 	  web/manifest.webmanifest web/sw.js web/icon.svg web/icon-192.png web/icon-512.png \
 	  "$(REMOTE):~/.cocyrus/app/"
 	@rsync -az -e "ssh $(SSH_OPTS)" \
-	  sync/run_daemon.mjs sync/search_engine.mjs sync/embed_worker.mjs sync/gemini_client.mjs sync/gmail_client.mjs sync/daemon.bc.js sync/package.json sync/package-lock.json \
+	  sync/run_daemon.mjs sync/search_engine.mjs sync/embed_worker.mjs sync/gemini_client.mjs sync/gmail_client.mjs sync/daemon.bc.js sync/mcp_email_draft.html sync/package.json sync/package-lock.json \
 	  "$(REMOTE):~/.cocyrus/daemon/"
 	@ssh $(SSH_OPTS) "$(REMOTE)" 'cd ~/.cocyrus/daemon && if [ ! -d node_modules ] || [ package-lock.json -nt node_modules ]; then npm ci --omit=dev --silent && touch node_modules; fi && if systemctl --user is-active --quiet cocyrus.service 2>/dev/null; then systemctl --user restart cocyrus.service && echo "Restarted cocyrus.service on $(REMOTE)"; fi'
 	@echo "Deployed full cocyrus bundle to $(REMOTE):~/.cocyrus"
@@ -149,4 +149,4 @@ import-roam:
 
 clean:
 	$(DUNE) clean
-	rm -f web/cocyrus.js web/automerge_vendor.js web/automerge.wasm sync/daemon.bc.js
+	rm -f web/cocyrus.js web/automerge_vendor.js web/automerge.wasm sync/daemon.bc.js sync/mcp_email_draft.html
