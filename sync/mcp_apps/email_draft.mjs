@@ -22,6 +22,7 @@ const state = {
   gmailEmail: "",
   sendAs: [],
   threadContext: null,
+  mailThreadId: "",
   // Editable fields
   from: "",
   to: "",
@@ -29,6 +30,7 @@ const state = {
   subject: "",
   body: "",
   showCc: false,
+  fieldsExpanded: null, // null => auto (collapsed for replies, expanded for new emails)
   // Last saved snapshot (to detect dirty state)
   saved: { from: "", to: "", cc: "", subject: "", body: "" },
   saving: false,
@@ -113,6 +115,33 @@ function escapeHtml(s) {
     .replace(/"/g, "&quot;");
 }
 
+function isReplyDraft() {
+  return Boolean(
+    (state.threadContext && state.threadContext.thread_id) || state.mailThreadId
+  );
+}
+
+function isFieldsExpanded() {
+  if (state.fieldsExpanded !== null) return state.fieldsExpanded;
+  return !isReplyDraft();
+}
+
+function shortRecipientLabel(raw) {
+  const parts = String(raw || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return "(no recipient)";
+  const first = parts[0];
+  let name = first;
+  const lt = first.indexOf("<");
+  if (lt > 0) {
+    const pre = first.slice(0, lt).trim().replace(/^"|"$/g, "");
+    if (pre) name = pre;
+  }
+  return parts.length > 1 ? `${name} +${parts.length - 1}` : name;
+}
+
 function normalizeAliases() {
   const seen = new Set();
   const list = [];
@@ -160,6 +189,9 @@ function applyPayload(data, { fromLive = false } = {}) {
     if (data.thread_context.thread_url) {
       state.threadUrl = data.thread_context.thread_url;
     }
+  }
+  if (data.mail && typeof data.mail.thread_id === "string" && data.mail.thread_id) {
+    state.mailThreadId = data.mail.thread_id;
   }
   if (typeof data.thread_url === "string" && data.thread_url) {
     state.threadUrl = data.thread_url;
@@ -326,6 +358,7 @@ async function saveDraft({ explicit = true } = {}) {
 function beginSendCountdown() {
   if (state.phase !== "draft" || !state.gmailConnected) return;
   if (!state.to.trim()) {
+    state.fieldsExpanded = true;
     state.error = "Please enter a recipient in the To field before sending.";
     render();
     const toEl = root.querySelector("#ed-to");
@@ -519,7 +552,8 @@ function render() {
     return;
   }
 
-  const isReply = Boolean(state.threadContext && state.threadContext.thread_id);
+  const isReply = isReplyDraft();
+  const expanded = isFieldsExpanded();
   const readOnly = state.phase !== "draft";
   const aliases = normalizeAliases();
   const showFromRow = aliases.length > 1 || Boolean(state.from);
@@ -611,29 +645,17 @@ function render() {
       </div>`;
   }
 
-  root.innerHTML = `
-    <div class="ed-shell">
-      <div class="ed-card">
-        <div class="ed-header">
-          <div class="ed-header-left">
-            ${isReply ? ICON_REPLY : ICON_MAIL}
-            <span class="ed-title">${isReply ? "Reply draft" : "Email draft"}</span>
-            <span class="${badgeClass}">${escapeHtml(badgeText)}</span>
-          </div>
-          <div class="ed-header-right">
-            ${
-              openUrl && state.hostCaps?.openLinks
-                ? `<button type="button" class="ed-link-btn" id="ed-open-btn">${escapeHtml(openLabel)} ${ICON_EXTERNAL}</button>`
-                : ""
-            }
-          </div>
-        </div>
-        ${
-          isReply && state.threadContext?.from
-            ? `<div class="ed-reply-context">Replying to ${escapeHtml(state.threadContext.from)}${state.threadContext.message_count > 1 ? ` · ${state.threadContext.message_count} messages` : ""}</div>`
-            : ""
-        }
-        <div class="ed-fields">
+  const ccCount = state.cc
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean).length;
+  const summaryTo = shortRecipientLabel(state.to);
+  const summaryParts = [];
+  if (ccCount > 0) summaryParts.push(`Cc ${shortRecipientLabel(state.cc)}`);
+  if (state.subject.trim()) summaryParts.push(state.subject.trim());
+
+  const envelopeHtml = expanded
+    ? `<div class="ed-fields">
           ${
             showFromRow
               ? `<div class="ed-row">
@@ -663,7 +685,45 @@ function render() {
             <label class="ed-label" for="ed-subject">Subject</label>
             <input id="ed-subject" class="ed-input ed-subject-input" type="text" value="${escapeHtml(state.subject)}" placeholder="(No subject)" ${readOnly ? "disabled" : ""} />
           </div>
+        </div>`
+    : `<button type="button" class="ed-envelope-summary" id="ed-toggle-fields" title="Click to edit From, To, Cc, and Subject">
+        <span class="ed-envelope-summary-main">
+          <span class="ed-envelope-to">${escapeHtml(summaryTo)}</span>
+          ${
+            summaryParts.length > 0
+              ? `<span class="ed-envelope-sep">·</span><span class="ed-envelope-meta">${escapeHtml(summaryParts.join(" · "))}</span>`
+              : ""
+          }
+        </span>
+        <span class="ed-envelope-summary-right">
+          ${state.from ? `<span>${escapeHtml(state.from)}</span>` : ""}
+          <span class="ed-chev">▾</span>
+        </span>
+      </button>`;
+
+  root.innerHTML = `
+    <div class="ed-shell">
+      <div class="ed-card">
+        <div class="ed-header">
+          <div class="ed-header-left">
+            ${isReply ? ICON_REPLY : ICON_MAIL}
+            <span class="ed-title">${isReply ? "Reply draft" : "Email draft"}</span>
+            <span class="${badgeClass}">${escapeHtml(badgeText)}</span>
+          </div>
+          <div class="ed-header-right">
+            ${
+              expanded
+                ? `<button type="button" class="ed-link-btn" id="ed-toggle-fields" title="Collapse From, To, and Subject">Headers <span class="ed-chev">▴</span></button>`
+                : ""
+            }
+            ${
+              openUrl && state.hostCaps?.openLinks
+                ? `<button type="button" class="ed-link-btn" id="ed-open-btn">${escapeHtml(openLabel)} ${ICON_EXTERNAL}</button>`
+                : ""
+            }
+          </div>
         </div>
+        ${envelopeHtml}
         <div class="ed-body-wrap">
           <textarea id="ed-body" class="ed-textarea" placeholder="Write your message…" ${readOnly ? "disabled" : ""}>${escapeHtml(state.body)}</textarea>
         </div>
@@ -678,6 +738,14 @@ function render() {
 }
 
 function bindEvents() {
+  const toggleFieldsBtn = root.querySelector("#ed-toggle-fields");
+  if (toggleFieldsBtn) {
+    toggleFieldsBtn.addEventListener("click", () => {
+      state.fieldsExpanded = !isFieldsExpanded();
+      render();
+    });
+  }
+
   const fromEl = root.querySelector("#ed-from");
   if (fromEl) {
     fromEl.addEventListener("change", (e) => {
@@ -831,6 +899,9 @@ document.addEventListener("keydown", (e) => {
 // Register MCP App handlers BEFORE connect()
 app.ontoolinput = ({ arguments: args }) => {
   if (args && typeof args === "object" && state.phase === "loading") {
+    if (typeof args.thread_block_id === "string" && args.thread_block_id.trim()) {
+      state.mailThreadId = args.thread_block_id.trim();
+    }
     if (typeof args.to === "string") state.to = args.to;
     if (typeof args.cc === "string") {
       state.cc = args.cc;
