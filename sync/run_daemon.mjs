@@ -19,6 +19,34 @@ import { createGmailClient } from "./gmail_client.mjs";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..");
 
+// Load optional ~/.cocyrus/daemon.env (0600) so macOS launchd and manual starts
+// receive COCYRUS_AUTH_TOKEN / GEMINI_API_KEY just like Linux systemd EnvironmentFile.
+try {
+  const envFile =
+    process.env.COCYRUS_ENV_FILE ||
+    path.join(os.homedir(), ".cocyrus", "daemon.env");
+  if (fs.existsSync(envFile)) {
+    const lines = fs.readFileSync(envFile, "utf8").split(/\r?\n/);
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      const eq = line.indexOf("=");
+      if (eq <= 0) continue;
+      const k = line.slice(0, eq).trim();
+      let v = line.slice(eq + 1).trim();
+      if (
+        (v.startsWith('"') && v.endsWith('"')) ||
+        (v.startsWith("'") && v.endsWith("'"))
+      ) {
+        v = v.slice(1, -1);
+      }
+      if (k && !(k in process.env)) {
+        process.env[k] = v;
+      }
+    }
+  }
+} catch {}
+
 // Wrap NodeFSStorageAdapter with atomic temp-file+rename writes (preventing
 // concurrent O_TRUNC races and partial-write corruption) and pending-op
 // tracking so graceful shutdown drains in-flight throttled saves/compactions
