@@ -507,6 +507,52 @@ let boot () =
       append loading_slot card)
   in
 
+  let restoring_from_history = ref false in
+  let initial_deep_link_done = ref false in
+  let last_pushed_url = ref "" in
+  let pending_smart_add_reveal : (Doc.page_id * Doc.block_id) option ref =
+    ref None
+  in
+  let encode_uri_comp (s : string) : string =
+    let fn = Js.Unsafe.get Js.Unsafe.global (Js.string "encodeURIComponent") in
+    Js.to_string (Js.Unsafe.fun_call fn [| Js.Unsafe.inject (Js.string s) |])
+  in
+  let url_of_main_view (v : State.main_view) : string =
+    let pathname = Js.to_string win##.location##.pathname in
+    match v with
+    | State.Page_view { page_id; zoom_block_id = None } ->
+        pathname ^ "?page=" ^ encode_uri_comp page_id
+    | State.Page_view { page_id; zoom_block_id = Some zid } ->
+        pathname ^ "?page=" ^ encode_uri_comp page_id ^ "&zoom="
+        ^ encode_uri_comp zid
+    | State.All_pages_view -> pathname ^ "?view=pages"
+    | State.Templates_view { selected_template_id = Some tid } ->
+        pathname ^ "?view=templates&page=" ^ encode_uri_comp tid
+    | State.Templates_view { selected_template_id = None } ->
+        pathname ^ "?view=templates"
+  in
+  let sync_browser_history ?(replace = false) () =
+    if (not !restoring_from_history) && !initial_deep_link_done && not st.is_loading
+    then
+      try
+        let next_url = url_of_main_view st.main_view in
+        if next_url <> !last_pushed_url then (
+          let hist = win##.history in
+          let method_name =
+            if replace || !last_pushed_url = "" then "replaceState"
+            else "pushState"
+          in
+          ignore
+            (Js.Unsafe.meth_call hist method_name
+               [|
+                 Js.Unsafe.inject Js.null;
+                 Js.Unsafe.inject (Js.string "");
+                 Js.Unsafe.inject (Js.string next_url);
+               |]);
+          last_pushed_url := next_url)
+      with _ -> ()
+  in
+
   let rec render_floating () =
     clear_children floating_slot;
     append floating_slot (Outliner_view.render_floating_popups st dispatch)
@@ -549,6 +595,7 @@ let boot () =
     append left_slot (Sidebar_view.render_left_rail st dispatch)
 
   and render_main_slot () =
+    sync_browser_history ();
     let main_scroll = get_scroll_top "main-pane-scroll" in
     clear_children main_slot;
     append main_slot (Main_pane_view.render st dispatch);
@@ -1143,8 +1190,24 @@ let boot () =
         let cur_mode =
           match st.focused with Some f -> f.mode | None -> State.Wysiwyg
         in
+        (* In WYSIWYG mode, hidden metadata pills like #today remain in raw content
+           even when the user empties the visible text. Treat a visibly empty leaf
+           item as empty so Backspace cleanly deletes it instead of appending #today
+           onto the previous block! *)
+        let doc_for_bs =
+          if cur_mode = State.Wysiwyg then
+            match Doc.get_block st.doc block_id with
+            | Some blk when blk.children = [] && blk.content <> "" ->
+                let parts = Syntax.decompose_wysiwyg blk.content in
+                if String.trim parts.body = "" then
+                  Ops.put_block st.doc { blk with content = ""; updated_at = now }
+                else st.doc
+            | _ -> st.doc
+          else st.doc
+        in
         let doc, focus =
-          Ops.backspace_at_start ~now st.doc ~page_id ~zoom_block_id:zoom ~block_id
+          Ops.backspace_at_start ~now doc_for_bs ~page_id ~zoom_block_id:zoom
+            ~block_id
         in
         st.doc <- doc;
         st.slash_menu <- None;
@@ -1731,7 +1794,9 @@ let boot () =
         in
         st.doc <- d2;
         save_and_render ();
-        if was_collapsed_unread then render_left_slot ()
+        if was_collapsed_unread then (
+          render_left_slot ();
+          render_topbar ())
     | State.Toggle_archive block_id ->
         let was_archived, recur_opt =
           match Doc.get_block st.doc block_id with
@@ -2481,7 +2546,15 @@ let boot () =
           Pomo_bar.update_live_tick_dom st)
         else (
           render_all ();
-          if was_loading then apply_url_deep_link ();
+          if was_loading then (
+            apply_url_deep_link ();
+            initial_deep_link_done := true;
+            sync_browser_history ~replace:true ());
+          (match !pending_smart_add_reveal with
+          | Some (pid, bid) when Option.is_some (Doc.get_block st.doc bid) ->
+              pending_smart_add_reveal := None;
+              reveal_smart_add_block ~page_id:pid ~block_id:bid
+          | _ -> ());
           if not pomo_only_change then
             Storage.fetch_agent_edits (function
               | Some res -> dispatch (State.Agent_edits_loaded res)
@@ -2539,7 +2612,9 @@ let boot () =
                 st.right_active_tab <- todos_id;
                 st.is_loading <- false;
                 render_all ();
-                apply_url_deep_link ()
+                apply_url_deep_link ();
+                initial_deep_link_done := true;
+                sync_browser_history ~replace:true ()
               in
               Storage.load_dev_snapshot_if_needed (function
                 | Some snap -> finish_dev_boot snap
@@ -2847,7 +2922,29 @@ let boot () =
               else added.sac_page_title
             in
             show_toast ("Added under " ^ where);
-            dispatch State.Refresh_agent_edits
+            dispatch State.Refresh_agent_edits;
+            if added.sac_block_id <> "" && added.sac_page_id <> "" then (
+              if Option.is_some (Doc.get_block st.doc added.sac_block_id) then
+                reveal_smart_add_block ~page_id:added.sac_page_id
+                  ~block_id:added.sac_block_id
+              else (
+                pending_smart_add_reveal :=
+                  Some (added.sac_page_id, added.sac_block_id);
+                (* If not already viewing target page in right or main pane, navigate now *)
+                let in_right =
+                  st.right_open && st.right_active_tab = added.sac_page_id
+                in
+                let in_main =
+                  match st.main_view with
+                  | State.Page_view { page_id; zoom_block_id = None } ->
+                      page_id = added.sac_page_id
+                  | _ -> false
+                in
+                if (not in_right) && not in_main then (
+                  st.main_view <-
+                    State.Page_view
+                      { page_id = added.sac_page_id; zoom_block_id = None };
+                  render_all ())))
         | Error err ->
             st.smart_add <-
               { st.smart_add with committing = false; error = Some err };
@@ -3328,7 +3425,8 @@ let boot () =
         | Some { mail = Some ({ kind = Doc.Mail_thread; unread; _ }); _ } ->
             st.doc <- Ops.set_mail_unread ~now st.doc block_id (not unread);
             save_and_render ();
-            render_left_slot ()
+            render_left_slot ();
+            render_topbar ()
         | _ -> ())
     | State.Open_mail_html { message_id; subject; from_addr } ->
         st.mail_html_modal <- Some (message_id, subject, from_addr);
@@ -3337,81 +3435,124 @@ let boot () =
         st.mail_html_modal <- None;
         render_modals ()
 
+  and reveal_smart_add_block ~(page_id : Doc.page_id) ~(block_id : Doc.block_id) =
+    let doc2, expanded = Ops.expand_ancestors st.doc block_id in
+    if expanded then (
+      st.doc <- doc2;
+      Storage.save_doc st.doc);
+    let in_right = st.right_open && st.right_active_tab = page_id in
+    let target_pane =
+      if in_right then State.Right_pane
+      else (
+        st.main_view <- State.Page_view { page_id; zoom_block_id = None };
+        State.Main_pane)
+    in
+    render_all ();
+    ignore
+      (win##requestAnimationFrame
+         (Js.wrap_callback (fun _ ->
+              ignore
+                (win##requestAnimationFrame
+                   (Js.wrap_callback (fun _ ->
+                        Outliner_view.scroll_to_heading_in_pane ~pane:target_pane
+                          ~block_id))))))
+
   and apply_url_deep_link () =
-    try
-      let loc = win##.location in
-      let search = Js.to_string loc##.search in
-      let hash = Js.to_string loc##.hash in
-      let qs_raw =
-        if String.length search > 1 then search
-        else if String.length hash > 1 && hash.[0] = '#' then
-          let h = String.sub hash 1 (String.length hash - 1) in
-          if String.length h > 0 && h.[0] = '?' then h else "?" ^ h
-        else ""
-      in
-      if qs_raw <> "" then (
-        let ctor = Js.Unsafe.get Js.Unsafe.global (Js.string "URLSearchParams") in
-        let params =
-          Js.Unsafe.new_obj ctor [| Js.Unsafe.inject (Js.string qs_raw) |]
-        in
-        let get_param k =
-          let v : Js.js_string Js.t Js.opt =
-            Js.Unsafe.meth_call params "get" [| Js.Unsafe.inject (Js.string k) |]
+    restoring_from_history := true;
+    Fun.protect
+      ~finally:(fun () ->
+        restoring_from_history := false;
+        last_pushed_url := url_of_main_view st.main_view)
+      (fun () ->
+        try
+          let loc = win##.location in
+          let search = Js.to_string loc##.search in
+          let hash = Js.to_string loc##.hash in
+          let qs_raw =
+            if String.length search > 1 then search
+            else if String.length hash > 1 && hash.[0] = '#' then
+              let h = String.sub hash 1 (String.length hash - 1) in
+              if String.length h > 0 && h.[0] = '?' then h else "?" ^ h
+            else ""
           in
-          match Js.Opt.to_option v with
-          | Some s ->
-              let t = String.trim (Js.to_string s) in
-              if t = "" then None else Some t
-          | None -> None
-        in
-        let block_param = get_param "block" in
-        let page_param = get_param "page" in
-        let panel_param = get_param "panel" in
-        let mail_param = get_param "mail" in
-        let mail_err_param = get_param "mail_error" in
-        (match mail_param with
-        | Some "connected" ->
-            dispatch State.Open_inbox;
-            show_toast ~duration_ms:4000.0 "Gmail connected! Syncing your inbox…"
-        | _ -> ());
-        (match mail_err_param with
-        | Some e ->
-            dispatch State.Open_inbox;
-            show_toast ~duration_ms:4500.0 ("Gmail OAuth error: " ^ e)
-        | None -> ());
-        (match block_param with
-        | Some bid -> (
-            (* Resolve page by live block lineage first so links survive page renames & moves *)
-            let resolved_pid =
-              match Doc.find_lineage st.doc bid with
-              | Some (pid, _) -> Some pid
-              | None -> (
-                  match page_param with
-                  | Some pid when Option.is_some (Doc.get_page st.doc pid) ->
-                      Some pid
-                  | _ -> None)
+          if qs_raw <> "" then (
+            let ctor = Js.Unsafe.get Js.Unsafe.global (Js.string "URLSearchParams") in
+            let params =
+              Js.Unsafe.new_obj ctor [| Js.Unsafe.inject (Js.string qs_raw) |]
             in
-            match resolved_pid with
-            | Some pid ->
-                dispatch (State.Jump_to_agent_edit { page_id = pid; block_id = bid })
-            | None -> ())
-        | None -> (
-            match page_param with
-            | Some spec -> (
-                match Doc.get_page st.doc spec with
-                | Some p ->
-                    dispatch (State.Open_page { page_id = p.id; zoom = None })
-                | None -> (
-                    match Doc.find_page_by_title st.doc spec with
-                    | Some p ->
-                        dispatch (State.Open_page { page_id = p.id; zoom = None })
-                    | None -> ()))
-            | None -> ()));
-        match panel_param with
-        | Some ("ai-edits" | "edits") ->
-            dispatch (State.Select_ai_tab State.Ai_edits)
-        | _ -> ())
-    with _ -> ()
+            let get_param k =
+              let v : Js.js_string Js.t Js.opt =
+                Js.Unsafe.meth_call params "get" [| Js.Unsafe.inject (Js.string k) |]
+              in
+              match Js.Opt.to_option v with
+              | Some s ->
+                  let t = String.trim (Js.to_string s) in
+                  if t = "" then None else Some t
+              | None -> None
+            in
+            let block_param = get_param "block" in
+            let page_param = get_param "page" in
+            let zoom_param = get_param "zoom" in
+            let view_param = get_param "view" in
+            let panel_param = get_param "panel" in
+            let mail_param = get_param "mail" in
+            let mail_err_param = get_param "mail_error" in
+            (match mail_param with
+            | Some "connected" ->
+                dispatch State.Open_inbox;
+                show_toast ~duration_ms:4000.0 "Gmail connected! Syncing your inbox…"
+            | _ -> ());
+            (match mail_err_param with
+            | Some e ->
+                dispatch State.Open_inbox;
+                show_toast ~duration_ms:4500.0 ("Gmail OAuth error: " ^ e)
+            | None -> ());
+            (match block_param with
+            | Some bid -> (
+                (* Resolve page by live block lineage first so links survive page renames & moves *)
+                let resolved_pid =
+                  match Doc.find_lineage st.doc bid with
+                  | Some (pid, _) -> Some pid
+                  | None -> (
+                      match page_param with
+                      | Some pid when Option.is_some (Doc.get_page st.doc pid) ->
+                          Some pid
+                      | _ -> None)
+                in
+                match resolved_pid with
+                | Some pid ->
+                    dispatch (State.Jump_to_agent_edit { page_id = pid; block_id = bid })
+                | None -> ())
+            | None -> (
+                match view_param with
+                | Some "pages" -> dispatch State.Open_all_pages
+                | Some "templates" ->
+                    (match page_param with
+                    | Some tid -> dispatch (State.Select_template tid)
+                    | None -> dispatch State.Open_templates)
+                | _ -> (
+                    match page_param with
+                    | Some spec -> (
+                        let zoom =
+                          match zoom_param with
+                          | Some zid when Option.is_some (Doc.get_block st.doc zid) ->
+                              Some zid
+                          | _ -> None
+                        in
+                        match Doc.get_page st.doc spec with
+                        | Some p ->
+                            dispatch (State.Open_page { page_id = p.id; zoom })
+                        | None -> (
+                            match Doc.find_page_by_title st.doc spec with
+                            | Some p ->
+                                dispatch (State.Open_page { page_id = p.id; zoom })
+                            | None -> ()))
+                    | None -> ())));
+            match panel_param with
+            | Some ("ai-edits" | "edits") ->
+                dispatch (State.Select_ai_tab State.Ai_edits)
+            | _ -> ())
+        with _ -> ())
   in
 
   (* Install Roam-style drag-across-blocks multi-selection listeners *)

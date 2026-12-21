@@ -97,46 +97,33 @@ let render (st : State.t) dispatch =
   append brand_btn (span ~cls:"topbar-brand-name" ~txt:"cocyrus" ());
   append left brand_btn;
 
-  (* Subtle sync / environment indicator (Prod Automerge sync dot vs Dev sandbox badge) *)
-  (match st.sync_status with
-  | Storage.Dev_local ->
-      let dev_badge =
-        span ~cls:"sync-dev-badge" ~txt:"DEV" ()
-      in
-      dev_badge##.title :=
-        Js.string "Dev sandbox (localStorage only — isolated from ~/cocyrus-data)";
-      append left dev_badge
-  | Storage.Prod_connecting | Storage.Prod_auth_required ->
-      let sync_btn =
-        btn ~cls:"sync-dot-btn is-connecting"
-          ~title:"Connecting to Automerge sync server…"
-          ~on_click:(fun _ -> ())
-          ()
-      in
-      append sync_btn (span ~cls:"sync-dot" ());
-      append left sync_btn
-  | Storage.Prod_synced ->
-      let sync_btn =
-        btn ~cls:"sync-dot-btn is-synced"
-          ~title:"Synced via Automerge · ~/cocyrus-data · Click to backup & push now"
-          ~on_click:(fun _ -> dispatch State.Trigger_backup)
-          ()
-      in
-      sync_btn##.onmousedown :=
-        Dom_html.handler (fun ev ->
-            Dom.preventDefault ev;
-            Js._false);
-      append sync_btn (span ~cls:"sync-dot" ());
-      append left sync_btn
-  | Storage.Prod_offline err ->
-      let sync_btn =
-        btn ~cls:"sync-dot-btn is-offline"
-          ~title:("Offline (saving locally in IndexedDB) · " ^ err)
-          ~on_click:(fun _ -> dispatch State.Trigger_backup)
-          ()
-      in
-      append sync_btn (span ~cls:"sync-dot" ());
-      append left sync_btn);
+  (* Inbox icon with unread indicator on the left (where sync dot used to sit) *)
+  let is_inbox_active =
+    match st.main_view with
+    | State.Page_view { page_id; _ } -> page_id = Doc.inbox_page_id
+    | _ -> false
+  in
+  let inbox_unread = Doc.inbox_unread_count ~now_ms:(now_ms ()) st.doc in
+  let inbox_btn =
+    btn
+      ~cls:
+        (Printf.sprintf "icon-btn topbar-inbox-btn%s%s"
+           (if is_inbox_active then " is-active" else "")
+           (if inbox_unread > 0 then " has-unread" else ""))
+      ~title:
+        (if inbox_unread > 0 then
+           Printf.sprintf "Inbox · %d unread" inbox_unread
+         else "Inbox")
+      ~on_click:(fun _ -> dispatch State.Open_inbox)
+      ()
+  in
+  append inbox_btn (svg_icon ~cls:"icon-sm" Icons.mail);
+  if inbox_unread > 0 then
+    append inbox_btn
+      (span ~cls:"topbar-inbox-badge"
+         ~txt:(if inbox_unread > 99 then "99+" else string_of_int inbox_unread)
+         ());
+  append left inbox_btn;
 
   append bar left;
 
@@ -247,15 +234,62 @@ let render (st : State.t) dispatch =
     append center dock);
   append bar center;
 
-  (* Right section: unified AI Hub + Theme Toggle + Quick Switcher + Long-Term Todos *)
+  (* Right section: Sync indicator (leftmost) + AI Hub / Quick Add (+) + Theme + Search + Todos *)
   let right = div ~cls:"topbar-right" () in
+  (match st.sync_status with
+  | Storage.Dev_local ->
+      let dev_badge = span ~cls:"sync-dev-badge" ~txt:"DEV" () in
+      dev_badge##.title :=
+        Js.string "Dev sandbox (localStorage only — isolated from ~/cocyrus-data)";
+      append right dev_badge
+  | Storage.Prod_connecting | Storage.Prod_auth_required ->
+      let sync_btn =
+        btn ~cls:"sync-dot-btn is-connecting"
+          ~title:"Connecting to Automerge sync server…"
+          ~on_click:(fun _ -> ())
+          ()
+      in
+      append sync_btn (span ~cls:"sync-dot" ());
+      append right sync_btn
+  | Storage.Prod_synced ->
+      let sync_btn =
+        btn ~cls:"sync-dot-btn is-synced"
+          ~title:"Synced via Automerge · ~/cocyrus-data · Click to backup & push now"
+          ~on_click:(fun _ -> dispatch State.Trigger_backup)
+          ()
+      in
+      sync_btn##.onmousedown :=
+        Dom_html.handler (fun ev ->
+            Dom.preventDefault ev;
+            Js._false);
+      append sync_btn (span ~cls:"sync-dot" ());
+      append right sync_btn
+  | Storage.Prod_offline err ->
+      let sync_btn =
+        btn ~cls:"sync-dot-btn is-offline"
+          ~title:("Offline (saving locally in IndexedDB) · " ^ err)
+          ~on_click:(fun _ -> dispatch State.Trigger_backup)
+          ()
+      in
+      append sync_btn (span ~cls:"sync-dot" ());
+      append right sync_btn);
+
   if st.sync_status <> Storage.Dev_local || st.agent_edits <> [] then (
+    let ai_split =
+      div
+        ~cls:
+          (Printf.sprintf "topbar-ai-split%s%s"
+             (if st.ai_panel_open then " is-active" else "")
+             (if st.agent_edits_unseen > 0 then " has-unseen" else ""))
+        ()
+    in
     let ai_btn =
       btn
         ~cls:
-          (Printf.sprintf "topbar-pill-btn ai-hub-btn%s%s"
-             (if st.ai_panel_open then " is-active" else "")
-             (if st.agent_edits_unseen > 0 then " has-unseen" else ""))
+          (Printf.sprintf "topbar-ai-main ai-hub-btn%s"
+             (if st.ai_panel_open && st.ai_panel_tab <> State.Ai_smart_add then
+                " is-seg-active"
+              else ""))
         ~title:
           (if st.agent_edits_unseen > 0 then
              Printf.sprintf "AI Hub (⌘J) · %d new agent edit%s"
@@ -273,7 +307,21 @@ let render (st : State.t) dispatch =
            ~txt:(string_of_int st.agent_edits_unseen)
            ())
     else append ai_btn (span ~cls:"kbd-hint" ~txt:"⌘J" ());
-    append right ai_btn);
+    let quick_add_btn =
+      btn
+        ~cls:
+          (Printf.sprintf "topbar-ai-plus%s"
+             (if st.ai_panel_open && st.ai_panel_tab = State.Ai_smart_add then
+                " is-seg-active"
+              else ""))
+        ~title:"Quick Add item with AI (⌘J)"
+        ~on_click:(fun _ ->
+          dispatch (State.Toggle_ai_panel (Some State.Ai_smart_add)))
+        ()
+    in
+    append quick_add_btn (svg_icon ~cls:"icon-xs" Icons.plus);
+    append_all ai_split [ ai_btn; quick_add_btn ];
+    append right ai_split);
   let theme_btn =
     btn ~cls:"icon-btn"
       ~title:

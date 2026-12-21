@@ -499,6 +499,7 @@ let render_page_view (st : State.t) dispatch ~page_id ~zoom_block_id =
       append top_bar title_el;
 
       let actions = div ~cls:"page-header-actions" () in
+      let md_btn_ref : Dom_html.buttonElement Js.t option ref = ref None in
       (match page.kind with
       | Doc.Daily iso -> (
           match Date.of_iso iso with
@@ -526,22 +527,14 @@ let render_page_view (st : State.t) dispatch ~page_id ~zoom_block_id =
                   ()
               in
               append next_b (svg_icon ~cls:"icon-xs" Icons.arrow_right);
-              let start_day_btn =
-                btn ~cls:"subtle-action-btn start-day-btn"
-                  ~title:"Start Day (apply Daily Template)"
-                  ~on_click:(fun _ ->
-                    dispatch (State.Start_day { target_page_id = page.id }))
-                  ()
-              in
-              append start_day_btn (svg_icon ~cls:"icon-xs" Icons.sparkles);
-              append start_day_btn (span ~cls:"start-day-label" ~txt:"Start Day" ());
               let md_btn =
-                btn ~cls:"icon-btn" ~title:"Export Markdown"
+                btn ~cls:"icon-btn page-export-md-btn" ~title:"Export Markdown"
                   ~on_click:(fun _ -> dispatch (State.Export_page_md page.id))
                   ()
               in
               append md_btn (svg_icon ~cls:"icon-xs" Icons.download);
-              append_all actions [ prev_b; today_pill; next_b; start_day_btn; md_btn ]
+              md_btn_ref := Some md_btn;
+              append_all actions [ prev_b; today_pill; next_b; md_btn ]
           | None -> ())
       | Doc.Normal | Doc.Template ->
           if is_inbox then (
@@ -665,15 +658,38 @@ let render_page_view (st : State.t) dispatch ~page_id ~zoom_block_id =
             append open_side (span ~cls:"action-label" ~txt:"Side" ());
             append actions open_side);
           let md_btn =
-            btn ~cls:"icon-btn" ~title:"Export Markdown"
+            btn ~cls:"icon-btn page-export-md-btn" ~title:"Export Markdown"
               ~on_click:(fun _ -> dispatch (State.Export_page_md page.id))
               ()
           in
           append md_btn (svg_icon ~cls:"icon-xs" Icons.download);
+          md_btn_ref := Some md_btn;
           append actions md_btn);
 
       append top_bar actions;
       append hdr top_bar;
+
+      (* Hide Export Markdown if displaying it forces the header row onto an extra line *)
+      (match !md_btn_ref with
+      | Some md_btn ->
+          let fit_md_btn () =
+            try
+              md_btn##.style##.display := Js.string "";
+              let h_with =
+                Js.float_of_number top_bar##getBoundingClientRect##.height
+              in
+              md_btn##.style##.display := Js.string "none";
+              let h_without =
+                Js.float_of_number top_bar##getBoundingClientRect##.height
+              in
+              if h_with <= h_without +. 4.0 then
+                md_btn##.style##.display := Js.string ""
+            with _ -> ()
+          in
+          ignore
+            (Dom_html.window##requestAnimationFrame
+               (Js.wrap_callback (fun _ -> fit_md_btn ())))
+      | None -> ());
 
       (* Progress / Stats strip *)
       let total_todos = stats.todos_open + stats.todos_done in
@@ -745,6 +761,37 @@ let render_page_view (st : State.t) dispatch ~page_id ~zoom_block_id =
           is_template = page.kind = Doc.Template;
         }
       in
+      (* Empty new daily note: place Start Day button directly in the outline area *)
+      let is_empty_daily =
+        is_daily && zoom_block_id = None
+        &&
+        match page.children with
+        | [] -> true
+        | [ single_id ] -> (
+            match Doc.get_block st.doc single_id with
+            | Some b ->
+                String.trim b.content = "" && b.children = []
+                && not b.archived
+            | None -> true)
+        | _ -> false
+      in
+      if is_empty_daily then (
+        let start_bar = div ~cls:"empty-day-start-bar" () in
+        let start_day_btn =
+          btn ~cls:"subtle-action-btn start-day-btn is-primary"
+            ~title:"Start Day (apply Daily Template)"
+            ~on_click:(fun _ ->
+              dispatch (State.Start_day { target_page_id = page.id }))
+            ()
+        in
+        append start_day_btn (svg_icon ~cls:"icon-xs" Icons.sparkles);
+        append start_day_btn (span ~cls:"start-day-label" ~txt:"Start Day" ());
+        append start_bar start_day_btn;
+        append start_bar
+          (span ~cls:"empty-day-start-hint"
+             ~txt:"Apply your Daily Template, or just start typing below." ());
+        append container start_bar);
+
       append container (Outliner_view.render_tree st dispatch opts root_ids);
 
       (* Backlinks (Linked References) when not zoomed *)
