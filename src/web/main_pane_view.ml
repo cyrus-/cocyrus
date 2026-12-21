@@ -786,6 +786,7 @@ let render_page_view (st : State.t) dispatch ~page_id ~zoom_block_id =
       in
       if is_empty_daily then (
         let start_bar = div ~cls:"empty-day-start-bar" () in
+        start_bar##.id := Js.string "empty-day-start-bar";
         let start_day_btn =
           btn ~cls:"subtle-action-btn start-day-btn is-primary"
             ~title:"Start Day (apply Daily Template)"

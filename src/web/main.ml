@@ -719,6 +719,30 @@ let boot () =
         in
         sync_one State.Main_pane;
         sync_one State.Right_pane;
+        (* Keep the empty-day Start Day banner in sync when sync_panes patches in-place *)
+        (match
+           Js.Opt.to_option (doc##getElementById (Js.string "empty-day-start-bar"))
+         with
+        | Some bar -> (
+            let still_empty =
+              match st.main_view with
+              | State.Page_view { page_id; zoom_block_id = None } -> (
+                  match Doc.get_page st.doc page_id with
+                  | Some ({ kind = Doc.Daily _; children = []; _ }) -> true
+                  | Some ({ kind = Doc.Daily _; children = [ single_id ]; _ }) -> (
+                      match Doc.get_block st.doc single_id with
+                      | Some b ->
+                          String.trim b.content = "" && b.children = []
+                          && not b.archived
+                      | None -> true)
+                  | _ -> false)
+              | _ -> false
+            in
+            if not still_empty then
+              match Js.Opt.to_option bar##.parentNode with
+              | Some p -> ignore (p##removeChild (bar :> Dom.node Js.t))
+              | None -> ())
+        | None -> ());
         if not preserve_active_editor then (
           if
             Option.is_some st.slash_menu || Option.is_some st.link_menu
@@ -2004,6 +2028,7 @@ let boot () =
           State.Page_view { page_id = target_page_id; zoom_block_id = None };
         State.persist_prefs st;
         save_and_render ();
+        render_main_slot ();
         show_toast "Day started"
     | State.Toggle_auto_template ->
         let s = st.doc.settings in
