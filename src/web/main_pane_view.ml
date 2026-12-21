@@ -609,7 +609,7 @@ let render_page_view (st : State.t) dispatch ~page_id ~zoom_block_id =
                      ~txt:(if ms.ms_email <> "" then ms.ms_email else "Gmail")
                      ());
                 append actions gear_b
-            | _ ->
+            | Some _ ->
                 let conn_b =
                   btn ~cls:"subtle-action-btn"
                     ~title:"Connect Gmail account"
@@ -618,7 +618,8 @@ let render_page_view (st : State.t) dispatch ~page_id ~zoom_block_id =
                 in
                 append conn_b (svg_icon ~cls:"icon-xs" Icons.mail);
                 append conn_b (span ~txt:"Connect Gmail" ());
-                append actions conn_b))
+                append actions conn_b
+            | None -> ()))
           else if page.kind = Doc.Template then (
             let apply_today =
               btn ~cls:"subtle-action-btn" ~txt:"→ Today"
@@ -727,12 +728,20 @@ let render_page_view (st : State.t) dispatch ~page_id ~zoom_block_id =
 
       append container hdr;
 
-      (* Inbox Gmail setup / connection banner *)
+      (* Inbox Gmail setup / connection banner: wait until mail_status loads so
+         an already-connected account never flashes the setup card on Inbox open *)
       if is_inbox then (
+        let show_setup_card =
+          st.mail_setup_open
+          ||
+          match st.mail_status with
+          | Some ms -> not ms.ms_connected
+          | None -> false
+        in
         let connected =
           match st.mail_status with Some ms -> ms.ms_connected | None -> false
         in
-        if (not connected) || st.mail_setup_open then
+        if show_setup_card then
           append container (render_mail_setup_card st dispatch);
         let active_cnt, unread_cnt = Doc.inbox_counts ~now_ms:(now_ms ()) st.doc in
         if active_cnt > 0 || connected then (
